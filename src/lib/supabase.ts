@@ -1143,14 +1143,12 @@ async function attachStoreAssets(supabase: any, row: any): Promise<any> {
 }
 
 // Non-heavy tables: explicit list, falls back to '*' only if a listed column is missing in the live schema.
-const WALLET_COLS = 'id, store_id, sms_quota, sms_used, wa_quota, wa_used, cashier_limit, extra_cashiers_purchased, whatsapp_provider, meta_phone_number_id, meta_waba_id, meta_access_token, created_at, updated_at';
 const STAFF_COLS = 'id, store_id, branch_id, assigned_branch_ids, user_id, name, phone, role, is_active, can_manual_input_phone, created_at, updated_at';
 const TIER_COLS = 'id, store_id, tier_name, required_xp, badge_color, created_at, updated_at';
 const PRIVILEGE_COLS = 'id, store_id, required_tier_id, title, description, image_url, cost_points, quantity_limit, per_customer_limit, redeemed_count, valid_start_time, valid_end_time, is_active, is_hidden, created_at';
 const LEDGER_COLS = 'id, transaction_id, invoice_id, store_id, affiliate_id, payment_id, transaction_type, gross_amount, vat_amount, gateway_fee, affiliate_commission, net_platform_amount, status, reversal_of, refund_of, created_by, metadata, effective_at, created_at';
 const LEAD_COLS = 'id, store_name, manager_name, phone, normalized_phone, city, business_type, requested_mode, attribution_source, referral_code, affiliate_id, status, conversion_started_at, conversion_error, converted_store_id, notes, created_at, updated_at';
 const PLAN_COLS = 'id, code, name, description, amount, currency, billing_interval, trial_days, active, provider_price_id, metadata, monthly_amount, yearly_amount, extra_branch_price, extra_branch_yearly_price, tier_level, badge_text, cumulative_note, features_list, created_at, updated_at';
-const walletCols = (s: any) => probeCols(s, 'store_wallets', WALLET_COLS, '*');
 const staffCols = (s: any) => probeCols(s, 'store_staff', STAFF_COLS, '*');
 const tierCols = (s: any) => probeCols(s, 'tiers', TIER_COLS, '*');
 const privilegeCols = (s: any) => probeCols(s, 'privileges', PRIVILEGE_COLS, '*');
@@ -3344,12 +3342,25 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     const supabase = getSupabaseClient();
     if (supabase && isUUID(resolvedStoreId)) {
       try {
-        const { data, error } = await supabase
-          .from('store_wallets')
-          .select(await walletCols(supabase))
-          .eq('store_id', resolvedStoreId)
-          .maybeSingle();
-        if (!error && data) return data as StoreWallet;
+        const staffToken =
+          this.getStaffToken(resolvedStoreId, 'admin') ||
+          this.getStaffToken(resolvedStoreId, 'any') ||
+          getActiveStaffToken();
+
+        const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc('get_store_wallet_secure', {
+          p_store_id: resolvedStoreId,
+          p_staff_token: staffToken || null,
+        });
+        if (!rpcErr && rpcRes?.success && rpcRes?.wallet) {
+          const wallet = rpcRes.wallet as StoreWallet;
+          const localWallets = getLocalData<Record<string, StoreWallet>>(
+            STORAGE_KEYS.LOCAL_WALLETS,
+            INITIAL_STORE_WALLETS
+          );
+          localWallets[resolvedStoreId] = wallet;
+          saveLocalData(STORAGE_KEYS.LOCAL_WALLETS, localWallets);
+          return wallet;
+        }
       } catch (e) {
         console.warn('Supabase getStoreWallet failed', e);
       }
@@ -3386,15 +3397,18 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     let updatedSupabaseWallet: StoreWallet | null = null;
     if (supabase && isUUID(resolvedStoreId)) {
       try {
-        const { data, error } = await supabase
-          .from('store_wallets')
-          .upsert([{ store_id: resolvedStoreId, ...updates, updated_at: new Date().toISOString() }], {
-            onConflict: 'store_id',
-          })
-          .select()
-          .single();
-        if (!error && data) {
-          updatedSupabaseWallet = data as StoreWallet;
+        const staffToken =
+          this.getStaffToken(resolvedStoreId, 'admin') ||
+          this.getStaffToken(resolvedStoreId, 'any') ||
+          getActiveStaffToken();
+
+        const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc('update_store_wallet_secure', {
+          p_store_id: resolvedStoreId,
+          p_updates: updates,
+          p_staff_token: staffToken || null,
+        });
+        if (!rpcErr && rpcRes?.success && rpcRes?.wallet) {
+          updatedSupabaseWallet = rpcRes.wallet as StoreWallet;
         }
       } catch (e) {
         console.warn('Supabase updateStoreWallet failed', e);
