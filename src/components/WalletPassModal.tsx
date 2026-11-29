@@ -31,6 +31,7 @@ interface WalletPassModalProps {
   tier?: Tier | null;
   storeBranches?: StoreBranch[];
   initialPlatform?: 'apple' | 'google';
+  onRequireAuth?: (platform: 'apple' | 'google') => void;
 }
 
 export const WalletPassModal: React.FC<WalletPassModalProps> = ({
@@ -41,6 +42,7 @@ export const WalletPassModal: React.FC<WalletPassModalProps> = ({
   tier,
   storeBranches = [],
   initialPlatform = 'apple',
+  onRequireAuth,
 }) => {
   const [activePlatform, setActivePlatform] = useState<'apple' | 'google'>(initialPlatform);
   const [isFlipped, setIsFlipped] = useState(false);
@@ -87,9 +89,19 @@ export const WalletPassModal: React.FC<WalletPassModalProps> = ({
 
   if (!isOpen) return null;
 
+  const hasValidWalletPhone =
+    Boolean(customer) &&
+    customer!.id !== 'guest' &&
+    (customer!.phone || '').replace(/\D/g, '').length >= 9;
+
   const handleDownloadPass = async () => {
-    if (!customer) {
-      alert('يرجى تسجيل الدخول أولاً لإصدار بطاقة المحفظة الخاصة بك.');
+    if (!customer || !hasValidWalletPhone) {
+      if (onRequireAuth) {
+        onClose();
+        onRequireAuth('apple');
+        return;
+      }
+      alert('يرجى إدخال رقم الجوال أولاً لإصدار بطاقة المحفظة الخاصة بك.');
       return;
     }
 
@@ -114,8 +126,13 @@ export const WalletPassModal: React.FC<WalletPassModalProps> = ({
   };
 
   const handleSaveGoogle = async () => {
-    if (!customer) {
-      alert('يرجى تسجيل الدخول أولاً لإصدار بطاقة المحفظة الخاصة بك.');
+    if (!customer || !hasValidWalletPhone) {
+      if (onRequireAuth) {
+        onClose();
+        onRequireAuth('google');
+        return;
+      }
+      alert('يرجى إدخال رقم الجوال أولاً لإصدار بطاقة المحفظة الخاصة بك.');
       return;
     }
 

@@ -16,11 +16,11 @@ self.addEventListener('activate', (event) => {
 // Handle Push Events (when browser/screen is closed)
 self.addEventListener('push', (event) => {
   let data = {
-    title: 'رادار | RADAR',
-    body: 'لديك إشعار جديد من منصة رادار',
+    title: 'إشعار جديد 🔔',
+    body: 'لديك رسالة وتنبيه جديد في محفظتك',
     icon: '/icon-192.png',
     badge: '/favicon-32.png',
-    tag: 'radar-notification',
+    tag: 'loyalty-notification',
     url: '/',
   };
 
@@ -82,7 +82,7 @@ self.addEventListener('notificationclick', (event) => {
 self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SHOW_NOTIFICATION') {
     const data = event.data.payload || {};
-    const title = data.title || 'رادار | RADAR';
+    const title = data.title || 'إشعار جديد 🔔';
     const options = {
       body: data.body || '',
       icon: data.icon || '/icon-192.png',

@@ -15,6 +15,7 @@ import {
 import { playBeepSound } from '../lib/sound';
 import { sendPortalNotification } from '../lib/notifications';
 import { LoyaltyEvents } from '../lib/events';
+import { LoyaltyService } from '../lib/supabase';
 
 interface SendNotificationModalProps {
   isOpen: boolean;
@@ -77,28 +78,50 @@ export const SendNotificationModal: React.FC<SendNotificationModalProps> = ({
     setErrorMsg(null);
 
     try {
-      // 1. Broadcast Realtime Notification Event across all devices and dashboards
+      const tenant = getActiveTenantConfig();
+      const resolvedStoreId = targetType === 'store' ? targetId || null : null;
+
+      // 1. Persist in PostgreSQL so offline recipients also receive it upon opening their portal
+      const cloudRes = await LoyaltyService.sendPortalNotificationCloud({
+        targetType,
+        title: title.trim(),
+        body: body.trim(),
+        storeId: resolvedStoreId,
+        targetId: targetId || null,
+        senderPortal: 'super_admin',
+        senderName: tenant.brandName,
+        soundType,
+        tenantId: tenant.tenantId,
+      });
+
+      if (!cloudRes.success) {
+        throw new Error(cloudRes.error || 'تعذر حفظ الإشعار في قاعدة البيانات');
+      }
+
+      const notifId = cloudRes.id || 'notif-' + Date.now();
+
+      // 2. Broadcast Realtime Notification Event across all connected devices and dashboards
       LoyaltyEvents.emit({
+        eventId: notifId,
         type: 'CUSTOM_NOTIFICATION',
-        storeId: targetId || 'global',
-        title,
-        message: body,
+        storeId: resolvedStoreId || 'global',
+        title: title.trim(),
+        message: body.trim(),
         soundType,
         targetType,
         targetId: targetId || undefined,
       });
 
-
-      // 2. Persist in local notifications storage for platform history
+      // 3. Persist in local admin notifications history
       const newNotif = {
-        id: 'notif-' + Date.now(),
+        id: notifId,
         targetType,
         targetName,
         targetId: targetId || null,
-        title,
-        body,
+        title: title.trim(),
+        body: body.trim(),
         soundType,
-        created_at: new Date().toISOString(),
+        created_at: cloudRes.notification?.created_at || new Date().toISOString(),
       };
 
       try {

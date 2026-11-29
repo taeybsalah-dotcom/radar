@@ -1,3 +1,5 @@
+import { getActiveTenantConfig } from './config/tenant';
+
 // 🛡️ Strict 5-Tier Role-Based Access Control (RBAC)
 export type UserRole = 'super_admin' | 'partner' | 'merchant' | 'cashier' | 'customer';
 
@@ -433,6 +435,8 @@ export interface Store {
   payment_gateway?: 'moyasar' | 'tap' | 'sandbox';
   gateway_customer_id?: string;
   gateway_subscription_id?: string;
+  partner_id?: string | null;
+  referral_code?: string | null;
   manager_name?: string | null;
   manager_contact?: string | null;
   custom_domain?: string | null; // الدومين المخصص مثل vip.batates.com أو loyalty.mybrand.sa
@@ -478,33 +482,53 @@ export interface Store {
   updated_at?: string;
 }
 
-// 🎛️ فحص حالة الموديولات الفعالة للمتجر مع تطبيق تسلسل الصلاحيات (SaaS Hierarchy)
+// 🎛️ فحص حالة الموديولات الفعالة للمتجر مع تطبيق تسلسل الصلاحيات الثلاثي (منصة الأثر ∩ الوكيل ∩ التاجر)
 export function getStoreActiveModules(store?: Partial<Store> | null) {
+  const tenantCfg = getActiveTenantConfig();
+  const tenantAllowed = tenantCfg?.allowedModules || {
+    loyalty: true,
+    pos: true,
+    orders: true,
+    bookings: true,
+    kds: true,
+    drivers: true,
+    inventory: true,
+  };
+  const tenantMode = tenantCfg?.operatingMode || 'full';
+
   if (!store) {
     return {
-      orders: true,
-      bookings: true,
-      loyalty: true,
-      pos: true,
-      kds: true,
-      drivers: true,
-      inventory: true,
-      ownerOrders: true,
-      ownerBookings: true,
-      ownerLoyalty: true,
-      ownerPos: true,
-      ownerKds: true,
-      ownerDrivers: true,
-      ownerInventory: true,
-      merchantOrders: true,
-      merchantBookings: true,
-      merchantLoyalty: true,
-      merchantPos: true,
-      merchantKds: true,
-      merchantDrivers: true,
-      merchantInventory: true,
-      hasAtLeastOneActive: true,
-      businessType: 'custom' as const,
+      orders: tenantAllowed.orders,
+      bookings: tenantAllowed.bookings,
+      loyalty: tenantAllowed.loyalty,
+      pos: tenantAllowed.pos,
+      kds: tenantAllowed.kds && tenantAllowed.orders,
+      drivers: tenantAllowed.drivers,
+      inventory: tenantAllowed.inventory,
+      ownerOrders: tenantAllowed.orders,
+      ownerBookings: tenantAllowed.bookings,
+      ownerLoyalty: tenantAllowed.loyalty,
+      ownerPos: tenantAllowed.pos,
+      ownerKds: tenantAllowed.kds && tenantAllowed.orders,
+      ownerDrivers: tenantAllowed.drivers,
+      ownerInventory: tenantAllowed.inventory,
+      merchantOrders: tenantAllowed.orders,
+      merchantBookings: tenantAllowed.bookings,
+      merchantLoyalty: tenantAllowed.loyalty,
+      merchantPos: tenantAllowed.pos,
+      merchantKds: tenantAllowed.kds && tenantAllowed.orders,
+      merchantDrivers: tenantAllowed.drivers,
+      merchantInventory: tenantAllowed.inventory,
+      tenantAllowedModules: tenantAllowed,
+      tenantOperatingMode: tenantMode,
+      hasAtLeastOneActive:
+        tenantAllowed.orders || tenantAllowed.bookings || tenantAllowed.loyalty || tenantAllowed.pos,
+      businessType: (tenantMode === 'loyalty_only' ? 'retail_loyalty' : 'custom') as
+        | 'restaurant_cafe'
+        | 'salon_spa'
+        | 'car_wash'
+        | 'retail_loyalty'
+        | 'custom',
     };
   }
 
@@ -514,7 +538,11 @@ export function getStoreActiveModules(store?: Partial<Store> | null) {
       : {}
   ) as Record<string, any>;
 
-  const businessType = (store.business_type || fs.business_type || 'custom') as
+  const businessType = (
+    tenantMode === 'loyalty_only'
+      ? 'retail_loyalty'
+      : store.business_type || fs.business_type || 'custom'
+  ) as
     | 'restaurant_cafe'
     | 'salon_spa'
     | 'car_wash'
@@ -527,29 +555,37 @@ export function getStoreActiveModules(store?: Partial<Store> | null) {
     return defaultVal;
   };
 
-  const isLoyaltyOnlyPreset = businessType === 'retail_loyalty';
+  const isLoyaltyOnlyPreset = businessType === 'retail_loyalty' || tenantMode === 'loyalty_only';
 
-  // 1. كلمة المالك العليا (SaaS Plan Permission)
-  const ownerOrders = isLoyaltyOnlyPreset
+  // 1. سقف المنصة الأم (Al-Athar Core) ∩ صلاحية الوكيل للمتجر (Owner Plan Permission)
+  const ownerOrders =
+    !tenantAllowed.orders || isLoyaltyOnlyPreset
+      ? false
+      : pickBool(store.owner_enable_orders, fs.owner_enable_orders, true);
+  const ownerBookings =
+    !tenantAllowed.bookings || isLoyaltyOnlyPreset
+      ? false
+      : pickBool(store.owner_enable_bookings, fs.owner_enable_bookings, true);
+  const ownerLoyalty = !tenantAllowed.loyalty
     ? false
-    : pickBool(store.owner_enable_orders, fs.owner_enable_orders, true);
-  const ownerBookings = isLoyaltyOnlyPreset
-    ? false
-    : pickBool(store.owner_enable_bookings, fs.owner_enable_bookings, true);
-  const ownerLoyalty = pickBool(store.owner_enable_loyalty, fs.owner_enable_loyalty, true);
-  const ownerPos = isLoyaltyOnlyPreset
-    ? false
-    : pickBool(store.owner_enable_pos, fs.owner_enable_pos, true);
+    : pickBool(store.owner_enable_loyalty, fs.owner_enable_loyalty, true);
+  const ownerPos =
+    !tenantAllowed.pos || isLoyaltyOnlyPreset
+      ? false
+      : pickBool(store.owner_enable_pos, fs.owner_enable_pos, true);
   const ownerKds =
+    tenantAllowed.kds &&
     !isLoyaltyOnlyPreset &&
     pickBool(store.owner_enable_kds, fs.owner_enable_kds, true) &&
     ownerOrders;
-  const ownerDrivers = isLoyaltyOnlyPreset
-    ? false
-    : pickBool(store.owner_enable_drivers, fs.owner_enable_drivers, true);
-  const ownerInventory = isLoyaltyOnlyPreset
-    ? false
-    : pickBool(store.owner_enable_inventory, fs.owner_enable_inventory, true);
+  const ownerDrivers =
+    !tenantAllowed.drivers || isLoyaltyOnlyPreset
+      ? false
+      : pickBool(store.owner_enable_drivers, fs.owner_enable_drivers, true);
+  const ownerInventory =
+    !tenantAllowed.inventory || isLoyaltyOnlyPreset
+      ? false
+      : pickBool(store.owner_enable_inventory, fs.owner_enable_inventory, true);
 
   // 2. إعدادات التاجر الداخلية
   const merchantOrders = pickBool(store.enable_orders, fs.enable_orders, true);
@@ -591,6 +627,8 @@ export function getStoreActiveModules(store?: Partial<Store> | null) {
     merchantKds,
     merchantDrivers,
     merchantInventory,
+    tenantAllowedModules: tenantAllowed,
+    tenantOperatingMode: tenantMode,
     hasAtLeastOneActive: orders || bookings || loyalty || pos,
     businessType,
   };
@@ -663,7 +701,11 @@ export interface StorePaymentConfig {
   allow_external_pos: boolean; // جهاز شبكة بنكي خارجي عادي
 }
 
+export type LandingShowcaseMode = 'auto' | 'loyalty' | 'pos' | 'full';
+export type EffectiveLandingMode = 'loyalty' | 'pos' | 'full';
+
 export interface PlatformPaymentConfig {
+  tenant_id?: string;
   enabled: boolean;
   provider: OnlineGatewayProvider;
   mode: 'sandbox' | 'live';
@@ -675,6 +717,24 @@ export interface PlatformPaymentConfig {
     bank_name: string;
     account_name: string;
     iban: string;
+  };
+  subscription_payment_mode?: 'online' | 'whatsapp_transfer';
+  subscription_whatsapp?: string;
+  show_plans_on_landing?: boolean;
+  show_plans_in_store_admin?: boolean;
+  default_trial_days?: number;
+  landing_showcase_mode?: LandingShowcaseMode;
+  effective_landing_mode?: EffectiveLandingMode;
+  show_upcoming_phase_teaser?: boolean;
+  tenant_operating_mode?: 'full' | 'loyalty_only' | 'pos_only' | 'custom';
+  tenant_allowed_modules?: {
+    loyalty: boolean;
+    pos: boolean;
+    orders: boolean;
+    bookings: boolean;
+    kds: boolean;
+    drivers: boolean;
+    inventory: boolean;
   };
   updated_at?: string;
 }
@@ -878,6 +938,10 @@ export interface Customer {
   name: string | null;
   special_date?: string | null; // MM-DD
   special_date_type?: string | null; // نوع المناسبة (ميلاد، زواج، الخ)
+  special_date_claimed_year?: number | null; // آخر سنة استفاد فيها العميل من هدية المناسبة
+  special_date_claimed_at?: string | null;
+  special_date_next_eligible_year?: number | null; // سنة الاستحقاق القادمة
+  special_date_updated_by_admin_at?: string | null;
   lifetime_xp: number;
   wallet_balance: number;
   last_visit_date: string;
@@ -1086,6 +1150,9 @@ export interface StoreOnboardingPayload {
   manager_contact: string;
   manager_pin: string;
   custom_domain?: string;
+  trial_days?: number;
+  partner_id?: string | null;
+  referral_code?: string | null;
 }
 
 // ===================================================
@@ -1188,6 +1255,7 @@ export interface MerchantLead {
   phone: string;
   city?: string | null;
   business_type?: string | null;
+  requested_mode?: EffectiveLandingMode | string | null;
   attribution_source: 'DIRECT' | 'REFERRAL';
   referral_code?: string | null;
   affiliate_id?: string | null;
@@ -1571,6 +1639,8 @@ export interface StoreWalletPassConfig {
   stamps_reward_privilege_id?: string; // ربط الهدية بكوبون معتمد من الكتالوج
   stamps_completion_mode?: 'coupon' | 'spin_wheel' | 'scratch_card'; // طريقة تسليم الهدية
   stamps_icon?: string; // '☕', '✂️', '🚗', '🍔', '⭐', '🎁'
+  max_stamps_per_24h?: number; // 0 = غير محدود, 1 | 2 | 3 أختام كحد أقصى لكل عميل كل 24 ساعة
+  block_staff_self_stamping?: boolean; // منع الكاشير من منح أختام/نقاط لرقم جواله المسجل (افتراضي: true)
 
   // Gamification Add-ons
   enable_spin_wheel?: boolean; // عجلة الحظ
@@ -1597,7 +1667,75 @@ export interface StoreWalletPassConfig {
   proximity_radius_meters: number; // Default 300 meters
   apple_pass_type_id?: string;
   google_issuer_id?: string;
+
+  // 🤝 Customer-to-Customer Referral Stamps ("عميل من طرفي")
+  enable_customer_referrals?: boolean;
+  stamps_earn_source?: 'visits' | 'referrals' | 'both';
+  referral_referrer_reward_amount?: number;
+  referral_friend_gift_enabled?: boolean;
+  referral_friend_gift_title?: string;
+  referral_share_message?: string;
+
+  // 🛡️ Digital Warranty Passes ("بطاقات الضمان الرقمية")
+  enable_warranty_cards?: boolean;
+  warranty_item_label?: string;
+  warranty_default_terms?: string;
+  warranty_presets?: WarrantyPreset[];
+
   updated_at?: string;
+}
+
+export interface WarrantyPreset {
+  id: string;
+  title: string;
+  duration_months: number;
+  maintenance_interval_months?: number | null;
+}
+
+export interface CustomerReferralRecord {
+  id: string;
+  store_id: string;
+  referrer_customer_id: string;
+  referrer_phone: string;
+  referrer_name?: string | null;
+  referral_code: string;
+  referred_customer_id?: string | null;
+  referred_phone: string;
+  referred_name?: string | null;
+  status: 'PENDING' | 'COMPLETED' | 'CANCELLED';
+  reward_granted: number;
+  friend_coupon_code?: string | null;
+  completed_at?: string | null;
+  created_at: string;
+}
+
+export interface WarrantyMaintenanceEntry {
+  date: string;
+  notes: string;
+  staff_name?: string;
+}
+
+export interface CustomerWarrantyRecord {
+  id: string;
+  store_id: string;
+  customer_id?: string | null;
+  customer_phone: string;
+  customer_name?: string | null;
+  warranty_code: string;
+  service_title: string;
+  item_label: string;
+  item_details?: string | null;
+  invoice_number?: string | null;
+  duration_months: number;
+  start_date: string;
+  end_date: string;
+  maintenance_interval_months?: number | null;
+  next_maintenance_date?: string | null;
+  maintenance_logs?: WarrantyMaintenanceEntry[];
+  terms_text?: string | null;
+  status: 'ACTIVE' | 'EXPIRED' | 'VOIDED';
+  issued_by_name?: string | null;
+  created_at: string;
 }
 
 export interface WalletDeviceRegistration {

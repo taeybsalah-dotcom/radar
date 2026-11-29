@@ -1,23 +1,15 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
-  Sparkles,
   RefreshCw,
-  Store as StoreIcon,
   Trash2,
-  Users,
-  ShieldCheck,
-  Smartphone,
-  Zap,
   ChevronUp,
-  ChevronDown,
   X,
-  ExternalLink,
   Check,
-  Crown,
-  Coins,
+  AlertCircle,
 } from 'lucide-react';
 import { Store, getStoreActiveModules } from '../types';
-import { LoyaltyService } from '../lib/supabase';
+import { getSupabaseClient } from '../lib/supabase';
+import { getActiveTenantConfig } from '../config/tenant';
 
 interface RadarQuickSwitcherProps {
   currentStore: Store | null;
@@ -30,22 +22,62 @@ export const RadarQuickSwitcher: React.FC<RadarQuickSwitcherProps> = ({
   activePortal,
   onNavigate,
 }) => {
+  const tenantConfig = getActiveTenantConfig();
   const [isOpen, setIsOpen] = useState(false);
   const [stores, setStores] = useState<Store[]>([]);
+  const [storesLoading, setStoresLoading] = useState(false);
+  const [storesLoaded, setStoresLoaded] = useState(false);
+  const [storesError, setStoresError] = useState<string | null>(null);
   const [selectedStoreSlug, setSelectedStoreSlug] = useState<string>(currentStore?.slug || '');
   const [isResetting, setIsResetting] = useState(false);
   const [resetSuccess, setResetSuccess] = useState(false);
 
-  useEffect(() => {
-    LoyaltyService.getAllStores().then((list) => {
-      if (Array.isArray(list) && list.length > 0) {
-        setStores(list);
-        if (!selectedStoreSlug && list[0]?.slug) {
-          setSelectedStoreSlug(list[0].slug);
-        }
+  const fetchTenantStores = useCallback(async () => {
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      setStoresError('تعذر الاتصال بقاعدة البيانات');
+      return;
+    }
+
+    const activeTenantId = (getActiveTenantConfig().tenantId || '').trim().toLowerCase();
+    if (!activeTenantId) {
+      setStoresError('تعذر تحديد هوية الوكيل النشط');
+      return;
+    }
+
+    setStoresLoading(true);
+    setStoresError(null);
+    try {
+      const { data, error } = await (supabase as any)
+        .from('stores')
+        .select('id, slug, name, tenant_id, enable_orders, owner_enable_orders, fulfillment_settings')
+        .eq('tenant_id', activeTenantId)
+        .order('created_at', { ascending: false })
+        .limit(100);
+
+      if (error) {
+        setStoresError(`تعذر جلب المتاجر: ${error.message}`);
+        return;
       }
-    });
+
+      const list = Array.isArray(data)
+        ? (data.filter((s: any) => Boolean(s && s.id && s.slug)) as Store[])
+        : [];
+      setStores(list);
+      setStoresLoaded(true);
+      setSelectedStoreSlug((prev) => prev || list[0]?.slug || '');
+    } catch (err: any) {
+      setStoresError(`تعذر جلب المتاجر: ${err?.message || 'خطأ غير متوقع'}`);
+    } finally {
+      setStoresLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    if (isOpen && !storesLoaded && !storesLoading) {
+      fetchTenantStores();
+    }
+  }, [isOpen, storesLoaded, storesLoading, fetchTenantStores]);
 
   useEffect(() => {
     if (currentStore?.slug) {
@@ -56,6 +88,21 @@ export const RadarQuickSwitcher: React.FC<RadarQuickSwitcherProps> = ({
   const handleClearTestCache = () => {
     setIsResetting(true);
     try {
+      const currentTenant = getActiveTenantConfig();
+      const currentHost = window.location.hostname.toLowerCase().replace(/^www\./, '');
+      const configuredDomain = (currentTenant.domain || '').toLowerCase().replace(/^www\./, '');
+      const isCustomTenantHost =
+        Boolean(configuredDomain && currentHost === configuredDomain) ||
+        currentHost.includes('sdeem') ||
+        currentHost.includes('sadim');
+      const pathMatch = window.location.pathname.match(/^\/t\/([^/]+)/i);
+      const savedOverride = sessionStorage.getItem('radar_active_tenant_override')?.trim().toLowerCase();
+      const targetUrl = isCustomTenantHost
+        ? `${window.location.origin}/`
+        : `${window.location.origin}/t/${encodeURIComponent(
+            pathMatch?.[1]?.toLowerCase() || savedOverride || currentTenant.tenantId || 'sadeem'
+          )}/`;
+
       localStorage.clear();
       sessionStorage.clear();
       if ('caches' in window) {
@@ -71,7 +118,7 @@ export const RadarQuickSwitcher: React.FC<RadarQuickSwitcherProps> = ({
 
       setResetSuccess(true);
       setTimeout(() => {
-        window.location.href = window.location.origin + '/';
+        window.location.href = targetUrl;
       }, 500);
     } catch (e) {
       console.error('Failed to clear cache:', e);
@@ -107,6 +154,8 @@ export const RadarQuickSwitcher: React.FC<RadarQuickSwitcherProps> = ({
   };
 
   const currentBadge = getPortalBadge(activePortal);
+  const selectedObj = stores.find((s) => s.slug === selectedStoreSlug);
+  const isSelectedScannerOnly = selectedObj ? !getStoreActiveModules(selectedObj).pos : false;
 
   return (
     <div className="fixed bottom-4 left-4 z-[9999] font-sans antialiased text-right" dir="rtl">
@@ -122,7 +171,7 @@ export const RadarQuickSwitcher: React.FC<RadarQuickSwitcherProps> = ({
           </div>
           <div className="text-right">
             <div className="text-[11px] font-black leading-tight flex items-center gap-1.5">
-              <span>تحكم رادار السريع</span>
+              <span>تحكم {tenantConfig.brandName} السريع</span>
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
             </div>
             <div className="text-[9px] text-slate-400 font-mono truncate max-w-[120px]">
@@ -171,7 +220,7 @@ export const RadarQuickSwitcher: React.FC<RadarQuickSwitcherProps> = ({
               <button
                 onClick={() => {
                   setIsOpen(false);
-                  window.location.href = window.location.origin + '/';
+                  onNavigate('join');
                 }}
                 className={`p-2 rounded-xl text-center border transition flex flex-col items-center gap-1 ${
                   activePortal === 'join'
@@ -186,7 +235,7 @@ export const RadarQuickSwitcher: React.FC<RadarQuickSwitcherProps> = ({
               <button
                 onClick={() => {
                   setIsOpen(false);
-                  window.location.href = window.location.origin + '/super-admin';
+                  onNavigate('super-admin');
                 }}
                 className={`p-2 rounded-xl text-center border transition flex flex-col items-center gap-1 ${
                   activePortal === 'super-admin'
@@ -201,7 +250,7 @@ export const RadarQuickSwitcher: React.FC<RadarQuickSwitcherProps> = ({
               <button
                 onClick={() => {
                   setIsOpen(false);
-                  window.location.href = window.location.origin + '/partner';
+                  onNavigate('partner');
                 }}
                 className={`p-2 rounded-xl text-center border transition flex flex-col items-center gap-1 ${
                   activePortal === 'partner'
@@ -218,23 +267,59 @@ export const RadarQuickSwitcher: React.FC<RadarQuickSwitcherProps> = ({
           {/* Store Testing Controls */}
           <div className="space-y-2 pt-1 border-t border-slate-800/80">
             <div className="flex items-center justify-between">
-              <span className="text-[10px] font-bold text-slate-400">اختبار متجر محدد:</span>
-              {stores.length > 0 && (
-                <span className="text-[9px] text-slate-500">{stores.length} متاجر متوفرة</span>
-              )}
+              <span className="text-[10px] font-bold text-slate-400">اختبار متجر محدد ({tenantConfig.brandName}):</span>
+              <div className="flex items-center gap-2">
+                {storesLoaded && !storesError && (
+                  <span className="text-[9px] text-slate-500">{stores.length} متاجر متوفرة</span>
+                )}
+                <button
+                  type="button"
+                  onClick={fetchTenantStores}
+                  disabled={storesLoading}
+                  className="p-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-white disabled:opacity-40 transition"
+                  title="تحديث قائمة المتاجر"
+                >
+                  <RefreshCw className={`w-3 h-3 ${storesLoading ? 'animate-spin' : ''}`} />
+                </button>
+              </div>
             </div>
+
+            {storesError && (
+              <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-[11px] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 text-rose-400" />
+                  <span className="truncate">{storesError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={fetchTenantStores}
+                  className="px-2 py-0.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 font-bold text-[10px] shrink-0"
+                >
+                  إعادة المحاولة
+                </button>
+              </div>
+            )}
 
             <select
               value={selectedStoreSlug}
               onChange={(e) => setSelectedStoreSlug(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white text-xs font-medium focus:outline-none focus:border-amber-400"
+              disabled={storesLoading}
+              className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white text-xs font-medium focus:outline-none focus:border-amber-400 disabled:opacity-50"
             >
-              <option value="">-- اختر متجراً لتجربته --</option>
-              {stores.map((s) => (
-                <option key={s.id || s.slug} value={s.slug}>
-                  {s.name} ({s.slug})
-                </option>
-              ))}
+              {storesLoading ? (
+                <option value="">جاري تحميل متاجر {tenantConfig.brandName}...</option>
+              ) : storesLoaded && stores.length === 0 ? (
+                <option value="">لا توجد متاجر مسجلة تحت {tenantConfig.brandName} حالياً</option>
+              ) : (
+                <>
+                  <option value="">-- اختر متجراً لتجربته --</option>
+                  {stores.map((s) => (
+                    <option key={s.id || s.slug} value={s.slug}>
+                      {s.name} ({s.slug})
+                    </option>
+                  ))}
+                </>
+              )}
             </select>
 
             <div className="grid grid-cols-3 gap-2">
@@ -242,7 +327,7 @@ export const RadarQuickSwitcher: React.FC<RadarQuickSwitcherProps> = ({
                 disabled={!selectedStoreSlug}
                 onClick={() => {
                   setIsOpen(false);
-                  window.location.href = `${window.location.origin}/${selectedStoreSlug}`;
+                  onNavigate('customer', selectedStoreSlug);
                 }}
                 className="p-2 rounded-xl bg-slate-900/80 border border-slate-800 hover:border-blue-500/50 disabled:opacity-40 text-slate-300 hover:text-blue-300 text-center transition flex flex-col items-center gap-1"
               >
@@ -250,29 +335,23 @@ export const RadarQuickSwitcher: React.FC<RadarQuickSwitcherProps> = ({
                 <span className="text-[10px] font-bold">محفظة الزبون</span>
               </button>
 
-              {(() => {
-                const selectedObj = stores.find((s) => s.slug === selectedStoreSlug);
-                const isSelectedScannerOnly = selectedObj ? !getStoreActiveModules(selectedObj).pos : false;
-                return (
-                  <button
-                    disabled={!selectedStoreSlug}
-                    onClick={() => {
-                      setIsOpen(false);
-                      window.location.href = `${window.location.origin}/${selectedStoreSlug}/${isSelectedScannerOnly ? 'scan' : 'pos'}`;
-                    }}
-                    className="p-2 rounded-xl bg-slate-900/80 border border-slate-800 hover:border-yellow-500/50 disabled:opacity-40 text-slate-300 hover:text-yellow-300 text-center transition flex flex-col items-center gap-1"
-                  >
-                    <span className="text-base">{isSelectedScannerOnly ? '📷' : '⚡'}</span>
-                    <span className="text-[10px] font-bold">{isSelectedScannerOnly ? 'ماسح الولاء' : 'كاشير المحل'}</span>
-                  </button>
-                );
-              })()}
+              <button
+                disabled={!selectedStoreSlug}
+                onClick={() => {
+                  setIsOpen(false);
+                  onNavigate(isSelectedScannerOnly ? 'scanner' : 'cashier', selectedStoreSlug);
+                }}
+                className="p-2 rounded-xl bg-slate-900/80 border border-slate-800 hover:border-yellow-500/50 disabled:opacity-40 text-slate-300 hover:text-yellow-300 text-center transition flex flex-col items-center gap-1"
+              >
+                <span className="text-base">{isSelectedScannerOnly ? '📷' : '⚡'}</span>
+                <span className="text-[10px] font-bold">{isSelectedScannerOnly ? 'ماسح الولاء' : 'كاشير المحل'}</span>
+              </button>
 
               <button
                 disabled={!selectedStoreSlug}
                 onClick={() => {
                   setIsOpen(false);
-                  window.location.href = `${window.location.origin}/${selectedStoreSlug}/admin`;
+                  onNavigate('admin', selectedStoreSlug);
                 }}
                 className="p-2 rounded-xl bg-slate-900/80 border border-slate-800 hover:border-purple-500/50 disabled:opacity-40 text-slate-300 hover:text-purple-300 text-center transition flex flex-col items-center gap-1"
               >
@@ -286,7 +365,7 @@ export const RadarQuickSwitcher: React.FC<RadarQuickSwitcherProps> = ({
                 disabled={!selectedStoreSlug}
                 onClick={() => {
                   setIsOpen(false);
-                  window.location.href = `${window.location.origin}/?store=${selectedStoreSlug}&portal=driver`;
+                  onNavigate('driver', selectedStoreSlug);
                 }}
                 className="p-2 rounded-xl bg-slate-900/80 border border-slate-800 hover:border-amber-500/50 disabled:opacity-40 text-slate-300 hover:text-amber-400 text-center transition flex flex-col items-center gap-1"
               >
@@ -298,7 +377,7 @@ export const RadarQuickSwitcher: React.FC<RadarQuickSwitcherProps> = ({
                 disabled={!selectedStoreSlug}
                 onClick={() => {
                   setIsOpen(false);
-                  window.location.href = `${window.location.origin}/${selectedStoreSlug}/kds`;
+                  onNavigate('kds', selectedStoreSlug);
                 }}
                 className="p-2 rounded-xl bg-slate-900/80 border border-slate-800 hover:border-orange-500/50 disabled:opacity-40 text-slate-300 hover:text-orange-400 text-center transition flex flex-col items-center gap-1"
               >

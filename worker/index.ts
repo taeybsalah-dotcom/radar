@@ -1,5 +1,13 @@
+import {
+  deriveApplePassAuthToken,
+  parsePassSerial,
+  sha256Hex,
+} from './applePassAuth';
+
 export interface Env {
   ASSETS: { fetch: typeof fetch };
+  APNS_CERT?: { fetch: typeof fetch };
+  PASSKIT_AUTH_SECRET?: string;
   GEMINI_API_KEY?: string;
   VITE_SUPABASE_URL?: string;
   SUPABASE_URL?: string;
@@ -13,7 +21,7 @@ export interface Env {
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
   'Access-Control-Allow-Headers':
     'Content-Type, Authorization, x-moyasar-signature, x-webhook-signature, x-signature, x-staff-token',
 };
@@ -693,6 +701,596 @@ async function handleParseMenu(request: Request, env: Env): Promise<Response> {
   }
 }
 
+const RESERVED_SLUGS = new Set([
+  '',
+  'join',
+  'admin',
+  'login',
+  'logout',
+  'clean',
+  'api',
+  'assets',
+  'sounds',
+  'partner',
+  'merchant',
+  'cashier',
+  'kds',
+  'kitchen',
+  'driver',
+  'dashboard',
+  'app',
+  'super-admin',
+  'superadmin',
+  'pos',
+  'scan',
+  'scanner',
+  'track',
+  'onboarding',
+  'owner',
+  'store',
+  'store-admin',
+  't',
+]);
+
+function isStaticFilePath(pathname: string): boolean {
+  const lower = pathname.toLowerCase();
+  if (
+    lower.startsWith('/assets/') ||
+    lower.startsWith('/sounds/') ||
+    lower === '/sw.js' ||
+    lower.startsWith('/favicon') ||
+    lower.startsWith('/icon-')
+  ) {
+    return true;
+  }
+  return /\.(js|css|png|jpg|jpeg|webp|svg|ico|gif|woff|woff2|ttf|map|mp3|wav|ogg|txt|xml|traineddata)$/.test(lower);
+}
+
+function detectIconMimeType(iconUrl: string): string {
+  const lower = iconUrl.toLowerCase();
+  if (lower.startsWith('data:image/svg') || lower.includes('.svg')) return 'image/svg+xml';
+  if (lower.startsWith('data:image/webp') || lower.includes('.webp')) return 'image/webp';
+  if (lower.startsWith('data:image/jpeg') || lower.includes('.jpg') || lower.includes('.jpeg')) return 'image/jpeg';
+  return 'image/png';
+}
+
+function normalizePortalName(raw: string): string {
+  const p = (raw || '').trim().toLowerCase();
+  if (p === 'pos') return 'cashier';
+  if (p === 'scan' || p === 'loyalty') return 'scanner';
+  if (p === 'merchant' || p === 'store') return 'admin';
+  if (p === 'kitchen') return 'kds';
+  if (p === 'superadmin' || p === 'owner') return 'super-admin';
+  return p || 'customer';
+}
+
+function buildCanonicalStorePath(slug: string, portal: string): string {
+  const cleanSlug = encodeURIComponent(slug.trim().toLowerCase());
+  const p = normalizePortalName(portal);
+  if (p === 'cashier') return `/${cleanSlug}/cashier`;
+  if (p === 'scanner') return `/${cleanSlug}/scan`;
+  if (p === 'admin') return `/${cleanSlug}/admin`;
+  if (p === 'kds') return `/${cleanSlug}/kds`;
+  if (p === 'driver') return `/${cleanSlug}/driver`;
+  return `/${cleanSlug}`;
+}
+
+function buildCanonicalTenantPath(tenantSlug: string, portal: string): string {
+  const cleanTenant = encodeURIComponent(tenantSlug.trim().toLowerCase());
+  const p = normalizePortalName(portal);
+  if (p === 'super-admin') return `/t/${cleanTenant}/super-admin`;
+  if (p === 'partner') return `/t/${cleanTenant}/partner`;
+  return `/t/${cleanTenant}`;
+}
+
+async function resolveDynamicPwaMetadata(url: URL, env: Env, requestHeaders?: Headers) {
+  let storeSlug = '';
+  let portal = '';
+  let tenantParam = '';
+  const rawStartUrl = (url.searchParams.get('start_url') || '').trim();
+
+  const segments = url.pathname
+    .toLowerCase()
+    .split('/')
+    .filter(Boolean)
+    .map((s) => decodeURIComponent(s).trim());
+
+  // a) /t/:tenantSlug or /t/:tenantSlug/:subPortal
+  if (segments[0] === 't' && segments[1]) {
+    tenantParam = segments[1];
+    portal = segments[2] ? normalizePortalName(segments[2]) : 'join';
+  } else if (
+    segments.length >= 2 &&
+    !RESERVED_SLUGS.has(segments[0]) &&
+    ['cashier', 'pos', 'scan', 'scanner', 'loyalty', 'admin', 'merchant', 'store', 'kds', 'kitchen', 'driver'].includes(segments[1])
+  ) {
+    // b1) /:slug/(cashier|pos|scan|scanner|loyalty|admin|merchant|store|kds|kitchen|driver)
+    storeSlug = segments[0];
+    portal = normalizePortalName(segments[1]);
+  } else if (
+    segments.length >= 2 &&
+    ['app', 'cashier', 'pos', 'scan', 'scanner', 'admin', 'kds', 'driver'].includes(segments[0])
+  ) {
+    // b2) /(app|cashier|pos|scan|scanner|admin|kds|driver)/:slug
+    storeSlug = segments[1];
+    portal = segments[0] === 'app' ? 'customer' : normalizePortalName(segments[0]);
+  } else if (segments.length === 1 && !RESERVED_SLUGS.has(segments[0]) && !segments[0].includes('.')) {
+    // c) /:slug
+    storeSlug = segments[0];
+    portal = normalizePortalName(url.searchParams.get('portal') || 'customer');
+  } else {
+    // d) Query param / reserved pathname fallback
+    storeSlug = (url.searchParams.get('store') || '').trim().toLowerCase();
+    tenantParam = (url.searchParams.get('tenant') || '').trim().toLowerCase();
+    const qPortal = (url.searchParams.get('portal') || '').trim().toLowerCase();
+    if (qPortal) {
+      portal = normalizePortalName(qPortal);
+    } else if (segments[0] === 'partner') {
+      portal = 'partner';
+    } else if (segments[0] === 'super-admin' || segments[0] === 'superadmin' || segments[0] === 'owner') {
+      portal = 'super-admin';
+    } else if (segments[0] === 'join') {
+      portal = 'join';
+    } else {
+      portal = storeSlug ? 'customer' : 'join';
+    }
+  }
+
+  const isTenantPortal =
+    portal === 'super-admin' ||
+    portal === 'partner' ||
+    portal === 'join' ||
+    portal === 'partner-landing';
+
+  const { supabaseUrl, anonKey, serviceRoleKey } = resolveSupabaseCredentials(env, requestHeaders);
+  const activeKey = anonKey || serviceRoleKey;
+
+  let resolvedStartUrl = `${url.origin}/`;
+  let resolvedScope = `${url.origin}/`;
+  let resolvedId = '/';
+
+  if (rawStartUrl) {
+    try {
+      const parsedStart = new URL(rawStartUrl, url.origin);
+      if (parsedStart.origin === url.origin) {
+        resolvedStartUrl = parsedStart.href;
+        resolvedScope = `${url.origin}${parsedStart.pathname}`;
+        resolvedId = parsedStart.pathname;
+      }
+    } catch {}
+  }
+
+  let manifestName = 'المنصة السحابية';
+  let manifestShortName = 'المنصة';
+  let manifestDesc = 'منظومة الولاء ونقاط البيع السحابية الذكية';
+  let themeColor = '#F59E0B';
+  let bgColor = '#0B0F17';
+  let iconUrl = `${url.origin}/favicon.png`;
+  let canonicalPath = '/';
+
+  let storeResolved = false;
+  if (storeSlug && !isTenantPortal && activeKey) {
+    try {
+      const storeRes = await callSupabaseRpc(
+        supabaseUrl,
+        activeKey,
+        activeKey,
+        'get_public_store_by_slug',
+        { p_slug: storeSlug }
+      );
+      const s = storeRes.ok ? storeRes.data : null;
+      if (s && s.name) {
+        storeResolved = true;
+        const sName = String(s.name).trim();
+        const sLogo = s.logo_url || s.fulfillment_settings?.logo_url || '';
+        themeColor = s.secondary_color || '#F59E0B';
+        bgColor = s.primary_color || '#0F172A';
+
+        canonicalPath = buildCanonicalStorePath(storeSlug, portal);
+        resolvedStartUrl = `${url.origin}${canonicalPath}`;
+        resolvedScope = `${url.origin}${canonicalPath}`;
+        resolvedId = canonicalPath;
+
+        if (portal === 'cashier') {
+          manifestName = `${sName} - الكاشير`;
+          manifestShortName = `${sName} POS`;
+        } else if (portal === 'admin') {
+          manifestName = `${sName} - الإدارة`;
+          manifestShortName = `${sName} إدارة`;
+        } else if (portal === 'scanner') {
+          manifestName = `${sName} - ماسح الولاء`;
+          manifestShortName = `${sName} ماسح`;
+        } else if (portal === 'kds') {
+          manifestName = `${sName} - المطبخ`;
+          manifestShortName = `${sName} KDS`;
+        } else if (portal === 'driver') {
+          manifestName = `${sName} - السائق`;
+          manifestShortName = `${sName} سائق`;
+        } else {
+          manifestName = sName;
+          manifestShortName = sName;
+        }
+        manifestDesc = sName;
+
+        if (sLogo && typeof sLogo === 'string' && sLogo.trim()) {
+          const cleanLogo = sLogo.trim();
+          iconUrl =
+            cleanLogo.startsWith('http') || cleanLogo.startsWith('data:')
+              ? cleanLogo
+              : `${url.origin}${cleanLogo.startsWith('/') ? cleanLogo : '/' + cleanLogo}`;
+        }
+      }
+    } catch {}
+  }
+
+  if (!storeResolved) {
+    let tenantName = '';
+    let tenantLogo = '';
+    let tenantTagline = '';
+    let resolvedTenantId = tenantParam;
+    if (activeKey) {
+      try {
+        const hostLookup = tenantParam || url.hostname;
+        const tenantRes = await callSupabaseRpc(
+          supabaseUrl,
+          activeKey,
+          activeKey,
+          'get_active_tenant_by_domain',
+          { p_host: hostLookup }
+        );
+        const t = tenantRes.ok ? tenantRes.data : null;
+        if (t && (t.brand_name || t.name)) {
+          resolvedTenantId = String(t.id || t.slug || resolvedTenantId || '').trim().toLowerCase();
+          tenantName = String(t.brand_name || t.name).trim();
+          tenantLogo = String(t.favicon_url || t.logo_url || '').trim();
+          tenantTagline = String(t.tagline || '').trim();
+          themeColor = t.primary_color_hex || themeColor;
+        }
+      } catch {}
+    }
+
+    if (!tenantName) {
+      const isSadeem =
+        tenantParam.includes('sadeem') ||
+        tenantParam.includes('sdeem') ||
+        url.hostname.includes('sdeemalathr') ||
+        url.hostname.includes('sadim');
+      tenantName = isSadeem ? 'سديم الأثر' : 'رادار';
+      if (!resolvedTenantId) resolvedTenantId = isSadeem ? 'sadeem' : 'radar';
+      if (isSadeem) themeColor = '#10B981';
+    }
+
+    if (tenantParam) {
+      canonicalPath = buildCanonicalTenantPath(tenantParam, portal);
+      resolvedStartUrl = `${url.origin}${canonicalPath}`;
+      resolvedScope = `${url.origin}${canonicalPath}`;
+      resolvedId = canonicalPath;
+    } else {
+      canonicalPath =
+        portal === 'super-admin'
+          ? '/super-admin'
+          : portal === 'partner'
+          ? '/partner'
+          : url.pathname === '/join' || url.pathname === '/join/'
+          ? '/join'
+          : '/';
+      resolvedStartUrl = `${url.origin}${canonicalPath}`;
+      resolvedScope = `${url.origin}${canonicalPath === '/' ? '/' : canonicalPath}`;
+      resolvedId = canonicalPath === '/' ? `/tenant/${resolvedTenantId || 'default'}` : canonicalPath;
+    }
+
+    manifestName =
+      portal === 'partner' || portal === 'partner-landing'
+        ? `شركاء ${tenantName}`
+        : portal === 'join'
+        ? `انضم إلى ${tenantName}`
+        : tenantName;
+    manifestShortName = tenantName;
+    manifestDesc = tenantTagline || `منظومة ${tenantName} السحابية الذكية`;
+
+    if (tenantLogo) {
+      iconUrl =
+        tenantLogo.startsWith('http') || tenantLogo.startsWith('data:')
+          ? tenantLogo
+          : `${url.origin}${tenantLogo.startsWith('/') ? tenantLogo : '/' + tenantLogo}`;
+    }
+  }
+
+  const manifestParams = new URLSearchParams();
+  manifestParams.set('portal', portal);
+  if (storeSlug && !isTenantPortal) manifestParams.set('store', storeSlug);
+  if (tenantParam) manifestParams.set('tenant', tenantParam);
+  manifestParams.set('start_url', canonicalPath);
+
+  return {
+    manifestName,
+    manifestShortName,
+    manifestDesc,
+    resolvedStartUrl,
+    resolvedScope,
+    resolvedId,
+    themeColor,
+    bgColor,
+    iconUrl,
+    manifestHref: `/api/manifest?${manifestParams.toString()}`,
+  };
+}
+
+// ==============================================================================
+// 🍎 APPLE PASSKIT WEB SERVICE & LIVE APNs SILENT PUSH HANDLERS
+// ==============================================================================
+function extractApplePassAuthToken(request: Request): string {
+  const auth = request.headers.get('authorization') || request.headers.get('Authorization') || '';
+  const m = auth.match(/^\s*ApplePass\s+(.+)\s*$/i);
+  return m ? m[1].trim() : '';
+}
+
+async function verifyPassAuthorization(
+  request: Request,
+  serialNumber: string,
+  env: Env
+): Promise<{ valid: boolean; tokenHash: string }> {
+  const provided = extractApplePassAuthToken(request);
+  if (!provided) return { valid: false, tokenHash: '' };
+  const expected = await deriveApplePassAuthToken(serialNumber, env.PASSKIT_AUTH_SECRET);
+  if (!timingSafeEqualHex(provided, expected)) {
+    return { valid: false, tokenHash: '' };
+  }
+  const tokenHash = await sha256Hex(provided);
+  return { valid: true, tokenHash };
+}
+
+async function handleApplePassKit(request: Request, url: URL, env: Env): Promise<Response> {
+  const { supabaseUrl, anonKey, serviceRoleKey } = resolveSupabaseCredentials(env, request.headers);
+  const bearer = serviceRoleKey || anonKey;
+  const subPath = url.pathname.replace(/^\/api\/wallet\/apple-passkit/i, '');
+
+  // 1. Register or Unregister iPhone PassKit Device
+  const regMatch = subPath.match(/^\/v1\/devices\/([^/]+)\/registrations\/([^/]+)\/([^/]+)\/?$/i);
+  if (regMatch) {
+    const deviceId = decodeURIComponent(regMatch[1]);
+    const passTypeId = decodeURIComponent(regMatch[2]);
+    const serial = decodeURIComponent(regMatch[3]);
+
+    const authCheck = await verifyPassAuthorization(request, serial, env);
+    if (!authCheck.valid) {
+      return new Response(null, { status: 401 });
+    }
+
+    if (request.method === 'POST') {
+      let body: any = {};
+      try {
+        body = await request.json();
+      } catch {
+        return new Response(null, { status: 400 });
+      }
+      const pushToken = String(body?.pushToken || '').trim();
+      const parsed = parsePassSerial(serial);
+      if (!pushToken || !parsed) {
+        return new Response(null, { status: 400 });
+      }
+
+      const rpc = await callSupabaseRpc(supabaseUrl, anonKey, bearer, 'passkit_register_device', {
+        p_device_id: deviceId,
+        p_push_token: pushToken,
+        p_pass_type_id: passTypeId,
+        p_serial_number: serial,
+        p_store_id: parsed.storeId,
+        p_customer_id: parsed.customerId,
+        p_auth_token_hash: authCheck.tokenHash,
+      });
+      if (!rpc.ok || !rpc.data?.success) {
+        return new Response(null, { status: 404 });
+      }
+      return new Response(null, { status: rpc.data.created ? 201 : 200 });
+    }
+
+    if (request.method === 'DELETE') {
+      await callSupabaseRpc(supabaseUrl, anonKey, bearer, 'passkit_unregister_device', {
+        p_device_id: deviceId,
+        p_pass_type_id: passTypeId,
+        p_serial_number: serial,
+        p_auth_token_hash: authCheck.tokenHash,
+      });
+      return new Response(null, { status: 200 });
+    }
+
+    return new Response(null, { status: 405 });
+  }
+
+  // 2. List Updated Serial Numbers for an iPhone
+  const listMatch = subPath.match(/^\/v1\/devices\/([^/]+)\/registrations\/([^/]+)\/?$/i);
+  if (listMatch && request.method === 'GET') {
+    const deviceId = decodeURIComponent(listMatch[1]);
+    const passTypeId = decodeURIComponent(listMatch[2]);
+    const updatedSince = url.searchParams.get('passesUpdatedSince') || null;
+
+    const rpc = await callSupabaseRpc(supabaseUrl, anonKey, bearer, 'passkit_list_updated_passes', {
+      p_device_id: deviceId,
+      p_pass_type_id: passTypeId,
+      p_updated_since: updatedSince,
+    });
+
+    const serials: string[] = Array.isArray(rpc.data?.serial_numbers) ? rpc.data.serial_numbers : [];
+    if (serials.length === 0) {
+      return new Response(null, { status: 204 });
+    }
+
+    return new Response(
+      JSON.stringify({
+        serialNumbers: serials,
+        lastUpdated: String(rpc.data?.last_updated || Math.floor(Date.now() / 1000)),
+      }),
+      {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      }
+    );
+  }
+
+  // 3. Download Latest Signed .pkpass Bundle for iPhone Wallet Update
+  const passMatch = subPath.match(/^\/v1\/passes\/([^/]+)\/([^/]+)\/?$/i);
+  if (passMatch && request.method === 'GET') {
+    const serial = decodeURIComponent(passMatch[2]);
+    const authCheck = await verifyPassAuthorization(request, serial, env);
+    if (!authCheck.valid) {
+      return new Response(null, { status: 401 });
+    }
+
+    const parsed = parsePassSerial(serial);
+    if (!parsed) {
+      return new Response(null, { status: 404 });
+    }
+
+    const upstreamUrl = `https://sdeemalathr.com/api/wallet/apple-pass?store_id=${encodeURIComponent(
+      parsed.storeId
+    )}&customer_id=${encodeURIComponent(parsed.customerId)}&_t=${Date.now()}`;
+    const passRes = await fetch(upstreamUrl, { method: 'GET' });
+    if (!passRes.ok) {
+      return new Response(null, { status: passRes.status });
+    }
+
+    const pkpassBytes = await passRes.arrayBuffer();
+    return new Response(pkpassBytes, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/vnd.apple.pkpass',
+        'Last-Modified': new Date().toUTCString(),
+        'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+      },
+    });
+  }
+
+  // 4. Apple Wallet Diagnostic Logs Endpoint
+  if (subPath === '/v1/log' && request.method === 'POST') {
+    try {
+      const logBody = await request.text();
+      console.warn('[ApplePassKit Diagnostic Log]', logBody);
+    } catch {}
+    return new Response(null, { status: 200 });
+  }
+
+  return new Response(null, { status: 404 });
+}
+
+async function handleApplePush(request: Request, env: Env): Promise<Response> {
+  if (request.method !== 'POST') {
+    return jsonResponse({ success: false, error: 'Method not allowed' }, 405);
+  }
+
+  let body: any = {};
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ success: false, error: 'Invalid JSON body' }, 400);
+  }
+
+  const storeId = String(body?.store_id || '').trim();
+  const customerId = body?.customer_id ? String(body.customer_id).trim() : null;
+  const phone = body?.phone ? String(body.phone).trim() : null;
+  const broadcast = Boolean(body?.broadcast);
+
+  if (!storeId) {
+    return jsonResponse({ success: false, error: 'store_id is required' }, 400);
+  }
+
+  const { supabaseUrl, anonKey, serviceRoleKey } = resolveSupabaseCredentials(env, request.headers);
+  const bearer = serviceRoleKey || anonKey;
+
+  const rpc = await callSupabaseRpc(supabaseUrl, anonKey, bearer, 'passkit_get_push_targets', {
+    p_store_id: storeId,
+    p_customer_id: customerId,
+    p_phone: phone,
+    p_broadcast: broadcast,
+  });
+
+  const targets: Array<{
+    push_token: string;
+    pass_type_id: string;
+    serial_number: string;
+    device_library_id: string;
+  }> = Array.isArray(rpc.data?.targets) ? rpc.data.targets : [];
+
+  if (targets.length === 0) {
+    return jsonResponse({ success: true, total: 0, sent: 0, failed: 0, note: 'No registered Apple Wallet devices' });
+  }
+
+  if (!env.APNS_CERT || typeof env.APNS_CERT.fetch !== 'function') {
+    return jsonResponse(
+      {
+        success: false,
+        total: targets.length,
+        sent: 0,
+        failed: targets.length,
+        error: 'APNS_CERT mTLS binding not configured on Worker',
+      },
+      500
+    );
+  }
+
+  let sent = 0;
+  let failed = 0;
+  const results: Array<{ status: number; reason?: string }> = [];
+
+  for (const t of targets) {
+    try {
+      const apnsRes = await env.APNS_CERT.fetch(
+        `https://api.push.apple.com/3/device/${encodeURIComponent(t.push_token)}`,
+        {
+          method: 'POST',
+          headers: {
+            'apns-topic': t.pass_type_id || 'pass.com.sdeemalathr.loyalty',
+            'apns-push-type': 'background',
+            'apns-priority': '5',
+            'content-type': 'application/json',
+          },
+          body: '{}',
+        }
+      );
+
+      if (apnsRes.status === 200) {
+        sent += 1;
+        results.push({ status: 200 });
+      } else {
+        failed += 1;
+        let reason = '';
+        try {
+          const errJson: any = await apnsRes.json();
+          reason = String(errJson?.reason || '');
+        } catch {}
+        results.push({ status: apnsRes.status, ...(reason ? { reason } : {}) });
+        if (apnsRes.status === 410 || reason === 'Unregistered') {
+          await callSupabaseRpc(supabaseUrl, anonKey, bearer, 'passkit_remove_dead_push_token', {
+            p_push_token: t.push_token,
+          }).catch(() => {});
+        }
+      }
+    } catch (e: any) {
+      failed += 1;
+      results.push({ status: 0, reason: e?.message || 'APNs fetch exception' });
+    }
+  }
+
+  return jsonResponse({
+    success: sent > 0 || failed === 0,
+    total: targets.length,
+    sent,
+    failed,
+    results,
+  });
+}
+
+function escapeHtmlAttr(val: string): string {
+  return val
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     if (request.method === 'OPTIONS') {
@@ -700,6 +1298,25 @@ export default {
     }
 
     const url = new URL(request.url);
+    const pathnameLower = url.pathname.toLowerCase();
+
+    // 0. Fast-path static files (zero DB overhead)
+    if (request.method === 'GET' && isStaticFilePath(pathnameLower)) {
+      const staticRes = await env.ASSETS.fetch(request);
+      const isHashedAsset =
+        pathnameLower.startsWith('/assets/') && (pathnameLower.endsWith('.js') || pathnameLower.endsWith('.css'));
+      const headers = new Headers(staticRes.headers);
+      if (isHashedAsset) {
+        headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+      } else {
+        headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+      }
+      return new Response(staticRes.body, {
+        status: staticRes.status,
+        statusText: staticRes.statusText,
+        headers,
+      });
+    }
 
     // 1. AI Menu Parse Route
     if (url.pathname === '/api/ai/parse-menu' && request.method === 'POST') {
@@ -716,7 +1333,15 @@ export default {
       return handleSandboxWebhook(request, env);
     }
 
-    // 4. Central Digital Wallet Passes Route (Apple & Google Wallet pass generation)
+    // 4. Apple PassKit Web Service & Live Push Endpoints (Handled directly with mTLS APNS_CERT)
+    if (url.pathname.startsWith('/api/wallet/apple-passkit/')) {
+      return handleApplePassKit(request, url, env);
+    }
+    if (url.pathname === '/api/wallet/apple-push') {
+      return handleApplePush(request, env);
+    }
+
+    // 5. Central Digital Wallet Passes Route (Apple & Google Wallet pass generation)
     if (url.pathname.startsWith('/api/wallet/')) {
       const targetUrl = new URL(request.url);
       targetUrl.hostname = 'sdeemalathr.com';
@@ -726,54 +1351,131 @@ export default {
       return fetch(proxyRequest);
     }
 
-    // 5. Dynamic Web App Manifest Route
+    // 5. Dynamic Web App Manifest Route (Store-aware & Tenant-aware)
     if (url.pathname === '/api/manifest' || url.pathname === '/manifest.webmanifest' || url.pathname === '/manifest.json') {
-      const isSadeem = url.hostname.includes('sdeemalathr') || url.hostname.includes('sadim');
-      const brandName = isSadeem ? 'سديم الأثر' : 'رادار';
-      const themeColor = isSadeem ? '#10B981' : '#F59E0B';
+      const meta = await resolveDynamicPwaMetadata(url, env, request.headers);
+      const iconMime = detectIconMimeType(meta.iconUrl);
+
       const manifest = {
-        name: `منصة ${brandName} للولاء الذكي`,
-        short_name: brandName,
-        description: `منصة ${brandName} لإدارة نقاط البيع وبرامج الولاء والمكافآت الذكية`,
-        start_url: `${url.origin}/`,
-        scope: `${url.origin}/`,
+        id: meta.resolvedId,
+        name: meta.manifestName,
+        short_name: meta.manifestShortName,
+        description: meta.manifestDesc,
+        start_url: meta.resolvedStartUrl,
+        scope: meta.resolvedScope,
         display: 'standalone',
-        background_color: '#0B0F17',
-        theme_color: themeColor,
+        background_color: meta.bgColor,
+        theme_color: meta.themeColor,
+        orientation: 'portrait',
         icons: [
           {
-            src: `${url.origin}/favicon.png`,
+            src: meta.iconUrl,
             sizes: '192x192 512x512',
-            type: 'image/png',
+            type: iconMime,
             purpose: 'any maskable',
+          },
+          {
+            src: meta.iconUrl,
+            sizes: '192x192',
+            type: iconMime,
+            purpose: 'any',
           },
         ],
       };
+
       return new Response(JSON.stringify(manifest), {
         status: 200,
         headers: {
           'Content-Type': 'application/manifest+json; charset=utf-8',
-          'Cache-Control': 'public, max-age=3600',
+          'Cache-Control': 'no-cache, no-store, must-revalidate',
           ...CORS_HEADERS,
         },
       });
     }
 
-    // 6. Serve static assets with anti-stale caching rules
-    const response = await env.ASSETS.fetch(request);
+    // 5.5 Canonical Clean-Path 302 Redirects for Legacy Query & /app/:slug URLs
+    if (request.method === 'GET' && !url.searchParams.has('reset')) {
+      const rawStore = (url.searchParams.get('store') || '').trim().toLowerCase();
+      const rawTenant = (url.searchParams.get('tenant') || '').trim().toLowerCase();
+      const rawPortal = (url.searchParams.get('portal') || '').trim().toLowerCase();
 
-    const pathname = url.pathname.toLowerCase();
-    const isHashedAsset =
-      pathname.startsWith('/assets/') && (pathname.endsWith('.js') || pathname.endsWith('.css'));
+      if ((url.pathname === '/' || url.pathname === '') && rawStore) {
+        const portal = normalizePortalName(rawPortal || 'customer');
+        if (['customer', 'cashier', 'scanner', 'admin', 'kds', 'driver'].includes(portal)) {
+          const target = new URL(buildCanonicalStorePath(rawStore, portal), url.origin);
+          url.searchParams.forEach((v, k) => {
+            if (k !== 'store' && k !== 'portal') target.searchParams.set(k, v);
+          });
+          return Response.redirect(target.toString(), 302);
+        }
+      }
+
+      if ((url.pathname === '/' || url.pathname === '') && rawTenant && !rawStore) {
+        const portal = normalizePortalName(rawPortal || 'join');
+        const target = new URL(buildCanonicalTenantPath(rawTenant, portal), url.origin);
+        url.searchParams.forEach((v, k) => {
+          if (k !== 'tenant' && k !== 'portal') target.searchParams.set(k, v);
+        });
+        return Response.redirect(target.toString(), 302);
+      }
+
+      const appMatch = url.pathname.match(/^\/app\/([^/]+)\/?$/i);
+      if (appMatch) {
+        const slug = decodeURIComponent(appMatch[1]).trim().toLowerCase();
+        if (slug && !RESERVED_SLUGS.has(slug)) {
+          const target = new URL(buildCanonicalStorePath(slug, 'customer'), url.origin);
+          url.searchParams.forEach((v, k) => target.searchParams.set(k, v));
+          return Response.redirect(target.toString(), 302);
+        }
+      }
+    }
+
+    // 6. Serve SPA HTML with Edge PWA Meta & Manifest Injection for iOS Safari
+    let response: Response;
+    try {
+      response = await env.ASSETS.fetch(request);
+    } catch {
+      response = await env.ASSETS.fetch(new Request(new URL('/index.html', url.origin).toString(), { method: 'GET' }));
+    }
 
     const headers = new Headers(response.headers);
+    headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+    headers.set('Pragma', 'no-cache');
+    headers.set('Expires', '0');
 
-    if (isHashedAsset) {
-      headers.set('Cache-Control', 'public, max-age=31536000, immutable');
-    } else {
-      headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
-      headers.set('Pragma', 'no-cache');
-      headers.set('Expires', '0');
+    const contentType = (headers.get('content-type') || '').toLowerCase();
+    if (request.method === 'GET' && contentType.includes('text/html')) {
+      const fallbackResponse = response.clone();
+      try {
+        const meta = await resolveDynamicPwaMetadata(url, env, request.headers);
+        let html = await response.text();
+        const safeTitle = escapeHtmlAttr(meta.manifestShortName);
+        const safeManifestHref = escapeHtmlAttr(meta.manifestHref);
+        const safeIcon = escapeHtmlAttr(meta.iconUrl);
+
+        html = html.replace(/<title>[\s\S]*?<\/title>/i, () => `<title>${safeTitle}</title>`);
+        html = html.replace(
+          /<meta\s+name="apple-mobile-web-app-title"\s+content="[^"]*"\s*\/?>/i,
+          () => `<meta name="apple-mobile-web-app-title" content="${safeTitle}" />`
+        );
+        html = html.replace(
+          /<link\s+rel="manifest"\s+href="[^"]*"\s+id="app-manifest"\s*\/?>/i,
+          () => `<link rel="manifest" href="${safeManifestHref}" id="app-manifest" />\n    <link rel="apple-touch-icon" href="${safeIcon}" />`
+        );
+
+        headers.delete('content-length');
+        return new Response(html, {
+          status: response.status,
+          statusText: response.statusText,
+          headers,
+        });
+      } catch {
+        return new Response(fallbackResponse.body, {
+          status: fallbackResponse.status,
+          statusText: fallbackResponse.statusText,
+          headers,
+        });
+      }
     }
 
     return new Response(response.body, {

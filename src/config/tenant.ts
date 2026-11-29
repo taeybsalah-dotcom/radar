@@ -2,6 +2,69 @@
  * 🏢 WHITE-LABEL TENANT CONFIGURATION INTERFACE
  * Everything that personalizes the platform for a dedicated Wholesaler/Reseller
  */
+export type TenantOperatingMode = 'full' | 'loyalty_only' | 'pos_only' | 'custom';
+
+export interface TenantAllowedModules {
+  loyalty: boolean;
+  pos: boolean;
+  orders: boolean;
+  bookings: boolean;
+  kds: boolean;
+  drivers: boolean;
+  inventory: boolean;
+}
+
+export const DEFAULT_TENANT_ALLOWED_MODULES: TenantAllowedModules = {
+  loyalty: true,
+  pos: true,
+  orders: true,
+  bookings: true,
+  kds: true,
+  drivers: true,
+  inventory: true,
+};
+
+export function resolveTenantAllowedModules(
+  mode?: string | null,
+  rawModules?: Partial<TenantAllowedModules> | null
+): TenantAllowedModules {
+  const cleanMode = (mode || 'full').trim().toLowerCase();
+  if (cleanMode === 'loyalty_only') {
+    return {
+      loyalty: true,
+      pos: false,
+      orders: false,
+      bookings: false,
+      kds: false,
+      drivers: false,
+      inventory: false,
+    };
+  }
+  if (cleanMode === 'pos_only') {
+    return {
+      loyalty: false,
+      pos: true,
+      orders: true,
+      bookings: true,
+      kds: true,
+      drivers: true,
+      inventory: true,
+    };
+  }
+  if (cleanMode === 'custom' && rawModules && typeof rawModules === 'object') {
+    return {
+      loyalty: rawModules.loyalty !== false,
+      pos: rawModules.pos !== false,
+      orders: rawModules.orders !== false,
+      bookings: rawModules.bookings !== false,
+      kds: rawModules.kds !== false,
+      drivers: rawModules.drivers !== false,
+      inventory: rawModules.inventory !== false,
+    };
+  }
+  return { ...DEFAULT_TENANT_ALLOWED_MODULES };
+}
+
 export interface WhiteLabelTenantConfig {
   tenantId: string;
   brandName: string;
@@ -18,11 +81,21 @@ export interface WhiteLabelTenantConfig {
   pwaAppName: string;
   copyrightHolder: string;
   isWhiteLabelTenant: boolean;
+  operatingMode: TenantOperatingMode;
+  allowedModules: TenantAllowedModules;
 }
 
 export function getTargetTenantHost(): string {
   if (typeof window === 'undefined') return 'myradar.sarl';
   try {
+    const tenantPathMatch = window.location.pathname.match(/^\/t\/([^/]+)/i);
+    if (tenantPathMatch && tenantPathMatch[1]) {
+      const pathTenant = decodeURIComponent(tenantPathMatch[1]).trim().toLowerCase();
+      if (pathTenant) {
+        sessionStorage.setItem('radar_active_tenant_override', pathTenant);
+        return pathTenant;
+      }
+    }
     const params = new URLSearchParams(window.location.search);
     const tenantParam = params.get('tenant')?.trim().toLowerCase();
     if (tenantParam) {
@@ -60,6 +133,8 @@ const SADEEM_PROFILE: WhiteLabelTenantConfig = {
   pwaAppName: 'سديم الأثر POS',
   copyrightHolder: 'مؤسسة سديم الأثر لتقنية المعلومات',
   isWhiteLabelTenant: true,
+  operatingMode: 'full',
+  allowedModules: { ...DEFAULT_TENANT_ALLOWED_MODULES },
 };
 
 const RADAR_DEFAULT_LOGO =
@@ -81,6 +156,8 @@ const RADAR_PROFILE: WhiteLabelTenantConfig = {
   pwaAppName: import.meta.env.VITE_BRAND_PWA_NAME || 'منظومة نقاط البيع والولاء',
   copyrightHolder: import.meta.env.VITE_BRAND_COPYRIGHT || 'جميع الحقوق محفوظة',
   isWhiteLabelTenant: Boolean(import.meta.env.VITE_BRAND_NAME && import.meta.env.VITE_BRAND_NAME !== 'رادار'),
+  operatingMode: 'full',
+  allowedModules: { ...DEFAULT_TENANT_ALLOWED_MODULES },
 };
 
 function sanitizeLogoUrl(url?: string | null, fallback?: string): string | undefined {
@@ -114,6 +191,11 @@ function resolveInitialConfig(): WhiteLabelTenantConfig {
         } else {
           const tid = b.id || (isSadeemHost || bName === 'سديم الأثر' ? 'sadeem' : 'radar');
           const cleanLogo = sanitizeLogoUrl(b.logo_url, base.logoUrl);
+          const resolvedMode = (
+            ['full', 'loyalty_only', 'pos_only', 'custom'].includes(b.operating_mode)
+              ? b.operating_mode
+              : base.operatingMode
+          ) as TenantOperatingMode;
           base = {
             ...base,
             tenantId: tid,
@@ -131,6 +213,8 @@ function resolveInitialConfig(): WhiteLabelTenantConfig {
             pwaAppName: b.pwa_name || `${bName} - نقاط البيع والولاء`,
             copyrightHolder: b.copyright_holder || bName,
             isWhiteLabelTenant: bName !== 'رادار',
+            operatingMode: resolvedMode,
+            allowedModules: resolveTenantAllowedModules(resolvedMode, b.allowed_modules),
           };
         }
       }
@@ -164,6 +248,15 @@ export function applyTenantBranding(data: any): WhiteLabelTenantConfig {
   const tenantId = data.id || (brandName === 'سديم الأثر' ? 'sadeem' : memoryConfig.tenantId || 'radar');
   const nextLogoUrl = sanitizeLogoUrl(data.logo_url, memoryConfig.logoUrl);
   const nextFaviconUrl = sanitizeLogoUrl(data.favicon_url || data.logo_url, nextLogoUrl || memoryConfig.faviconUrl);
+  const nextMode = (
+    ['full', 'loyalty_only', 'pos_only', 'custom'].includes(data.operating_mode)
+      ? data.operating_mode
+      : memoryConfig.operatingMode || 'full'
+  ) as TenantOperatingMode;
+  const nextAllowedModules = resolveTenantAllowedModules(
+    nextMode,
+    data.allowed_modules || memoryConfig.allowedModules
+  );
 
   const nextConfig: WhiteLabelTenantConfig = {
     tenantId,
@@ -181,6 +274,8 @@ export function applyTenantBranding(data: any): WhiteLabelTenantConfig {
     pwaAppName: data.pwa_name || `${brandName} - نقاط البيع والولاء`,
     copyrightHolder: data.copyright_holder || brandName,
     isWhiteLabelTenant: brandName !== 'رادار',
+    operatingMode: nextMode,
+    allowedModules: nextAllowedModules,
   };
 
   const hasChanged =
@@ -190,7 +285,9 @@ export function applyTenantBranding(data: any): WhiteLabelTenantConfig {
     memoryConfig.primaryColorHex !== nextConfig.primaryColorHex ||
     memoryConfig.accentColorHex !== nextConfig.accentColorHex ||
     memoryConfig.tagline !== nextConfig.tagline ||
-    memoryConfig.supportWhatsapp !== nextConfig.supportWhatsapp;
+    memoryConfig.supportWhatsapp !== nextConfig.supportWhatsapp ||
+    memoryConfig.operatingMode !== nextConfig.operatingMode ||
+    JSON.stringify(memoryConfig.allowedModules) !== JSON.stringify(nextConfig.allowedModules);
 
   memoryConfig = nextConfig;
 
@@ -244,4 +341,85 @@ export function applyTenantBranding(data: any): WhiteLabelTenantConfig {
 
 export function getActiveTenantConfig(): WhiteLabelTenantConfig {
   return memoryConfig;
+}
+
+/**
+ * 📱 Normalize Saudi/international WhatsApp numbers into wa.me-ready format
+ * e.g. '0550677150' -> '966550677150', '+966 55 067 7150' -> '966550677150'
+ */
+export function normalizeWhatsappPhone(raw?: string | null): string {
+  const arabicDigitsNormalized = String(raw || '').replace(/[٠-٩]/g, (d) =>
+    String('٠١٢٣٤٥٦٧٨٩'.indexOf(d))
+  ).replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)));
+  let digits = arabicDigitsNormalized.replace(/[^0-9]/g, '');
+  if (!digits) return '966500000000';
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.startsWith('05') && digits.length === 10) return `966${digits.slice(1)}`;
+  if (digits.startsWith('5') && digits.length === 9) return `966${digits}`;
+  return digits;
+}
+
+export type LandingShowcaseSetting = 'auto' | 'loyalty' | 'pos' | 'full';
+export type ResolvedLandingFocus = 'loyalty' | 'pos' | 'full';
+
+/**
+ * 🎯 Centralized Adaptive Landing Mode Resolver
+ * Priority:
+ *   1. Sovereign Tenant License Ceiling (loyalty_only / pos_only cannot be bypassed)
+ *   2. URL Campaign Focus (?focus=loyalty | ?focus=pos) for Full-licensed tenants
+ *   3. Agency Dashboard Showcase Selection (landing_showcase_mode)
+ */
+export function resolveEffectiveLandingMode(params: {
+  operatingMode?: TenantOperatingMode;
+  allowedModules?: Partial<TenantAllowedModules> | null;
+  showcaseMode?: LandingShowcaseSetting | string | null;
+  urlFocusParam?: string | null;
+}): {
+  effectiveMode: ResolvedLandingFocus;
+  canLoyalty: boolean;
+  canPos: boolean;
+  canBookings: boolean;
+  isFocusOverride: boolean;
+} {
+  const allowed = resolveTenantAllowedModules(
+    params.operatingMode || 'full',
+    params.allowedModules
+  );
+  const canLoyalty = Boolean(allowed.loyalty);
+  const canPos = Boolean(allowed.pos);
+  const canBookings = Boolean(allowed.bookings);
+
+  // 1. Strict Sovereign Ceiling
+  if (!canPos || params.operatingMode === 'loyalty_only') {
+    return { effectiveMode: 'loyalty', canLoyalty: true, canPos: false, canBookings: false, isFocusOverride: false };
+  }
+  if (!canLoyalty || params.operatingMode === 'pos_only') {
+    return { effectiveMode: 'pos', canLoyalty: false, canPos: true, canBookings, isFocusOverride: false };
+  }
+
+  // 2. Campaign URL ?focus= override (allowed because tenant has both Loyalty + POS)
+  const rawFocus = String(params.urlFocusParam || '').trim().toLowerCase();
+  if (rawFocus === 'loyalty' || rawFocus === 'pos' || rawFocus === 'full') {
+    return {
+      effectiveMode: rawFocus,
+      canLoyalty,
+      canPos,
+      canBookings,
+      isFocusOverride: true,
+    };
+  }
+
+  // 3. Agency Showcase Mode configured by SuperAdmin
+  const rawShowcase = String(params.showcaseMode || 'auto').trim().toLowerCase();
+  if (rawShowcase === 'loyalty' || rawShowcase === 'pos' || rawShowcase === 'full') {
+    return {
+      effectiveMode: rawShowcase,
+      canLoyalty,
+      canPos,
+      canBookings,
+      isFocusOverride: false,
+    };
+  }
+
+  return { effectiveMode: 'full', canLoyalty, canPos, canBookings, isFocusOverride: false };
 }

@@ -23,6 +23,11 @@ if (typeof crypto !== 'undefined' && !(crypto as any).randomBytes) {
 }
 
 import { generateSignedApplePass } from '../../../src/lib/applePassSigner';
+import {
+  APPLE_PASSKIT_WEB_SERVICE_URL,
+  buildPassSerial,
+  deriveApplePassAuthToken,
+} from '../../../worker/applePassAuth';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -101,12 +106,24 @@ export async function onRequestGet(context: any): Promise<Response> {
     const stores = await restGet(
       supabaseUrl,
       serviceKey,
-      `stores?${storeQuery}&select=id,slug,name,primary_color,secondary_color,points_per_riyal,manager_contact,logo_url,fulfillment_settings&limit=1`
+      `stores?${storeQuery}&select=id,slug,name,tenant_id,primary_color,secondary_color,points_per_riyal,manager_contact,logo_url,fulfillment_settings&limit=1`
     );
     const store = stores[0];
     if (!store) return errorResponse(404, 'المتجر غير موجود');
     if (store.manager_contact && !store.phone) {
       store.phone = store.manager_contact;
+    }
+
+    let tenantName = store.name;
+    if (store.tenant_id) {
+      try {
+        const tenants = await restGet(
+          supabaseUrl,
+          serviceKey,
+          `tenants?id=eq.${encodeURIComponent(store.tenant_id)}&select=name&limit=1`
+        );
+        if (tenants[0]?.name) tenantName = tenants[0].name;
+      } catch {}
     }
 
     // جلب إعدادات بطاقة المحفظة الخاصة بالمتجر (الأختام، الألوان، إشعار القرب الجغرافي)
@@ -189,11 +206,22 @@ export async function onRequestGet(context: any): Promise<Response> {
     }
 
     // 2. معالجة بيانات العميل (بحث في قاعدة البيانات مع دعم Fallback فوري)
-    let customer: { id: string; name: string | null; phone: string | null; points_balance: number } = {
+    let customer: {
+      id: string;
+      name: string | null;
+      phone: string | null;
+      points_balance: number;
+      latest_notification_title?: string | null;
+      latest_notification_body?: string | null;
+      latest_notification_at?: string | null;
+    } = {
       id: customerIdParam || 'guest',
       name: nameParam || 'عميل مميز',
       phone: phoneParam || null,
       points_balance: 0,
+      latest_notification_title: null,
+      latest_notification_body: null,
+      latest_notification_at: null,
     };
 
     try {
@@ -245,6 +273,9 @@ export async function onRequestGet(context: any): Promise<Response> {
           name: row.name || nameParam || 'عميل مميز',
           phone: row.phone || phoneParam || null,
           points_balance: Number(row.points_balance ?? row.wallet_balance ?? 0),
+          latest_notification_title: row.latest_notification_title || null,
+          latest_notification_body: row.latest_notification_body || null,
+          latest_notification_at: row.latest_notification_at || null,
         };
       }
     } catch (custLookupErr) {
@@ -383,12 +414,24 @@ T8jHm7rv5Nq0+KO/TXq54gzH
       branches = [];
     }
 
-    // 5. الختم السريع
+    // 5. الختم السريع + تضمين رابط التحديث التلقائي PassKit Web Service
+    const hasPersistedCustomer = UUID_RE.test(String(customer.id || ''));
+    const passSerial = hasPersistedCustomer
+      ? buildPassSerial(store.id, customer.id)
+      : undefined;
+    const passAuthToken = passSerial
+      ? await deriveApplePassAuthToken(passSerial, env.PASSKIT_AUTH_SECRET)
+      : undefined;
+
     const pkpass = await generateSignedApplePass({
       store,
       customer,
       branches,
       walletConfig,
+      serialNumber: passSerial,
+      webServiceURL: passSerial ? APPLE_PASSKIT_WEB_SERVICE_URL : undefined,
+      authenticationToken: passAuthToken,
+      tenantName,
       credentials: {
         passTypeId,
         teamId,
@@ -403,6 +446,7 @@ T8jHm7rv5Nq0+KO/TXq54gzH
       headers: {
         'Content-Type': 'application/vnd.apple.pkpass',
         'Content-Disposition': `inline; filename="${safeName}.pkpass"`,
+        'Last-Modified': new Date().toUTCString(),
         'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
         'Pragma': 'no-cache',
         ...CORS_HEADERS,

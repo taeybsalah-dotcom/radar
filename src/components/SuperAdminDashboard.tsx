@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Store, StoreOnboardingPayload, MerchantLead, LeadStatus, StoreInvoice, UnifiedLifecycleStage, UnifiedStageInfo, resolveUnifiedStage, getStoreUnifiedStage, getStoreActiveModules } from '../types';
-import { LoyaltyService, normalizePhone, getSupabaseClient } from '../lib/supabase';
+import { LoyaltyService, normalizePhone, getSupabaseClient, invalidateAdminStoresCache } from '../lib/supabase';
 import { getActiveTenantConfig, subscribeTenantBranding } from '../config/tenant';
 import { LoyaltyEvents, LoyaltyEventPayload } from '../lib/events';
 import { debounce } from '../lib/debounce';
@@ -8,6 +8,7 @@ import { useAuth } from '../context/AuthContext';
 import { compressImage, CompressionResult } from '../lib/imageCompressor';
 import { generateSafeSlug, resolveUniqueStoreSlug, isDemoStore, isDemoStoreSlug } from '../lib/slugUtils';
 import { DEMO_STORE_SLUG } from '../lib/demoStoreSeed';
+import { WalletPassService } from '../lib/walletPassService';
 import {
   Crown,
   PlusCircle,
@@ -65,8 +66,10 @@ import {
   Truck,
   Monitor,
   Package,
+  QrCode,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
+import { LoyaltyQrPosterModal } from './merchant/LoyaltyQrPosterModal';
 import { SuperAdminLeadsConsole } from './SuperAdminLeadsConsole';
 import { SuperAdminPartnersConsole } from './SuperAdminPartnersConsole';
 import { SuperAdminBillingConsole } from './SuperAdminBillingConsole';
@@ -78,6 +81,7 @@ import {
   AdminRole,
   AdminPermissions,
   DEFAULT_SUPER_ADMIN_PERMISSIONS,
+  PartnerAccount,
 } from '../types';
 import { SendNotificationModal } from './SendNotificationModal';
 import { NotificationBell } from './NotificationBell';
@@ -91,6 +95,7 @@ interface SuperAdminDashboardProps {
 export type SuperAdminSubTab = 'hub' | 'stores' | 'partners' | 'billing' | 'integrations' | 'team';
 
 export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSelectStore }) => {
+  const [qrPosterStore, setQrPosterStore] = useState<Store | null>(null);
   const [activeSubTab, setActiveSubTab] = useState<SuperAdminSubTab>(() => {
     if (typeof window === 'undefined') return 'hub';
     const params = new URLSearchParams(window.location.search);
@@ -232,12 +237,47 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
 
   const [primaryColor, setPrimaryColor] = useState('#0F172A');
   const [secondaryColor, setSecondaryColor] = useState('#F59E0B');
-  const [pointsPerRiyal, setPointsPerRiyal] = useState(1.0);
   const [managerName, setManagerName] = useState('');
   const [managerContact, setManagerContact] = useState('');
   const [managerPin, setManagerPin] = useState('9999');
+  const [createStoreTrialDays, setCreateStoreTrialDays] = useState<number>(7);
+  const [createStorePartnerId, setCreateStorePartnerId] = useState<string>('');
+  const [availablePartners, setAvailablePartners] = useState<PartnerAccount[]>([]);
   const [activeFoundingLead, setActiveFoundingLead] = useState<MerchantLead | null>(null);
   const [isSlugManuallyEdited, setIsSlugManuallyEdited] = useState(false);
+
+  useEffect(() => {
+    if (!isOnboardingModalOpen) return;
+    LoyaltyService.getPlatformPaymentConfig()
+      .then((payCfg) => {
+        if (payCfg && typeof payCfg.default_trial_days === 'number') {
+          setCreateStoreTrialDays(Math.min(30, Math.max(0, payCfg.default_trial_days)));
+        }
+      })
+      .catch(() => {});
+
+    LoyaltyService.getAllPartners()
+      .then((list) => {
+        if (!Array.isArray(list)) return;
+        setAvailablePartners(list);
+        if (activeFoundingLead) {
+          const refLower = (activeFoundingLead.referral_code || '').trim().toLowerCase();
+          const matched = list.find(
+            (p) =>
+              (activeFoundingLead.affiliate_id &&
+                (p.id === activeFoundingLead.affiliate_id || p.affiliate_id === activeFoundingLead.affiliate_id)) ||
+              (refLower &&
+                ((p.referral_code || '').toLowerCase() === refLower ||
+                  (p.affiliates?.referral_code || '').toLowerCase() === refLower ||
+                  (p.slug || '').toLowerCase() === refLower))
+          );
+          if (matched) setCreateStorePartnerId(matched.id);
+        } else {
+          setCreateStorePartnerId('');
+        }
+      })
+      .catch(() => {});
+  }, [isOnboardingModalOpen, activeFoundingLead]);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -278,6 +318,12 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
   const editFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // 🎛️ Store Modules SaaS Control State (Owner & Merchant)
+  const [createStoreMode, setCreateStoreMode] = useState<'full' | 'loyalty_only' | 'pos_only'>(() => {
+    const tMode = getActiveTenantConfig().operatingMode;
+    if (tMode === 'loyalty_only') return 'loyalty_only';
+    if (tMode === 'pos_only') return 'pos_only';
+    return 'full';
+  });
   const [editOwnerEnableOrders, setEditOwnerEnableOrders] = useState(true);
   const [editOwnerEnableBookings, setEditOwnerEnableBookings] = useState(true);
   const [editOwnerEnableLoyalty, setEditOwnerEnableLoyalty] = useState(true);
@@ -291,64 +337,85 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
   const [editEnableLoyalty, setEditEnableLoyalty] = useState(true);
   const [editWaQuota, setEditWaQuota] = useState<number>(100);
   const [editWaUsed, setEditWaUsed] = useState<number>(0);
+  const [editLoyaltyLockStatus, setEditLoyaltyLockStatus] = useState<{
+    is_locked: boolean;
+    active_balance_customers: number;
+    has_loyalty_events: boolean;
+  }>({ is_locked: false, active_balance_customers: 0, has_loyalty_events: false });
+  const [isSwitchingLoyaltyMode, setIsSwitchingLoyaltyMode] = useState(false);
+  const [resetBalancesOnSwitch, setResetBalancesOnSwitch] = useState(true);
 
-  const applyIndustryPreset = (preset: 'restaurant_cafe' | 'salon_spa' | 'car_wash' | 'retail_loyalty' | 'enterprise') => {
-    setEditBusinessType(preset === 'enterprise' ? 'custom' : preset);
+  const applyIndustryPreset = (
+    preset: 'restaurant_cafe' | 'salon_spa' | 'car_wash' | 'retail_loyalty' | 'pos_only' | 'enterprise'
+  ) => {
+    const tAllowed = getActiveTenantConfig().allowedModules;
+    setEditBusinessType(preset === 'enterprise' || preset === 'pos_only' ? 'custom' : preset);
     if (preset === 'restaurant_cafe') {
-      setEditOwnerEnableOrders(true);
+      setEditOwnerEnableOrders(Boolean(tAllowed.orders));
       setEditOwnerEnableBookings(false);
-      setEditOwnerEnableLoyalty(true);
-      setEditOwnerEnablePos(true);
-      setEditOwnerEnableKds(true);
-      setEditOwnerEnableDrivers(true);
-      setEditOwnerEnableInventory(true);
-      setEditEnableOrders(true);
+      setEditOwnerEnableLoyalty(Boolean(tAllowed.loyalty));
+      setEditOwnerEnablePos(Boolean(tAllowed.pos));
+      setEditOwnerEnableKds(Boolean(tAllowed.kds));
+      setEditOwnerEnableDrivers(Boolean(tAllowed.drivers));
+      setEditOwnerEnableInventory(Boolean(tAllowed.inventory));
+      setEditEnableOrders(Boolean(tAllowed.orders));
       setEditEnableBookings(false);
-      setEditEnableLoyalty(true);
+      setEditEnableLoyalty(Boolean(tAllowed.loyalty));
     } else if (preset === 'salon_spa') {
       setEditOwnerEnableOrders(false);
-      setEditOwnerEnableBookings(true);
-      setEditOwnerEnableLoyalty(true);
-      setEditOwnerEnablePos(true);
+      setEditOwnerEnableBookings(Boolean(tAllowed.bookings));
+      setEditOwnerEnableLoyalty(Boolean(tAllowed.loyalty));
+      setEditOwnerEnablePos(Boolean(tAllowed.pos));
       setEditOwnerEnableKds(false);
       setEditOwnerEnableDrivers(false);
       setEditOwnerEnableInventory(false);
       setEditEnableOrders(false);
-      setEditEnableBookings(true);
-      setEditEnableLoyalty(true);
+      setEditEnableBookings(Boolean(tAllowed.bookings));
+      setEditEnableLoyalty(Boolean(tAllowed.loyalty));
     } else if (preset === 'car_wash') {
       setEditOwnerEnableOrders(false);
-      setEditOwnerEnableBookings(true);
-      setEditOwnerEnableLoyalty(true);
-      setEditOwnerEnablePos(true);
+      setEditOwnerEnableBookings(Boolean(tAllowed.bookings));
+      setEditOwnerEnableLoyalty(Boolean(tAllowed.loyalty));
+      setEditOwnerEnablePos(Boolean(tAllowed.pos));
       setEditOwnerEnableKds(false);
-      setEditOwnerEnableDrivers(true);
+      setEditOwnerEnableDrivers(Boolean(tAllowed.drivers));
       setEditOwnerEnableInventory(false);
       setEditEnableOrders(false);
-      setEditEnableBookings(true);
-      setEditEnableLoyalty(true);
+      setEditEnableBookings(Boolean(tAllowed.bookings));
+      setEditEnableLoyalty(Boolean(tAllowed.loyalty));
     } else if (preset === 'retail_loyalty') {
       setEditOwnerEnableOrders(false);
       setEditOwnerEnableBookings(false);
-      setEditOwnerEnableLoyalty(true);
+      setEditOwnerEnableLoyalty(Boolean(tAllowed.loyalty));
       setEditOwnerEnablePos(false);
       setEditOwnerEnableKds(false);
       setEditOwnerEnableDrivers(false);
       setEditOwnerEnableInventory(false);
       setEditEnableOrders(false);
       setEditEnableBookings(false);
-      setEditEnableLoyalty(true);
+      setEditEnableLoyalty(Boolean(tAllowed.loyalty));
+    } else if (preset === 'pos_only') {
+      setEditOwnerEnableOrders(Boolean(tAllowed.orders));
+      setEditOwnerEnableBookings(Boolean(tAllowed.bookings));
+      setEditOwnerEnableLoyalty(false);
+      setEditOwnerEnablePos(Boolean(tAllowed.pos));
+      setEditOwnerEnableKds(Boolean(tAllowed.kds));
+      setEditOwnerEnableDrivers(Boolean(tAllowed.drivers));
+      setEditOwnerEnableInventory(Boolean(tAllowed.inventory));
+      setEditEnableOrders(Boolean(tAllowed.orders));
+      setEditEnableBookings(Boolean(tAllowed.bookings));
+      setEditEnableLoyalty(false);
     } else if (preset === 'enterprise') {
-      setEditOwnerEnableOrders(true);
-      setEditOwnerEnableBookings(true);
-      setEditOwnerEnableLoyalty(true);
-      setEditOwnerEnablePos(true);
-      setEditOwnerEnableKds(true);
-      setEditOwnerEnableDrivers(true);
-      setEditOwnerEnableInventory(true);
-      setEditEnableOrders(true);
-      setEditEnableBookings(true);
-      setEditEnableLoyalty(true);
+      setEditOwnerEnableOrders(Boolean(tAllowed.orders));
+      setEditOwnerEnableBookings(Boolean(tAllowed.bookings));
+      setEditOwnerEnableLoyalty(Boolean(tAllowed.loyalty));
+      setEditOwnerEnablePos(Boolean(tAllowed.pos));
+      setEditOwnerEnableKds(Boolean(tAllowed.kds));
+      setEditOwnerEnableDrivers(Boolean(tAllowed.drivers));
+      setEditOwnerEnableInventory(Boolean(tAllowed.inventory));
+      setEditEnableOrders(Boolean(tAllowed.orders));
+      setEditEnableBookings(Boolean(tAllowed.bookings));
+      setEditEnableLoyalty(Boolean(tAllowed.loyalty));
     }
   };
 
@@ -670,6 +737,17 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
       setEditWaQuota(w.wa_quota ?? 100);
       setEditWaUsed(w.wa_used ?? 0);
     }).catch(() => {});
+    setEditLoyaltyLockStatus({ is_locked: false, active_balance_customers: 0, has_loyalty_events: false });
+    setResetBalancesOnSwitch(true);
+    LoyaltyService.getStoreLoyaltyLockStatus(storeToEdit.id)
+      .then((res) =>
+        setEditLoyaltyLockStatus({
+          is_locked: res.is_locked,
+          active_balance_customers: res.active_balance_customers,
+          has_loyalty_events: res.has_loyalty_events,
+        })
+      )
+      .catch(() => {});
     setEditErrorMessage(null);
     setEditSuccessMessage(null);
     setIsEditModalOpen(true);
@@ -699,10 +777,43 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
       setEditErrorMessage('اسم المتجر والرابط مطلوبان');
       return;
     }
-    if (Number(editPointsPerRiyal) < 1) {
+
+    const cleanEditPhone = editManagerContact.trim();
+    const normEditPhone = normalizePhone(cleanEditPhone);
+    if (!cleanEditPhone || normEditPhone.length < 8 || normEditPhone === '500000000') {
+      setEditErrorMessage('يرجى إدخال رقم جوال صحيح لمدير المتجر');
+      return;
+    }
+
+    const origNormPhone = normalizePhone(editingStore.manager_contact);
+    if (normEditPhone !== origNormPhone) {
+      const dupEditStore = stores.find(
+        (s) => s.id !== editingStore.id && normalizePhone(s.manager_contact) === normEditPhone
+      );
+      if (dupEditStore) {
+        setEditErrorMessage(
+          `رقم الجوال مسجل بالفعل لدى هذا الوكيل باسم متجر «${dupEditStore.name}» (${dupEditStore.store_code || dupEditStore.slug}). لا يمكن تسجيل متجرين بنفس الرقم تحت نفس الوكيل.`
+        );
+        return;
+      }
+    }
+
+    const editLoyaltyMode = WalletPassService.getWalletConfig(editingStore).loyalty_mode;
+    const isEditPointsMode =
+      editOwnerEnableLoyalty &&
+      editEnableLoyalty &&
+      editLoyaltyMode !== 'stamps' &&
+      editLoyaltyMode !== 'cashback';
+
+    if (isEditPointsMode && Number(editPointsPerRiyal) < 1) {
       setEditErrorMessage('معامل النقاط يجب أن يكون 1 أو أكثر (لا يمكن أن يقل عن 1)');
       return;
     }
+
+    const safeEditPoints = Math.max(
+      1,
+      Number(isEditPointsMode ? editPointsPerRiyal : editingStore.points_per_riyal) || 1
+    );
 
     setEditIsSaving(true);
     setEditErrorMessage(null);
@@ -721,10 +832,10 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
         slug: finalUniqueSlug,
         custom_domain: cleanCustomDomain,
         manager_name: editManagerName.trim() || editingStore.manager_name,
-        manager_contact: editManagerContact.trim() || editingStore.manager_contact,
+        manager_contact: cleanEditPhone,
         primary_color: editPrimaryColor,
         secondary_color: editSecondaryColor,
-        points_per_riyal: editPointsPerRiyal,
+        points_per_riyal: safeEditPoints,
         logo_url: editLogoUrl || editingStore.logo_url,
         owner_enable_orders: editOwnerEnableOrders,
         owner_enable_bookings: editOwnerEnableBookings,
@@ -760,7 +871,11 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
         }, 1200);
       }
     } catch (err: any) {
-      setEditErrorMessage(err.message || 'حدث خطأ أثناء حفظ التعديلات');
+      const msg = String(err?.message || 'حدث خطأ أثناء حفظ التعديلات').replace(
+        /^(DUPLICATE_STORE_PHONE|INVALID_STORE_PHONE|SLUG_TAKEN):\s*/i,
+        ''
+      );
+      setEditErrorMessage(msg);
     } finally {
       setEditIsSaving(false);
     }
@@ -858,14 +973,28 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
   const debouncedLoadStores = useMemo(
     () =>
       debounce(() => {
+        invalidateAdminStoresCache();
         loadStores(false);
-      }, 1000),
+      }, 500),
     []
   );
 
   useEffect(() => {
     if (!isAuthenticated) return;
     loadStores(false);
+
+    const handleWindowFocus = () => {
+      invalidateAdminStoresCache();
+      loadStores(false);
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        invalidateAdminStoresCache();
+        loadStores(false);
+      }
+    };
+    window.addEventListener('focus', handleWindowFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
 
     const unsubscribe = LoyaltyEvents.listen((event: LoyaltyEventPayload) => {
       if (
@@ -881,6 +1010,8 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
     });
 
     return () => {
+      window.removeEventListener('focus', handleWindowFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
       unsubscribe();
       debouncedLoadStores.cancel();
     };
@@ -1064,6 +1195,20 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
     setName(lead.store_name || '');
     setIsSlugManuallyEdited(false);
 
+    // Pre-select initial operating mode matching what the lead registered for (clamped by tenant ceiling)
+    const tCfg = getActiveTenantConfig();
+    if (tCfg.operatingMode === 'loyalty_only' || !tCfg.allowedModules.pos) {
+      setCreateStoreMode('loyalty_only');
+    } else if (tCfg.operatingMode === 'pos_only' || !tCfg.allowedModules.loyalty) {
+      setCreateStoreMode('pos_only');
+    } else if (lead.requested_mode === 'loyalty') {
+      setCreateStoreMode('loyalty_only');
+    } else if (lead.requested_mode === 'pos') {
+      setCreateStoreMode('pos_only');
+    } else {
+      setCreateStoreMode('full');
+    }
+
     // Generate clean URL-safe transliterated unique English slug (e.g. bin-walia)
     const uniqueSlug = await resolveUniqueStoreSlug(lead.store_name || '', stores);
     setSlug(uniqueSlug);
@@ -1079,8 +1224,19 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
       setErrorMessage('يرجى تعبئة الحقول الأساسية (اسم المتجر واسم المدير)');
       return;
     }
-    if (Number(pointsPerRiyal) < 1) {
-      setErrorMessage('معامل النقاط يجب أن يكون 1 أو أكثر (لا يمكن أن يقل عن 1)');
+
+    const cleanContact = managerContact.trim();
+    const normContact = normalizePhone(cleanContact);
+    if (!cleanContact || normContact.length < 8 || normContact === '500000000') {
+      setErrorMessage('يرجى إدخال رقم جوال صحيح لمدير المتجر (فريد لكل متجر داخل نفس الوكيل)');
+      return;
+    }
+
+    const dupStore = stores.find((s) => normalizePhone(s.manager_contact) === normContact);
+    if (dupStore) {
+      setErrorMessage(
+        `رقم الجوال مسجل بالفعل لدى هذا الوكيل باسم متجر «${dupStore.name}» (${dupStore.store_code || dupStore.slug}). لا يمكن تسجيل متجرين بنفس الرقم تحت نفس الوكيل.`
+      );
       return;
     }
 
@@ -1096,6 +1252,14 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
       const safeSlug = generateSafeSlug(rawSlug);
       const finalUniqueSlug = await resolveUniqueStoreSlug(safeSlug, stores);
 
+      const selectedPartner = availablePartners.find((p) => p.id === createStorePartnerId);
+      const resolvedReferralCode =
+        selectedPartner?.affiliates?.referral_code ||
+        selectedPartner?.referral_code ||
+        selectedPartner?.slug ||
+        activeFoundingLead?.referral_code ||
+        null;
+
       const payload: StoreOnboardingPayload = {
         name: name.trim(),
         slug: finalUniqueSlug,
@@ -1105,13 +1269,51 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
           'https://images.unsplash.com/photo-1554118811-1e0d58224f24?w=150&auto=format&fit=crop&q=80',
         primary_color: primaryColor,
         secondary_color: secondaryColor,
-        points_per_riyal: pointsPerRiyal,
+        points_per_riyal: 1,
         manager_name: managerName.trim(),
-        manager_contact: managerContact.trim() || '0500000000',
+        manager_contact: cleanContact,
         manager_pin: managerPin.trim() || '9999',
+        trial_days: Math.min(30, Math.max(0, Math.round(Number(createStoreTrialDays) || 0))),
+        partner_id: selectedPartner?.id || null,
+        referral_code: resolvedReferralCode,
       };
 
       const result = await LoyaltyService.createStoreConcierge(payload);
+
+      // 🎛️ Apply initial operating mode & tenant license ceiling to the newly created store
+      try {
+        const tCfg = getActiveTenantConfig();
+        const tAllowed = tCfg.allowedModules;
+        const effectiveCreateMode =
+          tCfg.operatingMode === 'loyalty_only'
+            ? 'loyalty_only'
+            : tCfg.operatingMode === 'pos_only'
+            ? 'pos_only'
+            : createStoreMode;
+
+        const isLoyaltyOnly = effectiveCreateMode === 'loyalty_only';
+        const isPosOnly = effectiveCreateMode === 'pos_only';
+
+        await LoyaltyService.updateStoreSettings(result.store.id, {
+          business_type: isLoyaltyOnly ? 'retail_loyalty' : 'custom',
+          owner_enable_loyalty: !isPosOnly && Boolean(tAllowed.loyalty),
+          enable_loyalty: !isPosOnly && Boolean(tAllowed.loyalty),
+          owner_enable_pos: !isLoyaltyOnly && Boolean(tAllowed.pos),
+          enable_pos: !isLoyaltyOnly && Boolean(tAllowed.pos),
+          owner_enable_orders: !isLoyaltyOnly && Boolean(tAllowed.orders),
+          enable_orders: !isLoyaltyOnly && Boolean(tAllowed.orders),
+          owner_enable_bookings: !isLoyaltyOnly && Boolean(tAllowed.bookings),
+          enable_bookings: !isLoyaltyOnly && Boolean(tAllowed.bookings),
+          owner_enable_kds: !isLoyaltyOnly && Boolean(tAllowed.kds),
+          enable_kds: !isLoyaltyOnly && Boolean(tAllowed.kds),
+          owner_enable_drivers: !isLoyaltyOnly && Boolean(tAllowed.drivers),
+          enable_drivers: !isLoyaltyOnly && Boolean(tAllowed.drivers),
+          owner_enable_inventory: !isLoyaltyOnly && Boolean(tAllowed.inventory),
+          enable_inventory: !isLoyaltyOnly && Boolean(tAllowed.inventory),
+        });
+      } catch (modErr) {
+        console.warn('[SuperAdmin] Apply initial store operating mode warning:', modErr);
+      }
 
       // 💰 If founded directly from an existing lead, auto-convert the lead and distribute affiliate commissions
       if (activeFoundingLead) {
@@ -1136,7 +1338,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
         store: result.store,
         managerName: payload.manager_name,
         managerPin: payload.manager_pin,
-        portalUrl: `/app/${result.store.slug}`,
+        portalUrl: `/${result.store.slug}`,
       });
 
       // Reset Form
@@ -1149,6 +1351,8 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
       setManagerName('');
       setManagerContact('');
       setManagerPin('9999');
+      setCreateStorePartnerId('');
+      setCreateStoreTrialDays(7);
 
       await loadStores();
     } catch (err: any) {
@@ -2223,6 +2427,16 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                         <div>
                           <div className="flex flex-wrap items-center gap-2">
                             <h4 className={`font-bold text-base sm:text-lg ${isDark ? 'text-white' : 'text-slate-900'}`}>{s.name}</h4>
+                            {s.store_code && (
+                              <span
+                                title="معرف المتجر الفريد"
+                                className={`text-[10px] font-mono px-2.5 py-0.5 rounded-full border font-extrabold tracking-wider ${
+                                  isDark ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30' : 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                }`}
+                              >
+                                {s.store_code}
+                              </span>
+                            )}
                             <span className={`text-[10px] font-mono px-2.5 py-0.5 rounded-full border font-bold ${
                               isDark ? 'bg-slate-800 text-amber-400 border-slate-700' : 'bg-amber-50 text-amber-800 border-amber-200'
                             }`}>
@@ -2261,7 +2475,23 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                                 isDark ? 'bg-teal-500/15 text-teal-300 border-teal-500/30' : 'bg-teal-50 text-teal-800 border-teal-200'
                               }`}>
                                 <Clock className="w-3 h-3 text-teal-400" />
-                                <span>فترة تجربة مجانية (14 يوم)</span>
+                                <span>
+                                  {(() => {
+                                    const tDays =
+                                      s.trial_start_date && s.trial_end_date
+                                        ? Math.max(
+                                            0,
+                                            Math.round(
+                                              (new Date(s.trial_end_date).getTime() - new Date(s.trial_start_date).getTime()) /
+                                                86400000
+                                            )
+                                          )
+                                        : null;
+                                    if (tDays === 0) return 'بانتظار التفعيل (بدون مجاني)';
+                                    if (tDays) return `فترة تجربة مجانية (${tDays} يوم)`;
+                                    return 'فترة تجربة مجانية';
+                                  })()}
+                                </span>
                               </span>
                             )}
                             {s.in_grace_period && (
@@ -2294,8 +2524,33 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                               <Phone className="w-3 h-3 text-amber-500" />
                               <span>{s.manager_contact || '05xxxxxxxx'}</span>
                             </span>
-                            <span>•</span>
-                            <span>المعامل: <strong className="text-emerald-500">{s.points_per_riyal}x</strong></span>
+                            {(() => {
+                              const storeMods = getStoreActiveModules(s);
+                              if (!storeMods.loyalty) return null;
+                              const wCfg = WalletPassService.getWalletConfig(s);
+                              if (wCfg.loyalty_mode === 'stamps') {
+                                return (
+                                  <>
+                                    <span>•</span>
+                                    <span>الولاء: <strong className="text-amber-400">أختام ({wCfg.stamps_target || 6})</strong></span>
+                                  </>
+                                );
+                              }
+                              if (wCfg.loyalty_mode === 'cashback') {
+                                return (
+                                  <>
+                                    <span>•</span>
+                                    <span>الولاء: <strong className="text-sky-400">كاش باك</strong></span>
+                                  </>
+                                );
+                              }
+                              return (
+                                <>
+                                  <span>•</span>
+                                  <span>الولاء: <strong className="text-emerald-500">نقاط ({s.points_per_riyal || 1}x)</strong></span>
+                                </>
+                              );
+                            })()}
                           </div>
 
                           {/* 🎛️ Active Modules SaaS Status Chips */}
@@ -2369,15 +2624,12 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                         <button
                           onClick={() => {
                             const isScannerMode = !getStoreActiveModules(s).pos;
-                            const adminUrl = s.custom_domain
-                              ? `https://${s.custom_domain}/?portal=admin`
-                              : `${window.location.origin}/?store=${s.slug}&portal=admin`;
-                            const cashierUrl = s.custom_domain
-                              ? `https://${s.custom_domain}/?portal=${isScannerMode ? 'scanner' : 'cashier'}`
-                              : `${window.location.origin}/?store=${s.slug}&portal=${isScannerMode ? 'scanner' : 'cashier'}`;
-                            const custUrl = s.custom_domain
-                              ? `https://${s.custom_domain}/?portal=customer`
-                              : `${window.location.origin}/?store=${s.slug}&portal=customer`;
+                            const cleanDomain = s.custom_domain
+                              ? `https://${s.custom_domain.replace(/^https?:\/\//, '').replace(/\/$/, '')}`
+                              : `${window.location.origin}/${s.slug}`;
+                            const adminUrl = `${cleanDomain}/admin`;
+                            const cashierUrl = `${cleanDomain}/${isScannerMode ? 'scan' : 'cashier'}`;
+                            const custUrl = s.custom_domain ? `${cleanDomain}/` : cleanDomain;
 
                             const cleanPhone = (s.manager_contact || '').replace(/\D/g, '');
                             const intlPhone = cleanPhone.startsWith('0') ? '966' + cleanPhone.substring(1) : cleanPhone;
@@ -2627,7 +2879,18 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                     }`}>
                       <span className={`text-[11px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>معاينة البوابات كـ:</span>
 
-                      <div className="flex items-center space-x-2 rtl:space-x-reverse">
+                      <div className="flex items-center flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setQrPosterStore(s)}
+                          className={`px-3.5 py-2 rounded-xl font-semibold flex items-center space-x-1.5 rtl:space-x-reverse transition ${
+                            isDark ? 'bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white' : 'bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200'
+                          }`}
+                        >
+                          <QrCode className="w-4 h-4 text-purple-400" />
+                          <span>باركود المتجر</span>
+                        </button>
+
                         <button
                           onClick={() => onSelectStore(s, 'customer')}
                           className={`px-3.5 py-2 rounded-xl font-semibold flex items-center space-x-1.5 rtl:space-x-reverse transition ${
@@ -2692,6 +2955,16 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                             </span>
                           )}
                           <h4 className={`font-bold text-base ${isDark ? 'text-white' : 'text-slate-900'}`}>{l.store_name}</h4>
+                          {l.requested_mode === 'loyalty' && (
+                            <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full border bg-amber-500/15 text-amber-300 border-amber-500/30">
+                              🎁 طلب نظام الولاء فقط
+                            </span>
+                          )}
+                          {l.requested_mode === 'pos' && (
+                            <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full border bg-emerald-500/15 text-emerald-300 border-emerald-500/30">
+                              🧾 طلب نظام الكاشير فقط
+                            </span>
+                          )}
                           <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border flex items-center gap-1 ${stageInfo.badgeClass}`}>
                             <span>{stageInfo.icon}</span>
                             <span>{stageInfo.label}</span>
@@ -2964,13 +3237,15 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
 
                 <div className="grid grid-cols-2 gap-2">
                   <div className="space-y-1">
-                    <label className="text-[11px] text-slate-300 block">رقم التواصل / الإيميل</label>
+                    <label className="text-[11px] text-slate-300 block">رقم الجوال (إلزامي وفريد داخل الوكالة)</label>
                     <input
                       type="text"
                       value={managerContact}
                       onChange={(e) => setManagerContact(e.target.value)}
                       placeholder="0555XXXXXX"
                       className="w-full bg-slate-950 border border-slate-800 focus:border-amber-500 rounded-xl px-3 py-2 text-xs text-white outline-none font-mono"
+                      dir="ltr"
+                      required
                     />
                   </div>
                   <div className="space-y-1">
@@ -2987,6 +3262,83 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                   </div>
                 </div>
               </div>
+
+              {/* 🎛️ تحديد موديل تشغيل المتجر من البداية (حسب رخصة الوكيل من منصة الأثر) */}
+              {(() => {
+                const tCfg = getActiveTenantConfig();
+                const tMode = tCfg.operatingMode || 'full';
+                const tAllowed = tCfg.allowedModules;
+                const canLoyalty = Boolean(tAllowed.loyalty);
+                const canPos = Boolean(tAllowed.pos || tAllowed.orders || tAllowed.bookings);
+
+                return (
+                  <div className="p-4 rounded-2xl bg-slate-900/90 border border-emerald-500/30 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-emerald-400 flex items-center gap-1.5">
+                        <Crown className="w-4 h-4" />
+                        <span>موديل تشغيل المتجر (Store Operating Model):</span>
+                      </span>
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/30 font-bold">
+                        {tMode === 'loyalty_only'
+                          ? 'رخصة الوكالة: ولاء فقط'
+                          : tMode === 'pos_only'
+                          ? 'رخصة الوكالة: مبيعات وكاشير فقط'
+                          : 'رخصة الوكالة: شاملة'}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2">
+                      <button
+                        type="button"
+                        disabled={!canLoyalty}
+                        onClick={() => setCreateStoreMode('loyalty_only')}
+                        className={`p-2.5 rounded-xl border text-right transition ${
+                          (tMode === 'loyalty_only' || createStoreMode === 'loyalty_only') && canLoyalty
+                            ? 'bg-emerald-500/20 border-emerald-400 text-white font-black'
+                            : !canLoyalty
+                            ? 'bg-slate-950/40 border-slate-800 text-slate-600 cursor-not-allowed'
+                            : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        <span className="text-xs block">🎁 ولاء فقط</span>
+                        <span className="text-[10px] text-slate-400 block mt-0.5">بطاقات أختام أو نقاط ومكافآت</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={!canPos}
+                        onClick={() => setCreateStoreMode('pos_only')}
+                        className={`p-2.5 rounded-xl border text-right transition ${
+                          (tMode === 'pos_only' || createStoreMode === 'pos_only') && canPos && tMode !== 'loyalty_only'
+                            ? 'bg-sky-500/20 border-sky-400 text-white font-black'
+                            : !canPos
+                            ? 'bg-slate-950/40 border-slate-800 text-slate-600 cursor-not-allowed'
+                            : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        <span className="text-xs block">🧾 مبيعات وكاشير</span>
+                        <span className="text-[10px] text-slate-400 block mt-0.5">كاشير وطلبات ومطبخ</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={!canLoyalty || !canPos}
+                        onClick={() => setCreateStoreMode('full')}
+                        className={`p-2.5 rounded-xl border text-right transition ${
+                          createStoreMode === 'full' && canLoyalty && canPos && tMode !== 'loyalty_only' && tMode !== 'pos_only'
+                            ? 'bg-amber-500/20 border-amber-400 text-white font-black'
+                            : !canLoyalty || !canPos
+                            ? 'bg-slate-950/40 border-slate-800 text-slate-600 cursor-not-allowed'
+                            : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        <span className="text-xs block">👑 شامل الكل</span>
+                        <span className="text-[10px] text-slate-400 block mt-0.5">ولاء + مبيعات وكاشير</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Brand Customization Colors */}
               <div className="p-4 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-3">
@@ -3046,20 +3398,86 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                 </div>
               </div>
 
-              {/* Points per Riyal */}
-              <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-slate-300 block">
-                  معامل النقاط (كم نقطة لكل ريال):
-                </label>
-                <input
-                  type="number"
-                  step="1"
-                  min="1"
-                  value={pointsPerRiyal}
-                  onChange={(e) => setPointsPerRiyal(Math.max(1, Number(e.target.value)))}
-                  className="w-full bg-slate-900 border border-slate-700 focus:border-amber-500 rounded-2xl px-4 py-2.5 text-sm font-mono text-amber-400 font-bold outline-none"
-                  required
-                />
+              {/* ⏱️ Manual Trial Period (0 to 30 days) & Partner/Marketer Attribution */}
+              <div className="p-4 rounded-2xl bg-slate-900/90 border border-amber-500/30 space-y-4">
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <label className="text-xs font-bold text-amber-400 flex items-center gap-1.5">
+                      <Clock className="w-4 h-4" />
+                      <span>مدة الاشتراك المجاني الافتتاحية (0 إلى 30 يوماً):</span>
+                    </label>
+                    <span className="text-xs font-mono font-black px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                      {createStoreTrialDays === 0 ? 'بدون مجاني (0 يوم)' : `${createStoreTrialDays} يوم مجاني`}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {[
+                      { days: 0, label: 'بدون (0 يوم)' },
+                      { days: 7, label: '7 أيام (افتراضي)' },
+                      { days: 14, label: '14 يوماً' },
+                      { days: 30, label: '30 يوماً' },
+                    ].map((preset) => (
+                      <button
+                        key={preset.days}
+                        type="button"
+                        onClick={() => setCreateStoreTrialDays(preset.days)}
+                        className={`px-3 py-1.5 rounded-xl text-[11px] font-bold border transition ${
+                          createStoreTrialDays === preset.days
+                            ? 'bg-amber-500 text-slate-950 border-amber-400 shadow-sm'
+                            : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                    <div className="flex items-center gap-1.5 mr-auto">
+                      <span className="text-[11px] text-slate-400">تخصيص:</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={30}
+                        value={createStoreTrialDays}
+                        onChange={(e) => {
+                          const raw = e.target.value === '' ? 0 : Number(e.target.value);
+                          setCreateStoreTrialDays(Math.min(30, Math.max(0, Math.round(raw))));
+                        }}
+                        className="w-16 bg-slate-950 border border-slate-700 focus:border-amber-500 rounded-xl px-2 py-1 text-xs font-mono font-bold text-amber-400 text-center outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <p className="text-[11px] text-slate-400">
+                    {createStoreTrialDays === 0
+                      ? '⚠️ سيتم إنشاء المتجر بدون مدة مجانية وبحالة "بانتظار التفعيل" حتى يتم السداد أو التفعيل اليدوي.'
+                      : `📅 تنتهي الفترة المجانية في: ${new Date(Date.now() + createStoreTrialDays * 86400000).toLocaleDateString('ar-SA', { year: 'numeric', month: 'long', day: 'numeric' })}`}
+                  </p>
+                </div>
+
+                {/* Partner / Marketer Attribution */}
+                <div className="pt-3 border-t border-slate-800 space-y-1.5">
+                  <label className="text-xs font-bold text-purple-300 flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-purple-400" />
+                    <span>الشريك / المسوق المُحيل (اختياري — لحفظ العمولة):</span>
+                  </label>
+                  <select
+                    value={createStorePartnerId}
+                    onChange={(e) => setCreateStorePartnerId(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 focus:border-purple-500 rounded-xl px-3 py-2.5 text-xs text-white outline-none"
+                  >
+                    <option value="">-- بدون شريك (تسجيل مباشر للمنصة) --</option>
+                    {availablePartners
+                      .filter((p) => p.active !== false)
+                      .map((p) => {
+                        const code = p.affiliates?.referral_code || p.referral_code || p.slug;
+                        return (
+                          <option key={p.id} value={p.id}>
+                            {p.display_name} {code ? `(${code})` : ''}
+                          </option>
+                        );
+                      })}
+                  </select>
+                </div>
               </div>
 
               {errorMessage && (
@@ -3255,6 +3673,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                     onChange={(e) => setEditManagerContact(e.target.value)}
                     className="w-full bg-slate-900 border border-slate-700 focus:border-amber-500 rounded-2xl px-4 py-2.5 text-sm font-mono text-amber-400 outline-none"
                     dir="ltr"
+                    required
                   />
                 </div>
               </div>
@@ -3266,45 +3685,57 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                   <span>تخصيص هوية وألوان المتجر (White-Label):</span>
                 </p>
 
-                <div className="grid grid-cols-3 gap-3">
-                  <div>
-                    <label className="text-[11px] text-slate-400 block mb-1">اللون الأساسي</label>
-                    <div className="flex items-center space-x-2 rtl:space-x-reverse">
-                      <input
-                        type="color"
-                        value={editPrimaryColor}
-                        onChange={(e) => setEditPrimaryColor(e.target.value)}
-                        className="w-8 h-8 rounded-xl cursor-pointer bg-transparent border-0"
-                      />
-                      <span className="text-xs font-mono text-slate-300">{editPrimaryColor}</span>
-                    </div>
-                  </div>
+                {(() => {
+                  const showEditPointsPerRiyal = (() => {
+                    if (!editingStore || !editOwnerEnableLoyalty || !editEnableLoyalty) return false;
+                    const mode = WalletPassService.getWalletConfig(editingStore).loyalty_mode;
+                    return mode !== 'stamps' && mode !== 'cashback';
+                  })();
 
-                  <div>
-                    <label className="text-[11px] text-slate-400 block mb-1">اللون الثانوي</label>
-                    <div className="flex items-center space-x-2 rtl:space-x-reverse">
-                      <input
-                        type="color"
-                        value={editSecondaryColor}
-                        onChange={(e) => setEditSecondaryColor(e.target.value)}
-                        className="w-8 h-8 rounded-xl cursor-pointer bg-transparent border-0"
-                      />
-                      <span className="text-xs font-mono text-slate-300">{editSecondaryColor}</span>
-                    </div>
-                  </div>
+                  return (
+                    <div className={`grid ${showEditPointsPerRiyal ? 'grid-cols-3' : 'grid-cols-2'} gap-3`}>
+                      <div>
+                        <label className="text-[11px] text-slate-400 block mb-1">اللون الأساسي</label>
+                        <div className="flex items-center space-x-2 rtl:space-x-reverse">
+                          <input
+                            type="color"
+                            value={editPrimaryColor}
+                            onChange={(e) => setEditPrimaryColor(e.target.value)}
+                            className="w-8 h-8 rounded-xl cursor-pointer bg-transparent border-0"
+                          />
+                          <span className="text-xs font-mono text-slate-300">{editPrimaryColor}</span>
+                        </div>
+                      </div>
 
-                  <div>
-                    <label className="text-[11px] text-slate-400 block mb-1">النقاط لكل ريال</label>
-                    <input
-                      type="number"
-                      step="1"
-                      min="1"
-                      value={editPointsPerRiyal}
-                      onChange={(e) => setEditPointsPerRiyal(Math.max(1, Number(e.target.value)))}
-                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-1.5 text-xs font-mono text-emerald-400 font-bold text-center outline-none"
-                    />
-                  </div>
-                </div>
+                      <div>
+                        <label className="text-[11px] text-slate-400 block mb-1">اللون الثانوي</label>
+                        <div className="flex items-center space-x-2 rtl:space-x-reverse">
+                          <input
+                            type="color"
+                            value={editSecondaryColor}
+                            onChange={(e) => setEditSecondaryColor(e.target.value)}
+                            className="w-8 h-8 rounded-xl cursor-pointer bg-transparent border-0"
+                          />
+                          <span className="text-xs font-mono text-slate-300">{editSecondaryColor}</span>
+                        </div>
+                      </div>
+
+                      {showEditPointsPerRiyal && (
+                        <div>
+                          <label className="text-[11px] text-slate-400 block mb-1">النقاط لكل ريال</label>
+                          <input
+                            type="number"
+                            step="1"
+                            min="1"
+                            value={editPointsPerRiyal}
+                            onChange={(e) => setEditPointsPerRiyal(Math.max(1, Number(e.target.value)))}
+                            className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-1.5 text-xs font-mono text-emerald-400 font-bold text-center outline-none"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Preset Themes */}
                 <div className="pt-2 flex flex-wrap gap-1.5">
@@ -3329,308 +3760,475 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                 </div>
               </div>
 
-              {/* 🎛️ تحكم باقة وموديولات المنصة (SaaS Module Permissions - Platform Owner Control) */}
-              <div className="p-5 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-4">
-                <div className="flex items-center justify-between pb-3 border-b border-slate-800/80 flex-wrap gap-2">
-                  <div className="flex items-center space-x-2 rtl:space-x-reverse">
-                    <Crown className="w-4 h-4 text-amber-400" />
-                    <span className="text-xs font-black text-white">صلاحيات باقة المتجر والموديولات (SaaS Module Control)</span>
-                  </div>
-                  <span className="text-[10px] text-amber-300 font-mono bg-amber-500/10 px-2.5 py-0.5 rounded-full border border-amber-500/30 font-bold">
-                    الكلمة العليا للمالك 👑
-                  </span>
-                </div>
+              {/* 🔒 Smart Loyalty Lock & Agency Override */}
+              {editingStore && editOwnerEnableLoyalty && editEnableLoyalty && (() => {
+                const currentMode = WalletPassService.getWalletConfig(editingStore).loyalty_mode === 'stamps' ? 'stamps' : 'points';
+                const targetMode = currentMode === 'stamps' ? 'points' : 'stamps';
+                const isLocked = editLoyaltyLockStatus.is_locked;
 
-                {/* 🎯 One-Click Industry Presets (تحديد باقة النشاط بنقرة واحدة) */}
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="font-bold text-slate-300">⚡ تعيين باقة النشاط بنقرة واحدة (Industry Presets):</span>
-                    <span className="text-[10px] text-slate-500 font-mono">يحدد الموديولات آلياً</span>
-                  </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => applyIndustryPreset('restaurant_cafe')}
-                      className={`p-2 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
-                        editOwnerEnableOrders && !editOwnerEnableBookings && editOwnerEnableKds
-                          ? 'bg-amber-500 text-slate-950 border-amber-400 shadow-md font-black'
-                          : 'bg-slate-950/80 border-slate-800 text-slate-300 hover:border-amber-500/40'
-                      }`}
-                    >
-                      <Coffee className="w-3.5 h-3.5 text-amber-400" />
-                      <span>مطعم / كافيه</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => applyIndustryPreset('salon_spa')}
-                      className={`p-2 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
-                        !editOwnerEnableOrders && editOwnerEnableBookings && !editOwnerEnableKds && !editOwnerEnableDrivers
-                          ? 'bg-purple-500 text-white border-purple-400 shadow-md font-black'
-                          : 'bg-slate-950/80 border-slate-800 text-slate-300 hover:border-purple-500/40'
-                      }`}
-                    >
-                      <Scissors className="w-3.5 h-3.5 text-purple-400" />
-                      <span>صالون وعيادة</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => applyIndustryPreset('car_wash')}
-                      className={`p-2 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
-                        !editOwnerEnableOrders && editOwnerEnableBookings && editOwnerEnableDrivers
-                          ? 'bg-cyan-500 text-slate-950 border-cyan-400 shadow-md font-black'
-                          : 'bg-slate-950/80 border-slate-800 text-slate-300 hover:border-cyan-500/40'
-                      }`}
-                    >
-                      <Car className="w-3.5 h-3.5 text-cyan-400" />
-                      <span>مغسلة وميداني</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => applyIndustryPreset('retail_loyalty')}
-                      className={`p-2 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
-                        !editOwnerEnableOrders &&
-                        !editOwnerEnableBookings &&
-                        !editOwnerEnablePos &&
-                        !editOwnerEnableKds &&
-                        !editOwnerEnableDrivers &&
-                        !editOwnerEnableInventory &&
-                        editOwnerEnableLoyalty
-                          ? 'bg-emerald-500 text-slate-950 border-emerald-400 shadow-md font-black'
-                          : 'bg-slate-950/80 border-slate-800 text-slate-300 hover:border-emerald-500/40'
-                      }`}
-                    >
-                      <Gift className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>ولاء فقط</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => applyIndustryPreset('enterprise')}
-                      className={`p-2 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
-                        editOwnerEnableOrders && editOwnerEnableBookings && editOwnerEnableKds && editOwnerEnableDrivers
-                          ? 'bg-gradient-to-r from-amber-500 to-amber-600 text-slate-950 border-amber-300 shadow-md font-black'
-                          : 'bg-slate-950/80 border-slate-800 text-slate-300 hover:border-amber-400'
-                      }`}
-                    >
-                      <Crown className="w-3.5 h-3.5 text-amber-300" />
-                      <span>باقة شاملة 👑</span>
-                    </button>
-                  </div>
-                </div>
-
-                <p className="text-[11px] text-slate-400 leading-relaxed">
-                  التحكم الدقيق في ميزات باقة المتجر. عند إيقاف أي موديول، يتم إخفاؤه وحظره على التاجر وعملائه ولا يمكن للتاجر تشغيله:
-                </p>
-
-                {/* 🔲 Operational Modules Matrix (7 Specialized Modules) */}
-                <div className="space-y-3 pt-1">
-                  
-                  {/* Pillar 1: موديولات البيع والحركة (Sales & Bookings) */}
-                  <div className="space-y-2">
-                    <span className="text-[10px] font-black text-amber-400 uppercase tracking-wider block">
-                      🛍️ موديولات البيع والحجوزات (Sales & Front-Office)
-                    </span>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                      {/* 1. Orders Module */}
-                      <div className={`p-3 rounded-2xl border transition ${editOwnerEnableOrders ? 'bg-slate-950/80 border-blue-500/30' : 'bg-rose-950/20 border-rose-500/30 opacity-70'}`}>
-                        <div className="flex items-center justify-between mb-1.5">
-                          <span className="text-xs font-black text-white flex items-center gap-1.5">
-                            <ShoppingBag className="w-3.5 h-3.5 text-blue-400" />
-                            <span>الطلبات والمنيو</span>
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const next = !editOwnerEnableOrders;
-                              setEditOwnerEnableOrders(next);
-                              setEditEnableOrders(next);
-                              if (next && editBusinessType === 'retail_loyalty') setEditBusinessType('custom');
-                            }}
-                            className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border transition ${
-                              editOwnerEnableOrders
-                                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
-                                : 'bg-rose-500/20 text-rose-300 border-rose-500/40 hover:bg-rose-500/30'
-                            }`}
-                          >
-                            {editOwnerEnableOrders ? 'مشمول ✅' : 'محظور 🔒'}
-                          </button>
-                        </div>
-                        <p className="text-[10px] text-slate-400 leading-tight">الطلبات الفورية، السلة، محلي وسفري وتوصيل</p>
+                return (
+                  <div className="p-4 rounded-2xl bg-slate-900/90 border border-amber-500/30 space-y-3">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <div className="flex items-center gap-2">
+                        <Lock className="w-4 h-4 text-amber-400" />
+                        <span className="text-xs font-black text-white">نمط الولاء وقفل الحماية (Smart Loyalty Lock)</span>
                       </div>
+                      <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${
+                        isLocked
+                          ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                          : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                      }`}>
+                        {isLocked
+                          ? `🔒 مقفل للتاجر (${editLoyaltyLockStatus.active_balance_customers} عميل برصيد)`
+                          : '🔓 مفتوح للتاجر (بدون أرصدة)'}
+                      </span>
+                    </div>
 
-                      {/* 2. Bookings Module */}
-                      <div className={`p-3 rounded-2xl border transition ${editOwnerEnableBookings ? 'bg-slate-950/80 border-purple-500/30' : 'bg-rose-950/20 border-rose-500/30 opacity-70'}`}>
-                        <div className="flex items-center justify-between mb-1.5">
-                          <span className="text-xs font-black text-white flex items-center gap-1.5">
-                            <Calendar className="w-3.5 h-3.5 text-purple-400" />
-                            <span>الحجوزات والخدمات</span>
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const next = !editOwnerEnableBookings;
-                              setEditOwnerEnableBookings(next);
-                              setEditEnableBookings(next);
-                              if (next && editBusinessType === 'retail_loyalty') setEditBusinessType('custom');
-                            }}
-                            className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border transition ${
-                              editOwnerEnableBookings
-                                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
-                                : 'bg-rose-500/20 text-rose-300 border-rose-500/40 hover:bg-rose-500/30'
-                            }`}
-                          >
-                            {editOwnerEnableBookings ? 'مشمول ✅' : 'محظور 🔒'}
-                          </button>
-                        </div>
-                        <p className="text-[10px] text-slate-400 leading-tight">حجوزات المواعيد، الفترات وجدولة المختصين</p>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-950/70 p-3 rounded-xl border border-slate-800">
+                      <div className="text-xs text-slate-300">
+                        النمط النشط حالياً:{' '}
+                        <strong className={currentMode === 'stamps' ? 'text-amber-400' : 'text-purple-400'}>
+                          {currentMode === 'stamps' ? '☕ بطاقة الأختام التراكمية' : '⭐ نظام النقاط ومستويات VIP'}
+                        </strong>
                       </div>
+                      <button
+                        type="button"
+                        disabled={isSwitchingLoyaltyMode}
+                        onClick={async () => {
+                          const targetLabel = targetMode === 'stamps' ? 'بطاقة الأختام' : 'نظام النقاط';
+                          const confirmText = isLocked && resetBalancesOnSwitch
+                            ? `هل أنت متأكد من تحويل متجر «${editingStore.name}» إلى (${targetLabel}) مع تصفير أرصدة العملاء الحالية لمنع التداخل؟`
+                            : `هل أنت متأكد من تحويل متجر «${editingStore.name}» إلى (${targetLabel})؟`;
+                          if (!window.confirm(confirmText)) return;
 
-                      {/* 3. POS Cashier Module */}
-                      <div className={`p-3 rounded-2xl border transition ${editOwnerEnablePos ? 'bg-slate-950/80 border-teal-500/30' : 'bg-rose-950/20 border-rose-500/30 opacity-70'}`}>
-                        <div className="flex items-center justify-between mb-1.5">
-                          <span className="text-xs font-black text-white flex items-center gap-1.5">
-                            <Receipt className="w-3.5 h-3.5 text-teal-400" />
-                            <span>الكاشير والورديات</span>
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const next = !editOwnerEnablePos;
-                              setEditOwnerEnablePos(next);
-                              if (next && editBusinessType === 'retail_loyalty') setEditBusinessType('custom');
-                            }}
-                            className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border transition ${
-                              editOwnerEnablePos
-                                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
-                                : 'bg-rose-500/20 text-rose-300 border-rose-500/40 hover:bg-rose-500/30'
-                            }`}
-                          >
-                            {editOwnerEnablePos ? 'مشمول ✅' : 'محظور 🔒'}
-                          </button>
-                        </div>
-                        <p className="text-[10px] text-slate-400 leading-tight">شاشة نقطة البيع، إغلاق الوردية، والنقدية</p>
+                          setIsSwitchingLoyaltyMode(true);
+                          setEditErrorMessage(null);
+                          setEditSuccessMessage(null);
+                          try {
+                            const res = await LoyaltyService.adminSwitchStoreLoyaltyModeSecure(
+                              editingStore.id,
+                              targetMode,
+                              isLocked ? resetBalancesOnSwitch : false
+                            );
+                            setEditingStore(res.store);
+                            setStores((prev) => prev.map((s) => (s.id === res.store.id ? res.store : s)));
+                            const nextLock = await LoyaltyService.getStoreLoyaltyLockStatus(res.store.id);
+                            setEditLoyaltyLockStatus({
+                              is_locked: nextLock.is_locked,
+                              active_balance_customers: nextLock.active_balance_customers,
+                              has_loyalty_events: nextLock.has_loyalty_events,
+                            });
+                            setEditSuccessMessage(
+                              `تم تحويل نمط الولاء إلى (${targetLabel}) بنجاح!${
+                                res.reset_customers_count > 0
+                                  ? ` (تم تصفير أرصدة ${res.reset_customers_count} عميل)`
+                                  : ''
+                              }`
+                            );
+                          } catch (err: any) {
+                            setEditErrorMessage(err?.message || 'تعذر تحويل نمط الولاء');
+                          } finally {
+                            setIsSwitchingLoyaltyMode(false);
+                          }
+                        }}
+                        className="px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/40 text-xs font-bold transition disabled:opacity-50"
+                      >
+                        {isSwitchingLoyaltyMode
+                          ? 'جاري التحويل...'
+                          : targetMode === 'points'
+                          ? '🔄 التحويل إلى نظام النقاط'
+                          : '🔄 التحويل إلى بطاقة الأختام'}
+                      </button>
+                    </div>
+
+                    {isLocked && (
+                      <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={resetBalancesOnSwitch}
+                          onChange={(e) => setResetBalancesOnSwitch(e.target.checked)}
+                          className="rounded border-slate-700 bg-slate-950 text-amber-500 focus:ring-amber-500"
+                        />
+                        <span>تصفير أرصدة العملاء الحالية قبل التحويل (موصى به لمنع تحوّل النقاط إلى أختام أو العكس)</span>
+                      </label>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* 🎛️ تحكم باقة وموديولات المتجر (مقيد بسقف رخصة الوكالة من منصة الأثر) */}
+              {(() => {
+                const tCfg = getActiveTenantConfig();
+                const tAllowed = tCfg.allowedModules;
+                const tMode = tCfg.operatingMode || 'full';
+
+                return (
+                  <div className="p-5 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-4">
+                    <div className="flex items-center justify-between pb-3 border-b border-slate-800/80 flex-wrap gap-2">
+                      <div className="flex items-center space-x-2 rtl:space-x-reverse">
+                        <Crown className="w-4 h-4 text-amber-400" />
+                        <span className="text-xs font-black text-white">صلاحيات باقة المتجر والموديولات (SaaS Module Control)</span>
+                      </div>
+                      <span className="text-[10px] text-amber-300 font-mono bg-amber-500/10 px-2.5 py-0.5 rounded-full border border-amber-500/30 font-bold">
+                        {tMode === 'loyalty_only'
+                          ? 'رخصة الوكالة: ولاء فقط 🎁'
+                          : tMode === 'pos_only'
+                          ? 'رخصة الوكالة: مبيعات وكاشير فقط 🧾'
+                          : 'تحكم باقة المتجر 👑'}
+                      </span>
+                    </div>
+
+                    {/* 🎯 One-Click Industry Presets (تحديد باقة النشاط بنقرة واحدة) */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-bold text-slate-300">⚡ تعيين باقة النشاط بنقرة واحدة (Industry Presets):</span>
+                        <span className="text-[10px] text-slate-500 font-mono">يحدد الموديولات آلياً حسب رخصة الوكالة</span>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
+                        <button
+                          type="button"
+                          disabled={!tAllowed.orders && !tAllowed.pos}
+                          onClick={() => applyIndustryPreset('restaurant_cafe')}
+                          className={`p-2 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
+                            !tAllowed.orders && !tAllowed.pos
+                              ? 'bg-slate-950/30 border-slate-800 text-slate-600 cursor-not-allowed'
+                              : editOwnerEnableOrders && !editOwnerEnableBookings && editOwnerEnableKds
+                              ? 'bg-amber-500 text-slate-950 border-amber-400 shadow-md font-black'
+                              : 'bg-slate-950/80 border-slate-800 text-slate-300 hover:border-amber-500/40'
+                          }`}
+                        >
+                          <Coffee className="w-3.5 h-3.5 text-amber-400" />
+                          <span>مطعم / كافيه</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={!tAllowed.bookings && !tAllowed.pos}
+                          onClick={() => applyIndustryPreset('salon_spa')}
+                          className={`p-2 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
+                            !tAllowed.bookings && !tAllowed.pos
+                              ? 'bg-slate-950/30 border-slate-800 text-slate-600 cursor-not-allowed'
+                              : !editOwnerEnableOrders && editOwnerEnableBookings && !editOwnerEnableKds && !editOwnerEnableDrivers
+                              ? 'bg-purple-500 text-white border-purple-400 shadow-md font-black'
+                              : 'bg-slate-950/80 border-slate-800 text-slate-300 hover:border-purple-500/40'
+                          }`}
+                        >
+                          <Scissors className="w-3.5 h-3.5 text-purple-400" />
+                          <span>صالون وعيادة</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={!tAllowed.bookings && !tAllowed.drivers}
+                          onClick={() => applyIndustryPreset('car_wash')}
+                          className={`p-2 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
+                            !tAllowed.bookings && !tAllowed.drivers
+                              ? 'bg-slate-950/30 border-slate-800 text-slate-600 cursor-not-allowed'
+                              : !editOwnerEnableOrders && editOwnerEnableBookings && editOwnerEnableDrivers
+                              ? 'bg-cyan-500 text-slate-950 border-cyan-400 shadow-md font-black'
+                              : 'bg-slate-950/80 border-slate-800 text-slate-300 hover:border-cyan-500/40'
+                          }`}
+                        >
+                          <Car className="w-3.5 h-3.5 text-cyan-400" />
+                          <span>مغسلة وميداني</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={!tAllowed.loyalty}
+                          onClick={() => applyIndustryPreset('retail_loyalty')}
+                          className={`p-2 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
+                            !tAllowed.loyalty
+                              ? 'bg-slate-950/30 border-slate-800 text-slate-600 cursor-not-allowed'
+                              : !editOwnerEnableOrders &&
+                                !editOwnerEnableBookings &&
+                                !editOwnerEnablePos &&
+                                !editOwnerEnableKds &&
+                                !editOwnerEnableDrivers &&
+                                !editOwnerEnableInventory &&
+                                editOwnerEnableLoyalty
+                              ? 'bg-emerald-500 text-slate-950 border-emerald-400 shadow-md font-black'
+                              : 'bg-slate-950/80 border-slate-800 text-slate-300 hover:border-emerald-500/40'
+                          }`}
+                        >
+                          <Gift className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>ولاء فقط</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={!tAllowed.pos && !tAllowed.orders}
+                          onClick={() => applyIndustryPreset('pos_only')}
+                          className={`p-2 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
+                            !tAllowed.pos && !tAllowed.orders
+                              ? 'bg-slate-950/30 border-slate-800 text-slate-600 cursor-not-allowed'
+                              : !editOwnerEnableLoyalty && editOwnerEnablePos
+                              ? 'bg-sky-500 text-slate-950 border-sky-400 shadow-md font-black'
+                              : 'bg-slate-950/80 border-slate-800 text-slate-300 hover:border-sky-500/40'
+                          }`}
+                        >
+                          <Receipt className="w-3.5 h-3.5 text-sky-400" />
+                          <span>مبيعات فقط</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={!tAllowed.loyalty || !tAllowed.pos}
+                          onClick={() => applyIndustryPreset('enterprise')}
+                          className={`p-2 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
+                            !tAllowed.loyalty || !tAllowed.pos
+                              ? 'bg-slate-950/30 border-slate-800 text-slate-600 cursor-not-allowed'
+                              : editOwnerEnableOrders && editOwnerEnableBookings && editOwnerEnableKds && editOwnerEnableDrivers && editOwnerEnableLoyalty
+                              ? 'bg-gradient-to-r from-amber-500 to-amber-600 text-slate-950 border-amber-300 shadow-md font-black'
+                              : 'bg-slate-950/80 border-slate-800 text-slate-300 hover:border-amber-400'
+                          }`}
+                        >
+                          <Crown className="w-3.5 h-3.5 text-amber-300" />
+                          <span>باقة شاملة 👑</span>
+                        </button>
                       </div>
                     </div>
-                  </div>
 
-                  {/* Pillar 2: موديولات العمليات والتشغيل اللوجستي (Operations & Kitchen & Fleet) */}
-                  <div className="space-y-2 pt-1">
-                    <span className="text-[10px] font-black text-amber-400 uppercase tracking-wider block">
-                      ⚙️ موديولات التشغيل واللوجستيات (Operations & Fleet)
-                    </span>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                      {/* 4. Kitchen KDS & Tables */}
-                      <div className={`p-3 rounded-2xl border transition ${editOwnerEnableKds ? 'bg-slate-950/80 border-cyan-500/30' : 'bg-rose-950/20 border-rose-500/30 opacity-70'}`}>
-                        <div className="flex items-center justify-between mb-1.5">
-                          <span className="text-xs font-black text-white flex items-center gap-1.5">
-                            <Monitor className="w-3.5 h-3.5 text-cyan-400" />
-                            <span>شاشة المطبخ KDS</span>
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const next = !editOwnerEnableKds;
-                              setEditOwnerEnableKds(next);
-                              if (next && editBusinessType === 'retail_loyalty') setEditBusinessType('custom');
-                            }}
-                            className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border transition ${
-                              editOwnerEnableKds
-                                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
-                                : 'bg-rose-500/20 text-rose-300 border-rose-500/40 hover:bg-rose-500/30'
-                            }`}
-                          >
-                            {editOwnerEnableKds ? 'مشمول ✅' : 'محظور 🔒'}
-                          </button>
+                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                      التحكم الدقيق في ميزات باقة المتجر. الأنظمة غير المشمولة في رخصة الوكالة من منصة الأثر تكون مقفلة تلقائياً:
+                    </p>
+
+                    {/* 🔲 Operational Modules Matrix (7 Specialized Modules) */}
+                    <div className="space-y-3 pt-1">
+                      
+                      {/* Pillar 1: موديولات البيع والحركة (Sales & Bookings) */}
+                      <div className="space-y-2">
+                        <span className="text-[10px] font-black text-amber-400 uppercase tracking-wider block">
+                          🛍️ موديولات البيع والحجوزات (Sales & Front-Office)
+                        </span>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                          {/* 1. Orders Module */}
+                          <div className={`p-3 rounded-2xl border transition ${editOwnerEnableOrders && tAllowed.orders ? 'bg-slate-950/80 border-blue-500/30' : 'bg-rose-950/20 border-rose-500/30 opacity-70'}`}>
+                            <div className="flex items-center justify-between mb-1.5">
+                              <span className="text-xs font-black text-white flex items-center gap-1.5">
+                                <ShoppingBag className="w-3.5 h-3.5 text-blue-400" />
+                                <span>الطلبات والمنيو</span>
+                              </span>
+                              <button
+                                type="button"
+                                disabled={!tAllowed.orders}
+                                onClick={() => {
+                                  if (!tAllowed.orders) return;
+                                  const next = !editOwnerEnableOrders;
+                                  setEditOwnerEnableOrders(next);
+                                  setEditEnableOrders(next);
+                                  if (next && editBusinessType === 'retail_loyalty') setEditBusinessType('custom');
+                                }}
+                                className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border transition ${
+                                  !tAllowed.orders
+                                    ? 'bg-slate-900 text-slate-500 border-slate-800 cursor-not-allowed'
+                                    : editOwnerEnableOrders
+                                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
+                                    : 'bg-rose-500/20 text-rose-300 border-rose-500/40 hover:bg-rose-500/30'
+                                }`}
+                              >
+                                {!tAllowed.orders ? 'مقفل من المنصة الأم 🔒' : editOwnerEnableOrders ? 'مشمول ✅' : 'محظور 🔒'}
+                              </button>
+                            </div>
+                            <p className="text-[10px] text-slate-400 leading-tight">الطلبات الفورية، السلة، محلي وسفري وتوصيل</p>
+                          </div>
+
+                          {/* 2. Bookings Module */}
+                          <div className={`p-3 rounded-2xl border transition ${editOwnerEnableBookings && tAllowed.bookings ? 'bg-slate-950/80 border-purple-500/30' : 'bg-rose-950/20 border-rose-500/30 opacity-70'}`}>
+                            <div className="flex items-center justify-between mb-1.5">
+                              <span className="text-xs font-black text-white flex items-center gap-1.5">
+                                <Calendar className="w-3.5 h-3.5 text-purple-400" />
+                                <span>الحجوزات والخدمات</span>
+                              </span>
+                              <button
+                                type="button"
+                                disabled={!tAllowed.bookings}
+                                onClick={() => {
+                                  if (!tAllowed.bookings) return;
+                                  const next = !editOwnerEnableBookings;
+                                  setEditOwnerEnableBookings(next);
+                                  setEditEnableBookings(next);
+                                  if (next && editBusinessType === 'retail_loyalty') setEditBusinessType('custom');
+                                }}
+                                className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border transition ${
+                                  !tAllowed.bookings
+                                    ? 'bg-slate-900 text-slate-500 border-slate-800 cursor-not-allowed'
+                                    : editOwnerEnableBookings
+                                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
+                                    : 'bg-rose-500/20 text-rose-300 border-rose-500/40 hover:bg-rose-500/30'
+                                }`}
+                              >
+                                {!tAllowed.bookings ? 'مقفل من المنصة الأم 🔒' : editOwnerEnableBookings ? 'مشمول ✅' : 'محظور 🔒'}
+                              </button>
+                            </div>
+                            <p className="text-[10px] text-slate-400 leading-tight">حجوزات المواعيد، الفترات وجدولة المختصين</p>
+                          </div>
+
+                          {/* 3. POS Cashier Module */}
+                          <div className={`p-3 rounded-2xl border transition ${editOwnerEnablePos && tAllowed.pos ? 'bg-slate-950/80 border-teal-500/30' : 'bg-rose-950/20 border-rose-500/30 opacity-70'}`}>
+                            <div className="flex items-center justify-between mb-1.5">
+                              <span className="text-xs font-black text-white flex items-center gap-1.5">
+                                <Receipt className="w-3.5 h-3.5 text-teal-400" />
+                                <span>الكاشير والورديات</span>
+                              </span>
+                              <button
+                                type="button"
+                                disabled={!tAllowed.pos}
+                                onClick={() => {
+                                  if (!tAllowed.pos) return;
+                                  const next = !editOwnerEnablePos;
+                                  setEditOwnerEnablePos(next);
+                                  if (next && editBusinessType === 'retail_loyalty') setEditBusinessType('custom');
+                                }}
+                                className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border transition ${
+                                  !tAllowed.pos
+                                    ? 'bg-slate-900 text-slate-500 border-slate-800 cursor-not-allowed'
+                                    : editOwnerEnablePos
+                                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
+                                    : 'bg-rose-500/20 text-rose-300 border-rose-500/40 hover:bg-rose-500/30'
+                                }`}
+                              >
+                                {!tAllowed.pos ? 'مقفل من المنصة الأم 🔒' : editOwnerEnablePos ? 'مشمول ✅' : 'محظور 🔒'}
+                              </button>
+                            </div>
+                            <p className="text-[10px] text-slate-400 leading-tight">شاشة نقطة البيع، إغلاق الوردية، والنقدية</p>
+                          </div>
                         </div>
-                        <p className="text-[10px] text-slate-400 leading-tight">عرض وتحديث الطلبات لحظياً وإدارة الصالة</p>
                       </div>
 
-                      {/* 5. Driver Fleet Portal */}
-                      <div className={`p-3 rounded-2xl border transition ${editOwnerEnableDrivers ? 'bg-slate-950/80 border-orange-500/30' : 'bg-rose-950/20 border-rose-500/30 opacity-70'}`}>
-                        <div className="flex items-center justify-between mb-1.5">
-                          <span className="text-xs font-black text-white flex items-center gap-1.5">
-                            <Truck className="w-3.5 h-3.5 text-orange-400" />
-                            <span>أسطول السائقين</span>
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const next = !editOwnerEnableDrivers;
-                              setEditOwnerEnableDrivers(next);
-                              if (next && editBusinessType === 'retail_loyalty') setEditBusinessType('custom');
-                            }}
-                            className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border transition ${
-                              editOwnerEnableDrivers
-                                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
-                                : 'bg-rose-500/20 text-rose-300 border-rose-500/40 hover:bg-rose-500/30'
-                            }`}
-                          >
-                            {editOwnerEnableDrivers ? 'مشمول ✅' : 'محظور 🔒'}
-                          </button>
+                      {/* Pillar 2: موديولات العمليات والتشغيل اللوجستي (Operations & Kitchen & Fleet) */}
+                      <div className="space-y-2 pt-1">
+                        <span className="text-[10px] font-black text-amber-400 uppercase tracking-wider block">
+                          ⚙️ موديولات التشغيل واللوجستيات (Operations & Fleet)
+                        </span>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                          {/* 4. Kitchen KDS & Tables */}
+                          <div className={`p-3 rounded-2xl border transition ${editOwnerEnableKds && tAllowed.kds ? 'bg-slate-950/80 border-cyan-500/30' : 'bg-rose-950/20 border-rose-500/30 opacity-70'}`}>
+                            <div className="flex items-center justify-between mb-1.5">
+                              <span className="text-xs font-black text-white flex items-center gap-1.5">
+                                <Monitor className="w-3.5 h-3.5 text-cyan-400" />
+                                <span>شاشة المطبخ KDS</span>
+                              </span>
+                              <button
+                                type="button"
+                                disabled={!tAllowed.kds}
+                                onClick={() => {
+                                  if (!tAllowed.kds) return;
+                                  const next = !editOwnerEnableKds;
+                                  setEditOwnerEnableKds(next);
+                                  if (next && editBusinessType === 'retail_loyalty') setEditBusinessType('custom');
+                                }}
+                                className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border transition ${
+                                  !tAllowed.kds
+                                    ? 'bg-slate-900 text-slate-500 border-slate-800 cursor-not-allowed'
+                                    : editOwnerEnableKds
+                                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
+                                    : 'bg-rose-500/20 text-rose-300 border-rose-500/40 hover:bg-rose-500/30'
+                                }`}
+                              >
+                                {!tAllowed.kds ? 'مقفل من المنصة الأم 🔒' : editOwnerEnableKds ? 'مشمول ✅' : 'محظور 🔒'}
+                              </button>
+                            </div>
+                            <p className="text-[10px] text-slate-400 leading-tight">عرض وتحديث الطلبات لحظياً وإدارة الصالة</p>
+                          </div>
+
+                          {/* 5. Driver Fleet Portal */}
+                          <div className={`p-3 rounded-2xl border transition ${editOwnerEnableDrivers && tAllowed.drivers ? 'bg-slate-950/80 border-orange-500/30' : 'bg-rose-950/20 border-rose-500/30 opacity-70'}`}>
+                            <div className="flex items-center justify-between mb-1.5">
+                              <span className="text-xs font-black text-white flex items-center gap-1.5">
+                                <Truck className="w-3.5 h-3.5 text-orange-400" />
+                                <span>أسطول السائقين</span>
+                              </span>
+                              <button
+                                type="button"
+                                disabled={!tAllowed.drivers}
+                                onClick={() => {
+                                  if (!tAllowed.drivers) return;
+                                  const next = !editOwnerEnableDrivers;
+                                  setEditOwnerEnableDrivers(next);
+                                  if (next && editBusinessType === 'retail_loyalty') setEditBusinessType('custom');
+                                }}
+                                className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border transition ${
+                                  !tAllowed.drivers
+                                    ? 'bg-slate-900 text-slate-500 border-slate-800 cursor-not-allowed'
+                                    : editOwnerEnableDrivers
+                                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
+                                    : 'bg-rose-500/20 text-rose-300 border-rose-500/40 hover:bg-rose-500/30'
+                                }`}
+                              >
+                                {!tAllowed.drivers ? 'مقفل من المنصة الأم 🔒' : editOwnerEnableDrivers ? 'مشمول ✅' : 'محظور 🔒'}
+                              </button>
+                            </div>
+                            <p className="text-[10px] text-slate-400 leading-tight">بوابة السائق وتوزيع واستلام طلبات التوصيل</p>
+                          </div>
+
+                          {/* 6. Inventory & Recipe Costing */}
+                          <div className={`p-3 rounded-2xl border transition ${editOwnerEnableInventory && tAllowed.inventory ? 'bg-slate-950/80 border-amber-500/30' : 'bg-rose-950/20 border-rose-500/30 opacity-70'}`}>
+                            <div className="flex items-center justify-between mb-1.5">
+                              <span className="text-xs font-black text-white flex items-center gap-1.5">
+                                <Package className="w-3.5 h-3.5 text-amber-400" />
+                                <span>المخزون والوصفات</span>
+                              </span>
+                              <button
+                                type="button"
+                                disabled={!tAllowed.inventory}
+                                onClick={() => {
+                                  if (!tAllowed.inventory) return;
+                                  const next = !editOwnerEnableInventory;
+                                  setEditOwnerEnableInventory(next);
+                                  if (next && editBusinessType === 'retail_loyalty') setEditBusinessType('custom');
+                                }}
+                                className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border transition ${
+                                  !tAllowed.inventory
+                                    ? 'bg-slate-900 text-slate-500 border-slate-800 cursor-not-allowed'
+                                    : editOwnerEnableInventory
+                                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
+                                    : 'bg-rose-500/20 text-rose-300 border-rose-500/40 hover:bg-rose-500/30'
+                                }`}
+                              >
+                                {!tAllowed.inventory ? 'مقفل من المنصة الأم 🔒' : editOwnerEnableInventory ? 'مشمول ✅' : 'محظور 🔒'}
+                              </button>
+                            </div>
+                            <p className="text-[10px] text-slate-400 leading-tight">المواد الخام، تكاليف الأطباق وقارئ الفواتير</p>
+                          </div>
                         </div>
-                        <p className="text-[10px] text-slate-400 leading-tight">بوابة السائق وتوزيع واستلام طلبات التوصيل</p>
                       </div>
 
-                      {/* 6. Inventory & Recipe Costing */}
-                      <div className={`p-3 rounded-2xl border transition ${editOwnerEnableInventory ? 'bg-slate-950/80 border-amber-500/30' : 'bg-rose-950/20 border-rose-500/30 opacity-70'}`}>
-                        <div className="flex items-center justify-between mb-1.5">
-                          <span className="text-xs font-black text-white flex items-center gap-1.5">
-                            <Package className="w-3.5 h-3.5 text-amber-400" />
-                            <span>المخزون والوصفات</span>
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const next = !editOwnerEnableInventory;
-                              setEditOwnerEnableInventory(next);
-                              if (next && editBusinessType === 'retail_loyalty') setEditBusinessType('custom');
-                            }}
-                            className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border transition ${
-                              editOwnerEnableInventory
-                                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
-                                : 'bg-rose-500/20 text-rose-300 border-rose-500/40 hover:bg-rose-500/30'
-                            }`}
-                          >
-                            {editOwnerEnableInventory ? 'مشمول ✅' : 'محظور 🔒'}
-                          </button>
+                      {/* Pillar 3: موديولات العملاء والولاء (Growth & Loyalty) */}
+                      <div className="space-y-2 pt-1">
+                        <span className="text-[10px] font-black text-amber-400 uppercase tracking-wider block">
+                          🎁 موديولات نمو وولاء العملاء (Growth & Loyalty)
+                        </span>
+                        <div className="grid grid-cols-1 gap-2.5">
+                          {/* 7. Loyalty Module */}
+                          <div className={`p-3 rounded-2xl border transition ${editOwnerEnableLoyalty && tAllowed.loyalty ? 'bg-slate-950/80 border-emerald-500/30' : 'bg-rose-950/20 border-rose-500/30 opacity-70'}`}>
+                            <div className="flex items-center justify-between mb-1.5">
+                              <span className="text-xs font-black text-white flex items-center gap-1.5">
+                                <Gift className="w-3.5 h-3.5 text-emerald-400" />
+                                <span>برنامج الولاء والبطاقات الرقمية (Apple Wallet & QR)</span>
+                              </span>
+                              <button
+                                type="button"
+                                disabled={!tAllowed.loyalty}
+                                onClick={() => {
+                                  if (!tAllowed.loyalty) return;
+                                  setEditOwnerEnableLoyalty(!editOwnerEnableLoyalty);
+                                }}
+                                className={`px-2.5 py-0.5 rounded-lg text-[10px] font-bold border transition ${
+                                  !tAllowed.loyalty
+                                    ? 'bg-slate-900 text-slate-500 border-slate-800 cursor-not-allowed'
+                                    : editOwnerEnableLoyalty
+                                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
+                                    : 'bg-rose-500/20 text-rose-300 border-rose-500/40 hover:bg-rose-500/30'
+                                }`}
+                              >
+                                {!tAllowed.loyalty ? 'مقفل من المنصة الأم 🔒' : editOwnerEnableLoyalty ? 'مشمول بالباقة ✅' : 'محظور/غير مشمول 🔒'}
+                              </button>
+                            </div>
+                            <p className="text-[10px] text-slate-400 leading-tight">برنامج النقاط، مستويات العضوية، البطاقات الرقمية بالمحفظة، وقسائم وكوبونات المكافآت</p>
+                          </div>
                         </div>
-                        <p className="text-[10px] text-slate-400 leading-tight">المواد الخام، تكاليف الأطباق وقارئ الفواتير</p>
                       </div>
-                    </div>
-                  </div>
-
-                  {/* Pillar 3: موديولات العملاء والولاء (Growth & Loyalty) */}
-                  <div className="space-y-2 pt-1">
-                    <span className="text-[10px] font-black text-amber-400 uppercase tracking-wider block">
-                      🎁 موديولات نمو وولاء العملاء (Growth & Loyalty)
-                    </span>
-                    <div className="grid grid-cols-1 gap-2.5">
-                      {/* 7. Loyalty Module */}
-                      <div className={`p-3 rounded-2xl border transition ${editOwnerEnableLoyalty ? 'bg-slate-950/80 border-emerald-500/30' : 'bg-rose-950/20 border-rose-500/30 opacity-70'}`}>
-                        <div className="flex items-center justify-between mb-1.5">
-                          <span className="text-xs font-black text-white flex items-center gap-1.5">
-                            <Gift className="w-3.5 h-3.5 text-emerald-400" />
-                            <span>برنامج الولاء والبطاقات الرقمية (Apple Wallet & QR)</span>
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setEditOwnerEnableLoyalty(!editOwnerEnableLoyalty)}
-                            className={`px-2.5 py-0.5 rounded-lg text-[10px] font-bold border transition ${
-                              editOwnerEnableLoyalty
-                                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
-                                : 'bg-rose-500/20 text-rose-300 border-rose-500/40 hover:bg-rose-500/30'
-                            }`}
-                          >
-                            {editOwnerEnableLoyalty ? 'مشمول بالباقة ✅' : 'محظور/غير مشمول 🔒'}
-                          </button>
-                        </div>
-                        <p className="text-[10px] text-slate-400 leading-tight">برنامج النقاط، مستويات العضوية، البطاقات الرقمية بالمحفظة، وقسائم وكوبونات المكافآت</p>
-                      </div>
-                    </div>
-                  </div>
 
                   {/* WhatsApp Messages Quota Management */}
                   <div className="space-y-2 pt-2 border-t border-slate-800">
@@ -3698,6 +4296,8 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
 
                 </div>
               </div>
+                );
+              })()}
 
               {editErrorMessage && (
                 <div className="p-3.5 rounded-2xl bg-red-950/60 border border-red-500/40 text-red-300 text-xs">
@@ -3770,10 +4370,10 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                   </span>
                   <button
                     onClick={() => {
-                      const url = onboardedResult.store.custom_domain
-                        ? `https://${onboardedResult.store.custom_domain}/?portal=admin`
-                        : `${window.location.origin}/?store=${onboardedResult.store.slug}&portal=admin`;
-                      copyToClipboard(url, 'admin');
+                      const cleanBase = onboardedResult.store.custom_domain
+                        ? `https://${onboardedResult.store.custom_domain.replace(/^https?:\/\//, '').replace(/\/$/, '')}`
+                        : `${window.location.origin}/${onboardedResult.store.slug}`;
+                      copyToClipboard(`${cleanBase}/admin`, 'admin');
                     }}
                     className="px-3 py-1 rounded-xl bg-emerald-500/20 hover:bg-emerald-500 hover:text-black text-emerald-300 flex items-center gap-1 text-[11px] font-bold border border-emerald-500/30 transition"
                   >
@@ -3783,11 +4383,14 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                 </div>
                 <div className="text-xs text-emerald-200 break-all bg-slate-900/90 p-2.5 rounded-xl border border-emerald-500/30 select-all font-mono font-bold">
                   {onboardedResult.store.custom_domain
-                    ? `https://${onboardedResult.store.custom_domain}/?portal=admin`
-                    : `${window.location.origin}/?store=${onboardedResult.store.slug}&portal=admin`}
+                    ? `https://${onboardedResult.store.custom_domain.replace(/^https?:\/\//, '').replace(/\/$/, '')}/admin`
+                    : `${window.location.origin}/${onboardedResult.store.slug}/admin`}
                 </div>
-                <div className="flex justify-between items-center text-[11px] pt-1 text-slate-300 bg-emerald-500/10 p-2 rounded-xl border border-emerald-500/20">
+                <div className="flex flex-wrap justify-between items-center gap-2 text-[11px] pt-1 text-slate-300 bg-emerald-500/10 p-2 rounded-xl border border-emerald-500/20">
                   <span>المدير المسؤول: <strong className="text-white">{onboardedResult.managerName}</strong></span>
+                  {onboardedResult.store.store_code && (
+                    <span>معرف المتجر: <strong className="text-indigo-300 font-mono bg-slate-950 px-2 py-0.5 rounded-lg border border-indigo-400/30">{onboardedResult.store.store_code}</strong></span>
+                  )}
                   <span>رمز الدخول السري (PIN): <strong className="text-amber-400 font-mono tracking-widest text-sm bg-slate-950 px-2.5 py-1 rounded-lg border border-amber-400/40">{onboardedResult.managerPin}</strong></span>
                 </div>
               </div>
@@ -3805,11 +4408,11 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                   </span>
                   <button
                     onClick={() => {
-                      const portalKey = !getStoreActiveModules(onboardedResult.store).pos ? 'scanner' : 'cashier';
-                      const url = onboardedResult.store.custom_domain
-                        ? `https://${onboardedResult.store.custom_domain}/?portal=${portalKey}`
-                        : `${window.location.origin}/?store=${onboardedResult.store.slug}&portal=${portalKey}`;
-                      copyToClipboard(url, 'pos');
+                      const portalSeg = !getStoreActiveModules(onboardedResult.store).pos ? 'scan' : 'cashier';
+                      const cleanBase = onboardedResult.store.custom_domain
+                        ? `https://${onboardedResult.store.custom_domain.replace(/^https?:\/\//, '').replace(/\/$/, '')}`
+                        : `${window.location.origin}/${onboardedResult.store.slug}`;
+                      copyToClipboard(`${cleanBase}/${portalSeg}`, 'pos');
                     }}
                     className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center gap-1 text-[11px]"
                   >
@@ -3819,8 +4422,8 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                 </div>
                 <div className="text-[11px] text-slate-300 break-all bg-slate-900/90 p-2 rounded-xl border border-slate-800 select-all">
                   {onboardedResult.store.custom_domain
-                    ? `https://${onboardedResult.store.custom_domain}/?portal=${!getStoreActiveModules(onboardedResult.store).pos ? 'scanner' : 'cashier'}`
-                    : `${window.location.origin}/?store=${onboardedResult.store.slug}&portal=${!getStoreActiveModules(onboardedResult.store).pos ? 'scanner' : 'cashier'}`}
+                    ? `https://${onboardedResult.store.custom_domain.replace(/^https?:\/\//, '').replace(/\/$/, '')}/${!getStoreActiveModules(onboardedResult.store).pos ? 'scan' : 'cashier'}`
+                    : `${window.location.origin}/${onboardedResult.store.slug}/${!getStoreActiveModules(onboardedResult.store).pos ? 'scan' : 'cashier'}`}
                 </div>
               </div>
 
@@ -3834,8 +4437,8 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                   <button
                     onClick={() => {
                       const url = onboardedResult.store.custom_domain
-                        ? `https://${onboardedResult.store.custom_domain}/?portal=customer`
-                        : `${window.location.origin}/?store=${onboardedResult.store.slug}&portal=customer`;
+                        ? `https://${onboardedResult.store.custom_domain.replace(/^https?:\/\//, '').replace(/\/$/, '')}/`
+                        : `${window.location.origin}/${onboardedResult.store.slug}`;
                       copyToClipboard(url, 'cust');
                     }}
                     className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center gap-1 text-[11px]"
@@ -3846,8 +4449,8 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                 </div>
                 <div className="text-[11px] text-slate-300 break-all bg-slate-900/90 p-2 rounded-xl border border-slate-800 select-all">
                   {onboardedResult.store.custom_domain
-                    ? `https://${onboardedResult.store.custom_domain}/?portal=customer`
-                    : `${window.location.origin}/?store=${onboardedResult.store.slug}&portal=customer`}
+                    ? `https://${onboardedResult.store.custom_domain.replace(/^https?:\/\//, '').replace(/\/$/, '')}/`
+                    : `${window.location.origin}/${onboardedResult.store.slug}`}
                 </div>
                 <p className="text-[10px] text-slate-400">
                   * هذا الرابط مخصص لنشره للزبائن أو وضعه في البايو أو طباعة باركود الانضمام لبرنامج الولاء.
@@ -3862,15 +4465,12 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
               <button
                 onClick={() => {
                   const isScannerMode = !getStoreActiveModules(onboardedResult.store).pos;
-                  const adminUrl = onboardedResult.store.custom_domain
-                    ? `https://${onboardedResult.store.custom_domain}/?portal=admin`
-                    : `${window.location.origin}/?store=${onboardedResult.store.slug}&portal=admin`;
-                  const cashierUrl = onboardedResult.store.custom_domain
-                    ? `https://${onboardedResult.store.custom_domain}/?portal=${isScannerMode ? 'scanner' : 'cashier'}`
-                    : `${window.location.origin}/?store=${onboardedResult.store.slug}&portal=${isScannerMode ? 'scanner' : 'cashier'}`;
-                  const custUrl = onboardedResult.store.custom_domain
-                    ? `https://${onboardedResult.store.custom_domain}/?portal=customer`
-                    : `${window.location.origin}/?store=${onboardedResult.store.slug}&portal=customer`;
+                  const cleanBase = onboardedResult.store.custom_domain
+                    ? `https://${onboardedResult.store.custom_domain.replace(/^https?:\/\//, '').replace(/\/$/, '')}`
+                    : `${window.location.origin}/${onboardedResult.store.slug}`;
+                  const adminUrl = `${cleanBase}/admin`;
+                  const cashierUrl = `${cleanBase}/${isScannerMode ? 'scan' : 'cashier'}`;
+                  const custUrl = onboardedResult.store.custom_domain ? `${cleanBase}/` : cleanBase;
 
                   const cleanPhone = (onboardedResult.store.manager_contact || '').replace(/\D/g, '');
                   const intlPhone = cleanPhone.startsWith('0') ? '966' + cleanPhone.substring(1) : cleanPhone;
@@ -3878,7 +4478,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                     ? '📷 *2. رابط بوابة ماسح الولاء للموظفين:*'
                     : '⚡ *2. رابط شاشة الكاشير السريعة (POS):*';
 
-                  const plainText = `مرحباً بك ${onboardedResult.store.name} ⚡\nتم بنجاح تفعيل وتشغيل نظام الولاء والمكافآت (${getActiveTenantConfig().brandEnglishName || getActiveTenantConfig().brandName}) لمتجركم!\n\n💼 *1. رابط لوحة تحكم وإدارة المتجر (المدير):*\n${adminUrl}\n🔑 رمز الدخول السري (PIN): ${onboardedResult.managerPin}\n(من هنا تدير العروض، النقاط، الرتب، والموظفين)\n\n${staffPortalTitle}\n${cashierUrl}\n(شاشة مسح باركود الزبائن وصرف الكوبونات)\n\n📱 *3. رابط بطاقة ومحفظة الزبائن:*\n${custUrl}\n(الرابط المخصص لنشره للزبائن أو وضعه في البايو للتسجيل)\n\nنتمنى لكم تجربة مميزة ومبيعات مضاعفة! 🚀`;
+                  const plainText = `مرحباً بك ${onboardedResult.store.name} ⚡\nتم بنجاح تفعيل وتشغيل نظام الولاء والمكافآت (${getActiveTenantConfig().brandEnglishName || getActiveTenantConfig().brandName}) لمتجركم!\n\n💼 *1. رابط لوحة تحكم وإدارة المتجر (المدير):*\n${adminUrl}\n🔑 رمز الدخول السري (PIN): ${onboardedResult.managerPin}\n(من هنا تختار نظام الولاء وتدير العروض والمكافآت والموظفين)\n\n${staffPortalTitle}\n${cashierUrl}\n(شاشة مسح باركود الزبائن وصرف الكوبونات)\n\n📱 *3. رابط بطاقة ومحفظة الزبائن:*\n${custUrl}\n(الرابط المخصص لنشره للزبائن أو وضعه في البايو للتسجيل)\n\nنتمنى لكم تجربة مميزة ومبيعات مضاعفة! 🚀`;
                   
                   const encodedMsg = encodeURIComponent(plainText);
                   const waUrl = intlPhone ? `https://wa.me/${intlPhone}?text=${encodedMsg}` : `https://wa.me/?text=${encodedMsg}`;
@@ -4503,6 +5103,20 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
           confetti({ particleCount: 70, spread: 60, origin: { y: 0.7 } });
         }}
       />
+
+      {/* 🎫 Quick Store Loyalty QR Poster & Stand Preview */}
+      {qrPosterStore && (
+        <LoyaltyQrPosterModal
+          isOpen={Boolean(qrPosterStore)}
+          onClose={() => setQrPosterStore(null)}
+          store={qrPosterStore}
+          customerUrl={
+            qrPosterStore.custom_domain
+              ? `https://${qrPosterStore.custom_domain.replace(/^https?:\/\//, '').replace(/\/$/, '')}/`
+              : `${typeof window !== 'undefined' ? window.location.origin : ''}/${qrPosterStore.slug}`
+          }
+        />
+      )}
 
       </div>
     </div>

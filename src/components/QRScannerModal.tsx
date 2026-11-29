@@ -46,6 +46,7 @@ export const QRScannerModal: React.FC<QRScannerModalProps> = ({
 
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const isStoppingRef = useRef(false);
+  const runIdRef = useRef(0);
   const readerElementId = 'radar-qr-reader-viewport';
 
   useEffect(() => {
@@ -62,24 +63,36 @@ export const QRScannerModal: React.FC<QRScannerModalProps> = ({
   }, [isOpen]);
 
   /**
-   * 🛡️ Clean track stopping: Kills all active MediaStreamTracks and clears Html5Qrcode instance
+   * 🛡️ Clean track stopping: Kills all active MediaStreamTracks, clears Html5Qrcode instance, and resets DOM
    */
-  const killAllActiveMediaTracks = async () => {
+  const killAllActiveMediaTracks = async (waitMs: number = 120) => {
     if (scannerRef.current) {
+      const instance = scannerRef.current;
+      scannerRef.current = null;
       try {
-        const instance = scannerRef.current;
-        scannerRef.current = null;
-        if (instance.isScanning) {
+        const state =
+          typeof (instance as any).getState === 'function'
+            ? Number((instance as any).getState())
+            : instance.isScanning
+            ? 2
+            : 1;
+        // 2 = SCANNING, 3 = PAUSED
+        if (state === 2 || state === 3 || instance.isScanning) {
           await instance.stop();
         }
-        instance.clear();
       } catch (e) {
         console.warn('Error stopping scanner instance:', e);
       }
+      try {
+        instance.clear();
+      } catch {}
     }
 
     if (typeof document !== 'undefined') {
-      const videoElements = document.querySelectorAll('video');
+      const container = document.getElementById(readerElementId);
+      const videoElements = container
+        ? container.querySelectorAll('video')
+        : document.querySelectorAll('video');
       videoElements.forEach((vid) => {
         if (vid.srcObject) {
           try {
@@ -91,14 +104,20 @@ export const QRScannerModal: React.FC<QRScannerModalProps> = ({
           } catch {}
         }
       });
+      if (container) {
+        container.innerHTML = '';
+      }
     }
 
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    if (waitMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
   };
 
   const stopCamera = () => {
+    runIdRef.current += 1;
     isStoppingRef.current = true;
-    killAllActiveMediaTracks().catch(() => {});
+    killAllActiveMediaTracks(50).catch(() => {});
   };
 
   /**
@@ -185,11 +204,14 @@ export const QRScannerModal: React.FC<QRScannerModalProps> = ({
   };
 
   const startCamera = async (cameraIdToUse?: string) => {
+    const myRunId = ++runIdRef.current;
+    isStoppingRef.current = false;
+    const isStale = () => isStoppingRef.current || runIdRef.current !== myRunId;
+
     setCameraError(null);
     setRearWarning(null);
     setDiagnostic(null);
     setIsInitializing(true);
-    isStoppingRef.current = false;
 
     const stagesAttempted: string[] = [];
     let detectedList: ScoredCamera[] = [];
@@ -202,44 +224,35 @@ export const QRScannerModal: React.FC<QRScannerModalProps> = ({
     if (!isSecure && protocol !== 'https:' && typeof window !== 'undefined' && window.location.hostname !== 'localhost') {
       const errName = 'SecurityError / InsecureContext';
       const errMsg = 'المتصفح يمنع تشغيل الكاميرا في المواقع غير المشفرة (HTTP). يجب فتح الموقع عبر HTTPS.';
-      setCameraError(errMsg);
-      setDiagnostic({
-        errorName: errName,
-        errorMessage: errMsg,
-        stagesAttempted: ['pre-flight-https-check'],
-        detectedCameras: [],
-        isSecureContext: isSecure,
-        protocol,
-        hasMediaDevices: hasMedia,
-        userAgent: navigator.userAgent,
-      });
-      setIsInitializing(false);
+      if (!isStale()) {
+        setCameraError(errMsg);
+        setDiagnostic({
+          errorName: errName,
+          errorMessage: errMsg,
+          stagesAttempted: ['pre-flight-https-check'],
+          detectedCameras: [],
+          isSecureContext: isSecure,
+          protocol,
+          hasMediaDevices: hasMedia,
+          userAgent: navigator.userAgent,
+        });
+        setIsInitializing(false);
+      }
       return;
     }
 
     try {
-      // 1. Cleanly kill all previous active streams to prevent hardware lock
-      await killAllActiveMediaTracks();
-      if (isStoppingRef.current) return;
+      // 1. Wait briefly for modal viewport layout & release any previous camera hardware lock
+      await killAllActiveMediaTracks(100);
+      if (isStale()) return;
 
       const container = document.getElementById(readerElementId);
       if (!container) {
-        setIsInitializing(false);
+        if (!isStale()) setIsInitializing(false);
         return;
       }
 
-      // ⚡ Restrict formats to QR_CODE and CODE_128 for rapid decoding (<50ms)
-      const html5QrCode = new Html5Qrcode(readerElementId, {
-        formatsToSupport: [
-          Html5QrcodeSupportedFormats.QR_CODE,
-          Html5QrcodeSupportedFormats.CODE_128,
-        ],
-        verbose: false,
-        useBarCodeDetectorIfSupported: true,
-      });
-      scannerRef.current = html5QrCode;
-
-      // ⚡ Clean scan configuration WITHOUT strict videoConstraints (Ensures 100% Safari compatibility)
+      // ⚡ Clean scan configuration WITHOUT strict videoConstraints (Ensures Android Chrome + iOS Safari compatibility)
       const scanConfig = {
         fps: 15,
         disableFlip: true,
@@ -253,127 +266,182 @@ export const QRScannerModal: React.FC<QRScannerModalProps> = ({
       };
 
       const onScan = (decodedText: string) => {
-        if (isStoppingRef.current) return;
+        if (isStale()) return;
+        runIdRef.current += 1;
         isStoppingRef.current = true;
         onScanSuccess(decodedText.trim());
         onClose();
         setTimeout(() => {
-          killAllActiveMediaTracks().catch(() => {});
+          killAllActiveMediaTracks(50).catch(() => {});
         }, 30);
       };
 
       // 2. Fetch available cameras
       detectedList = await enumerateCamerasSafely();
+      if (isStale()) return;
       setAvailableCameras(detectedList.map((c) => ({ id: c.id, label: c.label })));
 
-      const rearWithLabels = detectedList.filter((c) => c.isRear && c.label && !c.label.startsWith('كاميرا الجهاز')).sort((a, b) => b.score - a.score);
-
       let startSuccess = false;
+      let firstRealError: any = null;
       let lastError: any = null;
+
+      // Helper: creates a completely fresh Html5Qrcode instance per attempt to prevent "already under transition"
+      const tryStartStage = async (
+        cameraConfig: string | MediaTrackConstraints,
+        stageLabel: string
+      ): Promise<{ ok: boolean; fatal: boolean }> => {
+        if (isStale()) return { ok: false, fatal: false };
+        stagesAttempted.push(stageLabel);
+
+        await killAllActiveMediaTracks(120);
+        if (isStale()) return { ok: false, fatal: false };
+
+        const instance = new Html5Qrcode(readerElementId, {
+          formatsToSupport: [
+            Html5QrcodeSupportedFormats.QR_CODE,
+            Html5QrcodeSupportedFormats.CODE_128,
+          ],
+          verbose: false,
+          useBarCodeDetectorIfSupported: false,
+        });
+        scannerRef.current = instance;
+
+        try {
+          await instance.start(cameraConfig, scanConfig, onScan, () => {});
+          if (isStale()) {
+            await killAllActiveMediaTracks(50);
+            return { ok: false, fatal: false };
+          }
+          return { ok: true, fatal: false };
+        } catch (e: any) {
+          lastError = e;
+          const errName = String(e?.name || '');
+          const errText = String(e?.message || e || '');
+          const isSyntheticTransition = /already under transition/i.test(errText);
+          if (!firstRealError && !isSyntheticTransition) {
+            firstRealError = e;
+          }
+          console.warn(`Camera stage [${stageLabel}] failed:`, e);
+
+          await killAllActiveMediaTracks(140);
+
+          const isPermissionOrSecurity =
+            errName === 'NotAllowedError' ||
+            errName === 'PermissionDeniedError' ||
+            errName === 'SecurityError' ||
+            /permission denied|not allowed|permission dismissed/i.test(errText);
+
+          if (isPermissionOrSecurity) {
+            return { ok: false, fatal: true };
+          }
+          return { ok: false, fatal: false };
+        }
+      };
+
+      let fatalBlocked = false;
 
       // Stage 0: User manually selected a specific camera from switcher
       if (cameraIdToUse) {
-        stagesAttempted.push(`manual-camera-id: ${cameraIdToUse}`);
-        try {
-          await html5QrCode.start(cameraIdToUse, scanConfig, onScan, () => {});
+        const res = await tryStartStage(cameraIdToUse, `manual-camera-id: ${cameraIdToUse}`);
+        if (res.ok) {
           setSelectedCameraId(cameraIdToUse);
           startSuccess = true;
-        } catch (e: any) {
-          lastError = e;
-          console.warn('Manual camera ID start failed:', e);
+        } else if (res.fatal) {
+          fatalBlocked = true;
         }
       }
 
-      // Stage 1 (Clean Environment Standard - 100% Safari / Mobile Chrome compliant):
-      // Clean request without conflicting constraints
-      if (!startSuccess && !isStoppingRef.current) {
-        stagesAttempted.push("clean facingMode: 'environment'");
-        try {
-          await html5QrCode.start({ facingMode: 'environment' }, scanConfig, onScan, () => {});
+      // Stage 1: Clean standard rear camera request (Android Chrome + iOS Safari compliant)
+      if (!startSuccess && !fatalBlocked && !isStale()) {
+        const res = await tryStartStage({ facingMode: 'environment' }, "facingMode: 'environment'");
+        if (res.ok) startSuccess = true;
+        else if (res.fatal) fatalBlocked = true;
+      }
+
+      // Stage 2: Re-enumerate after initial gesture/permission & target best labeled rear camera if available
+      if (!startSuccess && !fatalBlocked && !isStale()) {
+        detectedList = await enumerateCamerasSafely();
+        if (!isStale()) {
+          setAvailableCameras(detectedList.map((c) => ({ id: c.id, label: c.label })));
+        }
+        const rearWithLabels = detectedList
+          .filter((c) => c.isRear && c.label && !c.label.startsWith('كاميرا الجهاز'))
+          .sort((a, b) => b.score - a.score);
+        if (rearWithLabels.length > 0 && rearWithLabels[0].id !== cameraIdToUse) {
+          const bestRear = rearWithLabels[0];
+          const res = await tryStartStage(bestRear.id, `labeled-rear-id: ${bestRear.label}`);
+          if (res.ok) {
+            setSelectedCameraId(bestRear.id);
+            startSuccess = true;
+          } else if (res.fatal) {
+            fatalBlocked = true;
+          }
+        }
+      }
+
+      // Stage 3: Ideal environment fallback
+      if (!startSuccess && !fatalBlocked && !isStale()) {
+        const res = await tryStartStage(
+          { facingMode: { ideal: 'environment' } } as MediaTrackConstraints,
+          "facingMode: { ideal: 'environment' }"
+        );
+        if (res.ok) startSuccess = true;
+        else if (res.fatal) fatalBlocked = true;
+      }
+
+      // Stage 4: Front camera fallback
+      if (!startSuccess && !fatalBlocked && !isStale()) {
+        const res = await tryStartStage({ facingMode: 'user' }, "fallback: facingMode 'user'");
+        if (res.ok) {
           startSuccess = true;
-        } catch (e: any) {
-          lastError = e;
-          console.warn("Stage 1 clean facingMode: 'environment' failed:", e);
+          if (!isStale()) {
+            setRearWarning(
+              '⚠️ تعذر فتح الكاميرا الخلفية تلقائياً، وتم فتح الكاميرا الأمامية مؤقتاً. يمكنك استخدام زر "تبديل العدسة" لتجربة عدسة أخرى.'
+            );
+          }
+        } else if (res.fatal) {
+          fatalBlocked = true;
         }
       }
 
-      // Stage 2 (Exact Environment Mode - for devices requiring exact rear flag):
-      if (!startSuccess && !isStoppingRef.current) {
-        stagesAttempted.push("facingMode: { exact: 'environment' }");
-        try {
-          await html5QrCode.start({ facingMode: { exact: 'environment' } }, scanConfig, onScan, () => {});
+      // Stage 5: Raw first detected deviceId if still not started
+      if (!startSuccess && !fatalBlocked && !isStale() && detectedList[0]?.id && detectedList[0].id !== cameraIdToUse) {
+        const fallbackId = detectedList[0].id;
+        const res = await tryStartStage(fallbackId, `raw-device-id: ${detectedList[0].label}`);
+        if (res.ok) {
+          setSelectedCameraId(fallbackId);
           startSuccess = true;
-        } catch (e: any) {
-          lastError = e;
-          console.warn("Stage 2 facingMode: { exact: 'environment' } failed:", e);
         }
       }
 
-      // Stage 3 (Target Labeled Primary Rear Camera by DeviceId - if labels are available):
-      if (!startSuccess && !isStoppingRef.current && rearWithLabels.length > 0) {
-        const bestRear = rearWithLabels[0];
-        stagesAttempted.push(`labeled-rear-id: ${bestRear.label} (${bestRear.id})`);
-        try {
-          await html5QrCode.start(bestRear.id, scanConfig, onScan, () => {});
-          setSelectedCameraId(bestRear.id);
-          startSuccess = true;
-        } catch (e: any) {
-          lastError = e;
-          console.warn(`Stage 3 labeled rear camera [${bestRear.label}] failed:`, e);
-        }
+      if (!startSuccess && !isStale()) {
+        throw firstRealError || lastError || new Error('فشلت جميع محاولات تشغيل الكاميرا على هذا الجهاز');
       }
 
-      // Stage 4 (Ideal Environment Mode):
-      if (!startSuccess && !isStoppingRef.current) {
-        stagesAttempted.push("facingMode: { ideal: 'environment' }");
-        try {
-          await html5QrCode.start({ facingMode: { ideal: 'environment' } } as any, scanConfig, onScan, () => {});
-          startSuccess = true;
-        } catch (e: any) {
-          lastError = e;
-          console.warn('Stage 4 ideal environment failed:', e);
-        }
-      }
-
-      // Stage 5 (String 'environment'):
-      if (!startSuccess && !isStoppingRef.current) {
-        stagesAttempted.push("string: 'environment'");
-        try {
-          await html5QrCode.start('environment' as any, scanConfig, onScan, () => {});
-          startSuccess = true;
-        } catch (e: any) {
-          lastError = e;
-          console.warn('Stage 5 string environment failed:', e);
-        }
-      }
-
-      // Stage 6 (Front Camera fallback ONLY if all rear attempts failed):
-      if (!startSuccess && !isStoppingRef.current) {
-        stagesAttempted.push("fallback: facingMode 'user'");
-        try {
-          await html5QrCode.start({ facingMode: 'user' }, scanConfig, onScan, () => {});
-          startSuccess = true;
-          setRearWarning(
-            '⚠️ تعذر فتح الكاميرا الخلفية تلقائياً، وتم فتح الكاميرا الأمامية مؤقتاً. يمكنك استخدام زر "تبديل العدسة" لتجربة عدسة أخرى.'
-          );
-        } catch (e: any) {
-          lastError = e;
-          console.warn('Stage 6 front camera fallback failed:', e);
-        }
-      }
-
-      if (!startSuccess) {
-        throw lastError || new Error('فشلت جميع محاولات تشغيل الكاميرا على هذا الجهاز');
+      // Refresh device list after permission is granted so Android reveals all rear/front cameras
+      if (startSuccess && !isStale()) {
+        enumerateCamerasSafely()
+          .then((freshCams) => {
+            if (!isStale() && freshCams.length > 0) {
+              setAvailableCameras(freshCams.map((c) => ({ id: c.id, label: c.label })));
+            }
+          })
+          .catch(() => {});
       }
     } catch (err: any) {
+      if (isStale()) return;
       console.error('Camera fatal error in diagnostic boundary:', err);
 
       const errName = err?.name || 'CameraError';
       const errMsg = err?.message || String(err);
 
       let arabicExplanation = 'تعذر تشغيل الكاميرا.';
-      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
-        arabicExplanation = 'المتصفح يمنع الكاميرا (تم رفض الإذن). يرجى فتح إعدادات المتصفح وتفعيل إذن الكاميرا.';
+      if (
+        errName === 'NotAllowedError' ||
+        errName === 'PermissionDeniedError' ||
+        /permission denied|not allowed/i.test(errMsg)
+      ) {
+        arabicExplanation = 'المتصفح يمنع الكاميرا (تم رفض الإذن). يرجى الضغط على علامة القفل بجانب رابط الموقع وتفعيل إذن الكاميرا.';
       } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
         arabicExplanation = 'لم يتم العثور على كاميرا متوافقة في هذا الجهاز.';
       } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
@@ -396,7 +464,9 @@ export const QRScannerModal: React.FC<QRScannerModalProps> = ({
         userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown',
       });
     } finally {
-      setIsInitializing(false);
+      if (!isStale()) {
+        setIsInitializing(false);
+      }
     }
   };
 

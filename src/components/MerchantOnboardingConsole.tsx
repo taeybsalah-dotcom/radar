@@ -71,7 +71,7 @@ const STEPS: { key: StepKey; title: string; subtitle: string; icon: any }[] = [
   {
     key: 'BILLING',
     title: 'الاشتراك والتجربة',
-    subtitle: 'فترة التجربة 14 يوم وسياسة الدفع',
+    subtitle: 'فترة التجربة وسياسة الدفع',
     icon: CreditCard,
   },
   {
@@ -97,6 +97,7 @@ export const MerchantOnboardingConsole: React.FC<MerchantOnboardingConsoleProps>
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [completedSteps, setCompletedSteps] = useState<Record<string, boolean>>({});
   const [billingState, setBillingState] = useState<any>(null);
+  const [defaultTrialDays, setDefaultTrialDays] = useState<number>(7);
   const [isSandboxModalOpen, setIsSandboxModalOpen] = useState(false);
 
   // Form Fields for Step 1
@@ -165,6 +166,7 @@ export const MerchantOnboardingConsole: React.FC<MerchantOnboardingConsoleProps>
       console.warn('[OnboardingConsole] Fetch failed:', err);
     } finally {
       setLoading(false);
+      LoyaltyService.getPlatformPaymentConfig().then((cfg) => { if (cfg && typeof cfg.default_trial_days === 'number') setDefaultTrialDays(Math.min(30, Math.max(0, cfg.default_trial_days))); }).catch(() => {});
     }
   };
 
@@ -267,7 +269,7 @@ export const MerchantOnboardingConsole: React.FC<MerchantOnboardingConsoleProps>
     setSuccessMsg(null);
     try {
       const now = new Date();
-      const trialEndsAt = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000).toISOString();
+      const trialDays = Math.min(30, Math.max(0, Number(billingState?.trial_days ?? defaultTrialDays) || 7)); const trialEndsAt = new Date(now.getTime() + trialDays * 24 * 60 * 60 * 1000).toISOString();
       await LoyaltyService.updateStoreSettings(initialStore.id, {
         status: 'trial',
         subscription_status: 'trial',
@@ -275,7 +277,7 @@ export const MerchantOnboardingConsole: React.FC<MerchantOnboardingConsoleProps>
         trial_end_date: trialEndsAt,
       });
 
-      setSuccessMsg('تم تفعيل الفترة التجريبية المجانية بنجاح (14 يوم)!');
+      setSuccessMsg(`تم تفعيل الفترة التجريبية المجانية بنجاح (${Math.min(30, Math.max(0, Number(billingState?.trial_days ?? defaultTrialDays) || 7))} يوم)!`);
       setCurrentStep('REVIEW');
     } catch (err: any) {
       setErrorMsg('حدث خطأ أثناء تفعيل التجربة المجانية');
@@ -814,7 +816,7 @@ export const MerchantOnboardingConsole: React.FC<MerchantOnboardingConsoleProps>
                 تنويه هام بشأن الفوترة وبوابات الدفع
               </div>
               <p className="text-slate-300 leading-relaxed">
-                التجربة المجانية متاحة رسمياً لمتجرك لمدة <strong>14 يوم</strong> كاملة.
+                التجربة المجانية متاحة رسمياً لمتجرك لمدة <strong>{billingState?.trial_days ?? defaultTrialDays} يوم</strong> كاملة.
                 بوابات الدفع الإلكتروني المباشرة ستفعل لاحقاً عند اعتماد المشغل البنكي.
               </p>
             </div>
@@ -822,7 +824,7 @@ export const MerchantOnboardingConsole: React.FC<MerchantOnboardingConsoleProps>
             <div className="p-6 rounded-2xl bg-slate-950 border border-slate-800 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div className="space-y-1">
-                  <h4 className="text-sm font-bold text-white">فترة التجربة الرسمية المجانية (14 يوم)</h4>
+                  <h4 className="text-sm font-bold text-white">فترة التجربة الرسمية المجانية ({billingState?.trial_days ?? defaultTrialDays} يوم)</h4>
                   <p className="text-xs text-slate-400">
                     استكشف جميع مزايا {getActiveTenantConfig().brandName} دون أي قيود مالية خلال فترة التجربة.
                   </p>
@@ -838,7 +840,7 @@ export const MerchantOnboardingConsole: React.FC<MerchantOnboardingConsoleProps>
                     className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-bold transition flex items-center gap-2 shrink-0"
                   >
                     <Clock className="w-3.5 h-3.5" />
-                    بدء التجربة المجانية (14 يوم)
+                    بدء التجربة المجانية ({billingState?.trial_days ?? defaultTrialDays} يوم)
                   </button>
                 ) : (
                   <span className="px-3 py-1.5 rounded-xl bg-slate-800 text-slate-400 text-xs font-semibold shrink-0">

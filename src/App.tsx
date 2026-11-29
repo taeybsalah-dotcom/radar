@@ -75,10 +75,6 @@ const PartnerPublicLanding = lazyWithRetry(
   () => import('./components/PartnerPublicLanding').then((m) => ({ default: m.PartnerPublicLanding })),
   'PartnerPublicLanding'
 );
-const MerchantOnboardingConsole = lazyWithRetry(
-  () => import('./components/MerchantOnboardingConsole').then((m) => ({ default: m.MerchantOnboardingConsole })),
-  'MerchantOnboardingConsole'
-);
 const KitchenDisplaySystem = lazyWithRetry(
   () => import('./components/KitchenDisplaySystem').then((m) => ({ default: m.KitchenDisplaySystem })),
   'KitchenDisplaySystem'
@@ -136,11 +132,11 @@ function parseRouteParams() {
   const slugParam = urlParams.get('store');
   const previewParam = urlParams.get('preview') === 'true';
 
-  const pathname = (window.location.pathname || '').toLowerCase();
+  const rawPathname = (window.location.pathname || '').toLowerCase();
   const rawHash = window.location.hash ? window.location.hash.replace(/^#\/?/, '').trim() : '';
 
   // 0. Sovereign Clean Reset / Logout Route (/logout, /clean, ?reset=true)
-  if (pathname === '/logout' || pathname === '/logout/' || pathname === '/clean' || urlParams.has('reset')) {
+  if (rawPathname === '/logout' || rawPathname === '/logout/' || rawPathname === '/clean' || urlParams.has('reset')) {
     try {
       localStorage.clear();
       sessionStorage.clear();
@@ -172,6 +168,10 @@ function parseRouteParams() {
       partnerSlug: null,
     };
   }
+
+  // Strip /t/:tenantSlug prefix so tenant-scoped paths resolve cleanly (/t/sadeem -> /, /t/sadeem/super-admin -> /super-admin)
+  const tenantPrefixMatch = rawPathname.match(/^\/t\/[^/]+(\/.*)?$/i);
+  const pathname = tenantPrefixMatch ? tenantPrefixMatch[1] || '/' : rawPathname;
 
   // 1. Check Partner Portal (/partner, /partner/, portal=partner, #partner)
   const isPartnerPortal =
@@ -244,6 +244,119 @@ function parseRouteParams() {
       storeSlug: slugParam,
       partnerSlug: null,
     };
+  }
+
+  const safeDecodeSeg = (seg: string): string => {
+    try {
+      return decodeURIComponent(seg);
+    } catch {
+      return seg;
+    }
+  };
+
+  // 4.5 Explicit 2-segment Subpath Routes FIRST (/:slug/admin, /:slug/pos, /admin/:slug, etc.)
+  // Clean path routes MUST always take precedence over stale ?store=...&portal=... query parameters.
+  const pathSegments = pathname.split('/').filter(Boolean);
+  const hashSegments = rawHash ? rawHash.split('/').filter(Boolean) : [];
+  const effectiveSegments = pathSegments.length >= 2 ? pathSegments : hashSegments.length >= 2 ? hashSegments : [];
+
+  if (effectiveSegments.length >= 2) {
+    const rawFirst = safeDecodeSeg(effectiveSegments[0]);
+    const rawSecond = safeDecodeSeg(effectiveSegments[1]);
+    const firstLower = rawFirst.toLowerCase();
+    const secondLower = rawSecond.toLowerCase();
+
+    // Prefix-style store routes: /app/:slug, /cashier/:slug, /scan/:slug, /admin/:slug, /kds/:slug, /driver/:slug
+    if (firstLower === 'app' && rawSecond) {
+      return {
+        portal: (portalParam as PortalTab) || 'customer',
+        isPreview: previewParam,
+        storeSlug: secondLower,
+        partnerSlug: null,
+      };
+    }
+    if ((firstLower === 'cashier' || firstLower === 'pos') && rawSecond) {
+      return {
+        portal: 'cashier' as const,
+        isPreview: previewParam,
+        storeSlug: secondLower,
+        partnerSlug: null,
+      };
+    }
+    if ((firstLower === 'scan' || firstLower === 'scanner') && rawSecond) {
+      return {
+        portal: 'scanner' as const,
+        isPreview: previewParam,
+        storeSlug: secondLower,
+        partnerSlug: null,
+      };
+    }
+    if ((firstLower === 'admin' || firstLower === 'merchant' || firstLower === 'store') && rawSecond) {
+      return {
+        portal: 'admin' as const,
+        isPreview: previewParam,
+        storeSlug: secondLower,
+        partnerSlug: null,
+      };
+    }
+    if ((firstLower === 'kds' || firstLower === 'kitchen') && rawSecond) {
+      return {
+        portal: 'kds' as const,
+        isPreview: previewParam,
+        storeSlug: secondLower,
+        partnerSlug: null,
+      };
+    }
+    if (firstLower === 'driver' && rawSecond) {
+      return {
+        portal: 'driver' as const,
+        isPreview: previewParam,
+        storeSlug: secondLower,
+        partnerSlug: null,
+      };
+    }
+
+    // Store-first routes: /:slug/admin, /:slug/pos, /:slug/cashier, /:slug/scan, /:slug/kds, /:slug/driver
+    if (secondLower === 'scan' || secondLower === 'scanner' || secondLower === 'loyalty') {
+      return {
+        portal: 'scanner' as const,
+        isPreview: previewParam,
+        storeSlug: rawFirst,
+        partnerSlug: null,
+      };
+    }
+    if (secondLower === 'pos' || secondLower === 'cashier') {
+      return {
+        portal: 'cashier' as const,
+        isPreview: previewParam,
+        storeSlug: rawFirst,
+        partnerSlug: null,
+      };
+    }
+    if (secondLower === 'admin' || secondLower === 'merchant' || secondLower === 'store') {
+      return {
+        portal: 'admin' as const,
+        isPreview: previewParam,
+        storeSlug: rawFirst,
+        partnerSlug: null,
+      };
+    }
+    if (secondLower === 'kds' || secondLower === 'kitchen') {
+      return {
+        portal: 'kds' as const,
+        isPreview: previewParam,
+        storeSlug: rawFirst,
+        partnerSlug: null,
+      };
+    }
+    if (secondLower === 'driver') {
+      return {
+        portal: 'driver' as const,
+        isPreview: previewParam,
+        storeSlug: rawFirst,
+        partnerSlug: null,
+      };
+    }
   }
 
   // 5. Check Merchant Admin Route (/store, /store-admin, /merchant, portal=store, portal=merchant, portal=admin with store)
@@ -415,62 +528,12 @@ function parseRouteParams() {
     };
   }
 
-  // 7. Check Subpaths like /:slug/pos, /:slug/admin, /:slug/cashier, /:slug/kds, /:slug/driver
-  const pathSegments = pathname.split('/').filter(Boolean);
-  const hashSegments = rawHash ? rawHash.split('/').filter(Boolean) : [];
-  const effectiveSegments = pathSegments.length >= 2 ? pathSegments : hashSegments.length >= 2 ? hashSegments : [];
-
-  if (effectiveSegments.length >= 2) {
-    const firstSeg = effectiveSegments[0];
-    const secondSeg = effectiveSegments[1].toLowerCase();
-    if (secondSeg === 'scan' || secondSeg === 'scanner' || secondSeg === 'loyalty') {
-      return {
-        portal: 'scanner' as const,
-        isPreview: previewParam,
-        storeSlug: firstSeg,
-        partnerSlug: null,
-      };
-    }
-    if (secondSeg === 'pos' || secondSeg === 'cashier') {
-      return {
-        portal: 'cashier' as const,
-        isPreview: previewParam,
-        storeSlug: firstSeg,
-        partnerSlug: null,
-      };
-    }
-    if (secondSeg === 'admin' || secondSeg === 'merchant' || secondSeg === 'store') {
-      return {
-        portal: 'admin' as const,
-        isPreview: previewParam,
-        storeSlug: firstSeg,
-        partnerSlug: null,
-      };
-    }
-    if (secondSeg === 'kds' || secondSeg === 'kitchen') {
-      return {
-        portal: 'kds' as const,
-        isPreview: previewParam,
-        storeSlug: firstSeg,
-        partnerSlug: null,
-      };
-    }
-    if (secondSeg === 'driver') {
-      return {
-        portal: 'driver' as const,
-        isPreview: previewParam,
-        storeSlug: firstSeg,
-        partnerSlug: null,
-      };
-    }
-  }
-
   // 8. Check Direct Store Path or Hash (e.g. /demo-cafe, #/demo-cafe)
-  const potentialSlug = pathSegments.length === 1 ? pathSegments[0] : null;
+  const potentialSlug = pathSegments.length === 1 ? safeDecodeSeg(pathSegments[0]) : null;
   const isDemoPath = potentialSlug && (potentialSlug === DEMO_STORE_SLUG || isDemoStoreSlug(potentialSlug));
   const isDemoHash = rawHash && (rawHash === DEMO_STORE_SLUG || isDemoStoreSlug(rawHash));
 
-  if ((isDemoPath || isDemoHash) && !slugParam) {
+  if (isDemoPath || isDemoHash) {
     const effectiveSlug = isDemoPath ? potentialSlug! : rawHash;
     return {
       portal: (portalParam as PortalTab) || 'customer',
@@ -508,9 +571,11 @@ function parseRouteParams() {
     'store',
     'store-admin',
     'demo-cafe',
+    't',
+    'clean',
   ]);
 
-  if (potentialSlug && !RESERVED_SLUGS.has(potentialSlug) && !slugParam) {
+  if (potentialSlug && !RESERVED_SLUGS.has(potentialSlug.toLowerCase())) {
     return {
       portal: (portalParam as PortalTab) || 'customer',
       isPreview: previewParam,
@@ -869,7 +934,7 @@ export function App() {
         return;
       }
 
-      // 4. Merchant Onboarding Route
+      // 4. Legacy Merchant Onboarding Route -> Redirect cleanly to modern StoreAdmin
       if (config.portal === 'onboarding') {
         let targetStore: Store | null = null;
         if (config.storeSlug) {
@@ -883,8 +948,11 @@ export function App() {
           if (allStores && allStores.length > 0) targetStore = allStores[0];
         }
         setStore(targetStore);
-        setActiveTab('onboarding');
-        updateDynamicPWA(targetStore, 'onboarding');
+        setActiveTab('admin');
+        updateDynamicPWA(targetStore, 'admin');
+        if (targetStore?.slug && typeof window !== 'undefined') {
+          window.history.replaceState({}, '', `/${targetStore.slug}/admin`);
+        }
         setLoading(false);
         return;
       }
@@ -900,6 +968,20 @@ export function App() {
             config.portal && ['cashier', 'scanner', 'customer', 'admin', 'kds', 'driver'].includes(config.portal)
               ? config.portal
               : 'customer';
+          // Clean stale conflicting ?store= or redundant ?portal= from clean path URLs (e.g. /fkhama-al-lmaa/admin)
+          if (typeof window !== 'undefined') {
+            try {
+              const curUrl = new URL(window.location.href);
+              const qStore = curUrl.searchParams.get('store');
+              const rawPath = curUrl.pathname.replace(/^\/t\/[^/]+/i, '') || '/';
+              const hasPathStore = rawPath.split('/').filter(Boolean).length >= 1 && !/^\/(admin|store|store-admin|merchant|cashier|pos|scan|scanner|kds|kitchen|driver|join|partner|super-admin|superadmin|owner)(\/|$)/i.test(rawPath);
+              if (hasPathStore && ((qStore && qStore.toLowerCase() !== (found.slug || '').toLowerCase()) || curUrl.searchParams.has('portal'))) {
+                if (qStore) curUrl.searchParams.delete('store');
+                if (rawPath.split('/').filter(Boolean).length >= 2) curUrl.searchParams.delete('portal');
+                window.history.replaceState({}, '', curUrl.toString());
+              }
+            } catch {}
+          }
           setActiveTab(targetPortal);
           updateDynamicPWA(found, targetPortal);
           saveActiveStoreBranding(found);
@@ -966,27 +1048,27 @@ export function App() {
     selectedStore: Store,
     targetTab: 'cashier' | 'scanner' | 'customer' | 'admin' = 'admin'
   ) => {
-    setStore(selectedStore);
-    setActiveTab(targetTab);
-    setIsSuperAdminPreview(true);
-    updateDynamicPWA(selectedStore, targetTab);
-    saveActiveStoreBranding(selectedStore);
-    const url = new URL(window.location.href);
-    url.searchParams.set('store', selectedStore.slug);
-    url.searchParams.set('portal', targetTab);
-    url.searchParams.set('preview', 'true');
-    window.history.pushState({}, '', url.toString());
+    const subpath =
+      targetTab === 'customer'
+        ? ''
+        : targetTab === 'scanner'
+        ? '/scan'
+        : `/${targetTab}`;
+    window.location.href = `${window.location.origin}/${selectedStore.slug}${subpath}?preview=true`;
   };
 
   const handleReturnToSuperAdmin = () => {
-    setIsSuperAdminPreview(false);
-    setActiveTab('super-admin');
-    updateDynamicPWA(null, 'super-admin');
-    const url = new URL(window.location.href);
-    url.searchParams.delete('store');
-    url.searchParams.delete('preview');
-    url.searchParams.set('portal', 'super-admin');
-    window.history.pushState({}, '', url.toString());
+    const savedTenantOverride = sessionStorage.getItem('radar_active_tenant_override')?.trim().toLowerCase();
+    const tenantCfg = getActiveTenantConfig();
+    const isCustomTenantHost =
+      tenantCfg.domain &&
+      window.location.hostname.toLowerCase().replace(/^www\./, '') ===
+        tenantCfg.domain.toLowerCase().replace(/^www\./, '');
+    if (savedTenantOverride && savedTenantOverride !== 'radar' && !isCustomTenantHost) {
+      window.location.href = `${window.location.origin}/t/${encodeURIComponent(savedTenantOverride)}/super-admin`;
+      return;
+    }
+    window.location.href = `${window.location.origin}/super-admin`;
   };
 
   if (loading || authLoading) {
@@ -1166,29 +1248,6 @@ export function App() {
             </ProtectedRoute>
           )}
 
-          {activeTab === 'onboarding' && (
-            <ProtectedRoute
-              allowedRoles={['merchant', 'super_admin']}
-              portalName="معالج إعداد المتجر"
-            >
-              <MerchantOnboardingConsole
-                store={store || INITIAL_STORE}
-                onComplete={() => {
-                  setActiveTab('admin');
-                  const url = new URL(window.location.href);
-                  url.searchParams.set('portal', 'admin');
-                  window.history.pushState({}, '', url.toString());
-                }}
-                onExit={() => {
-                  setActiveTab('admin');
-                  const url = new URL(window.location.href);
-                  url.searchParams.set('portal', 'admin');
-                  window.history.pushState({}, '', url.toString());
-                }}
-              />
-            </ProtectedRoute>
-          )}
-
           {activeTab === 'cashier' && store && (
             <ProtectedRoute
               allowedRoles={['cashier', 'merchant', 'super_admin']}
@@ -1357,26 +1416,42 @@ export function App() {
         </footer>
       )}
 
-      {/* ⚡ Radar Quick Switcher & Reset Floating Dock (Hidden automatically on White-Label clients) */}
-      {activeTab !== 'kds' && !getActiveTenantConfig().isWhiteLabelTenant && (
+      {/* ⚡ Quick Switcher & Reset Floating Dock (Exclusive to Sadeem Al-Athar staging/dev environment) */}
+      {activeTab !== 'kds' && getActiveTenantConfig().tenantId?.trim().toLowerCase() === 'sadeem' && (
         <RadarQuickSwitcher
           currentStore={store}
           activePortal={activeTab}
           onNavigate={(targetPortal, targetStoreSlug) => {
+            const tenantCfg = getActiveTenantConfig();
+            const currentHost = window.location.hostname.toLowerCase().replace(/^www\./, '');
+            const configuredDomain = (tenantCfg.domain || '').toLowerCase().replace(/^www\./, '');
+            const isCustomTenantHost =
+              Boolean(configuredDomain && currentHost === configuredDomain) ||
+              currentHost.includes('sdeem') ||
+              currentHost.includes('sadim');
+            const pathMatch = window.location.pathname.match(/^\/t\/([^/]+)/i);
+            const savedOverride = sessionStorage.getItem('radar_active_tenant_override')?.trim().toLowerCase();
+            const prefix = !isCustomTenantHost
+              ? `/t/${encodeURIComponent(pathMatch?.[1]?.toLowerCase() || savedOverride || tenantCfg.tenantId || 'sadeem')}`
+              : '';
+            const origin = window.location.origin;
+
             if (targetPortal === 'join') {
-              window.location.href = window.location.origin + '/';
+              window.location.href = `${origin}${prefix}/`;
             } else if (targetPortal === 'super-admin') {
-              window.location.href = window.location.origin + '/super-admin';
+              window.location.href = `${origin}${prefix}/super-admin`;
             } else if (targetPortal === 'partner') {
-              window.location.href = window.location.origin + '/partner';
+              window.location.href = `${origin}${prefix}/partner`;
             } else if (targetStoreSlug) {
               const subpath =
                 targetPortal === 'customer'
                   ? ''
                   : targetPortal === 'scanner'
                   ? '/scan'
-                  : '/' + targetPortal;
-              window.location.href = `${window.location.origin}/${targetStoreSlug}${subpath}`;
+                  : targetPortal === 'cashier'
+                  ? '/pos'
+                  : `/${targetPortal}`;
+              window.location.href = `${origin}${prefix}/${targetStoreSlug}${subpath}`;
             }
           }}
         />

@@ -19,6 +19,7 @@ import {
   CustomerSavedAddress,
   getStoreActiveModules,
   StoreWalletPassConfig,
+  CustomerWarrantyRecord,
 } from '../types';
 import { LoyaltyService, normalizePhone, getSupabaseClient } from '../lib/supabase';
 import { getActiveTenantConfig } from '../config/tenant';
@@ -34,6 +35,8 @@ import { saveActiveStoreBranding } from '../lib/storeBranding';
 import { SandboxPaymentModal } from './SandboxPaymentModal';
 import { WalletPassModal } from './WalletPassModal';
 import { WalletPassService } from '../lib/walletPassService';
+import { formatCustomerBalanceText, resolveLoyaltyUnit } from '../lib/loyaltyCopy';
+import { formatTimeRange12hAr } from './common/TimePicker12h';
 import { SpinWheelModal, ScratchCardModal, StreakBanner, EmbeddedCardBackGamification } from './CustomerGamification';
 import {
   Building2,
@@ -95,7 +98,13 @@ import {
 } from 'lucide-react';
 import { compressImage } from '../lib/imageCompressor';
 import { NotificationBell } from './NotificationBell';
-import { saveInboxNotification, clearAllInboxNotifications } from '../lib/notifications';
+import { saveInboxNotification, clearAllInboxNotifications, sendPortalNotification, requestNotificationPermission } from '../lib/notifications';
+import { ReferralsAndWarrantyService } from '../lib/referralsAndWarrantyService';
+import {
+  WarrantyDirectViewModal,
+  CustomerWarrantiesListCard,
+  CustomerReferralShareCard,
+} from './customer/CustomerReferralAndWarrantySection';
 
 interface CustomerWalletProps {
   store: Store;
@@ -336,7 +345,9 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
     | { type: 'SHOW_QR' }
     | { type: 'SUBMIT_ORDER' }
     | { type: 'SUBMIT_BOOKING' }
-    | { type: 'REDEEM_PRIVILEGE'; privilege: Privilege };
+    | { type: 'REDEEM_PRIVILEGE'; privilege: Privilege }
+    | { type: 'DOWNLOAD_APPLE_WALLET' }
+    | { type: 'DOWNLOAD_GOOGLE_WALLET' };
 
   const [pendingAuthAction, setPendingAuthAction] = useState<PendingAuthAction | null>(null);
 
@@ -372,16 +383,33 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
   const [showSpecialDateForm, setShowSpecialDateForm] = useState(true);
 
   const handleSaveSpecialDate = async () => {
-    if (!customer) return;
+    if (!customer || customer.id === 'guest') {
+      setShowLoginModal(true);
+      return;
+    }
+    if (customer.special_date) {
+      return;
+    }
     setIsSubmittingSpecialDate(true);
     try {
       const finalType = specialDateType === 'أخرى' ? specialDateTypeOther.trim() : specialDateType;
       if (!finalType) throw new Error('يرجى تحديد نوع المناسبة');
       const dateStr = `${specialDateMonth.padStart(2, '0')}-${specialDateDay.padStart(2, '0')}`;
 
-      // 🛡️ Immediately persist in localStorage cache so it can never reappear upon reload
+      const updated = await LoyaltyService.updateCustomerSpecialDate(
+        customer.id,
+        dateStr,
+        finalType,
+        store.id,
+        customer.phone
+      );
+
+      // Persist in localStorage cache after confirmed DB save
       if (store?.id && customer.phone) {
-        const payload = JSON.stringify({ date: dateStr, type: finalType });
+        const payload = JSON.stringify({
+          date: updated.special_date || dateStr,
+          type: updated.special_date_type || finalType,
+        });
         const normP = normalizePhone(customer.phone);
         localStorage.setItem(`radar_cust_special_date_${store.id}_${normP}`, payload);
         localStorage.setItem(`radar_cust_special_date_${store.id}_${customer.phone}`, payload);
@@ -391,16 +419,15 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
         }
       }
 
-      const updated = await LoyaltyService.updateCustomerSpecialDate(customer.id, dateStr, finalType);
       const fullyUpdated: Customer = {
         ...customer,
         ...updated,
-        special_date: dateStr,
-        special_date_type: finalType,
+        special_date: updated.special_date || dateStr,
+        special_date_type: updated.special_date_type || finalType,
       };
       setCustomer(fullyUpdated);
       setShowSpecialDateForm(false);
-      alert('تم حفظ وتوثيق يومك المميز بنجاح! شكراً لك 🎉');
+      alert('تم توثيق وحفظ يومك المميز بنجاح! شكراً لك 🎉');
     } catch (e: any) {
       alert(e.message || 'حدث خطأ أثناء الحفظ');
     }
@@ -435,6 +462,210 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
   const [showScratchCard, setShowScratchCard] = useState(false);
   const [isCardFlipped, setIsCardFlipped] = useState(false);
 
+  const pendingGameInvites = useMemo(
+    () => (customer?.active_game_invites || []).filter((inv) => inv.status === 'PENDING'),
+    [customer?.active_game_invites]
+  );
+  const hasPendingSpinInvite = useMemo(
+    () => pendingGameInvites.some((inv) => inv.game_type === 'spin_wheel'),
+    [pendingGameInvites]
+  );
+  const hasPendingScratchInvite = useMemo(
+    () => pendingGameInvites.some((inv) => inv.game_type === 'scratch_card'),
+    [pendingGameInvites]
+  );
+
+  type GamePlayRecord = { visits_count: number; balance: number; played_at: string; coupon_code?: string };
+  const [spinPlayRecord, setSpinPlayRecord] = useState<GamePlayRecord | null>(null);
+  const [scratchPlayRecord, setScratchPlayRecord] = useState<GamePlayRecord | null>(null);
+
+  useEffect(() => {
+    if (!store?.id || !customer?.phone || customer.id === 'guest') {
+      setSpinPlayRecord(null);
+      setScratchPlayRecord(null);
+      return;
+    }
+    const normP = normalizePhone(customer.phone);
+    try {
+      const sRaw = localStorage.getItem(`radar_game_played_spin_${store.id}_${normP}`);
+      setSpinPlayRecord(sRaw ? JSON.parse(sRaw) : null);
+    } catch {
+      setSpinPlayRecord(null);
+    }
+    try {
+      const cRaw = localStorage.getItem(`radar_game_played_scratch_${store.id}_${normP}`);
+      setScratchPlayRecord(cRaw ? JSON.parse(cRaw) : null);
+    } catch {
+      setScratchPlayRecord(null);
+    }
+  }, [store?.id, customer?.phone, customer?.id]);
+
+  const recordGamePlayed = (game: 'spin' | 'scratch', couponCode?: string) => {
+    if (!store?.id || !customer?.phone || customer.id === 'guest') return;
+    const rec: GamePlayRecord = {
+      visits_count: Number(customer.visits_count || 1),
+      balance: Number(customer.wallet_balance || 0),
+      played_at: new Date().toISOString(),
+      coupon_code: couponCode,
+    };
+    const normP = normalizePhone(customer.phone);
+    try {
+      localStorage.setItem(`radar_game_played_${game}_${store.id}_${normP}`, JSON.stringify(rec));
+    } catch {}
+    if (game === 'spin') setSpinPlayRecord(rec);
+    else setScratchPlayRecord(rec);
+  };
+
+  const gameEligibility = useMemo(() => {
+    const stampsTarget = Math.max(2, walletConfig.stamps_target || 6);
+    const custBalance = Number(customer?.wallet_balance || 0);
+    const custVisits = Number(customer?.visits_count || 1);
+    const pendingSpinInvite = pendingGameInvites.find((inv) => inv.game_type === 'spin_wheel') || null;
+    const pendingScratchInvite = pendingGameInvites.find((inv) => inv.game_type === 'scratch_card') || null;
+    const effectiveScratchTitle =
+      pendingScratchInvite?.reward_label ||
+      walletConfig.scratch_card_reward_title ||
+      walletConfig.stamps_reward_title ||
+      'قسيمة مكافأة خاصة من المتجر 🎁';
+
+    const activeScratchCoupon =
+      customerCoupons.find(
+        (c) =>
+          c.status === 'ACTIVE' &&
+          c.coupon_code?.startsWith('WIN-') &&
+          c.privilege_title === effectiveScratchTitle
+      ) || null;
+    const activeSpinCoupon =
+      customerCoupons.find(
+        (c) =>
+          c.status === 'ACTIVE' &&
+          c.coupon_code?.startsWith('WIN-') &&
+          (!activeScratchCoupon || c.id !== activeScratchCoupon.id)
+      ) || null;
+
+    // 🎡 Spin Wheel eligibility (one play per qualifying event/visit)
+    const isSpinConfigured = Boolean(
+      walletConfig.enable_spin_wheel ||
+        pendingSpinInvite ||
+        (isStampsMode && walletConfig.stamps_completion_mode === 'spin_wheel')
+    );
+    const spinStampsReq = Number(walletConfig.spin_wheel_trigger_stamps || 0);
+    const spinAlreadyUsedThisVisit = Boolean(spinPlayRecord && custVisits <= spinPlayRecord.visits_count);
+
+    let canPlaySpin = false;
+    let spinLockMsg: string | null = null;
+    if (isSpinConfigured) {
+      if (pendingSpinInvite) {
+        canPlaySpin = true;
+      } else if (isStampsMode && walletConfig.stamps_completion_mode === 'spin_wheel') {
+        canPlaySpin = custBalance >= stampsTarget;
+        spinLockMsg = canPlaySpin ? null : `تُفتح عند إكمال ${stampsTarget} أختام (رصيدك: ${custBalance})`;
+      } else if (isStampsMode && spinStampsReq > 0 && custBalance < spinStampsReq) {
+        spinLockMsg = `تُفتح عند ${spinStampsReq} ختم (رصيدك: ${custBalance})`;
+      } else if (activeSpinCoupon) {
+        spinLockMsg = 'تم تدوير العجلة — جائزتك محفوظة في «حصرياتي»';
+      } else if (spinAlreadyUsedThisVisit) {
+        spinLockMsg = 'تم استخدام فرصتك لهذه الزيارة — تتجدد مع زيارتك القادمة';
+      } else {
+        canPlaySpin = true;
+      }
+    }
+
+    // 🪙 Scratch Card eligibility (one play per qualifying event/visit)
+    const isScratchConfigured = Boolean(
+      walletConfig.enable_scratch_card ||
+        pendingScratchInvite ||
+        (isStampsMode && walletConfig.stamps_completion_mode === 'scratch_card')
+    );
+    const scratchStampsReq = Number(walletConfig.scratch_card_trigger_stamps || 0);
+    const scratchAlreadyUsedThisVisit = Boolean(
+      scratchPlayRecord && custVisits <= scratchPlayRecord.visits_count
+    );
+
+    let canPlayScratch = false;
+    let scratchLockMsg: string | null = null;
+    if (isScratchConfigured) {
+      if (pendingScratchInvite) {
+        canPlayScratch = true;
+      } else if (isStampsMode && walletConfig.stamps_completion_mode === 'scratch_card') {
+        canPlayScratch = custBalance >= stampsTarget;
+        scratchLockMsg = canPlayScratch
+          ? null
+          : `تُفتح عند إكمال ${stampsTarget} أختام (رصيدك: ${custBalance})`;
+      } else if (isStampsMode && scratchStampsReq > 0 && custBalance < scratchStampsReq) {
+        scratchLockMsg = `تُفتح عند الوصول إلى ${scratchStampsReq} أختام (رصيدك الحالي: ${custBalance} ختم)`;
+      } else if (activeScratchCoupon) {
+        scratchLockMsg = 'تم كشط البطاقة — هديتك محفوظة في «حصرياتي»';
+      } else if (scratchAlreadyUsedThisVisit) {
+        scratchLockMsg = 'تم استخدام فرصتك لهذه الزيارة — تتجدد مع زيارتك القادمة';
+      } else {
+        canPlayScratch = true;
+      }
+    }
+
+    return {
+      pendingSpinInvite,
+      pendingScratchInvite,
+      effectiveScratchTitle,
+      activeScratchCoupon,
+      activeSpinCoupon,
+      canPlaySpin,
+      spinLockMsg,
+      canPlayScratch,
+      scratchLockMsg,
+    };
+  }, [
+    walletConfig,
+    isStampsMode,
+    customer?.wallet_balance,
+    customer?.visits_count,
+    pendingGameInvites,
+    customerCoupons,
+    spinPlayRecord,
+    scratchPlayRecord,
+  ]);
+
+  const hasAnyGamificationEnabled = Boolean(
+    gameEligibility.canPlaySpin ||
+      gameEligibility.canPlayScratch ||
+      walletConfig.enable_streaks ||
+      pendingGameInvites.length > 0
+  );
+
+  // If merchant disables all games or customer finishes their private invite, cleanly flip back to front
+  useEffect(() => {
+    if (isCardFlipped && !hasAnyGamificationEnabled && !showSpinWheel) {
+      setIsCardFlipped(false);
+    }
+    if (
+      showSpinWheel &&
+      !walletConfig.enable_spin_wheel &&
+      !hasPendingSpinInvite &&
+      !(isStampsMode && walletConfig.stamps_completion_mode === 'spin_wheel')
+    ) {
+      setShowSpinWheel(false);
+    }
+    if (
+      showScratchCard &&
+      !walletConfig.enable_scratch_card &&
+      !hasPendingScratchInvite &&
+      !(isStampsMode && walletConfig.stamps_completion_mode === 'scratch_card')
+    ) {
+      setShowScratchCard(false);
+    }
+  }, [
+    isCardFlipped,
+    hasAnyGamificationEnabled,
+    showSpinWheel,
+    showScratchCard,
+    walletConfig.enable_spin_wheel,
+    walletConfig.enable_scratch_card,
+    walletConfig.stamps_completion_mode,
+    isStampsMode,
+    hasPendingSpinInvite,
+    hasPendingScratchInvite,
+  ]);
+
   useEffect(() => {
     if (store?.id) {
       const cfg = WalletPassService.getWalletConfig(store);
@@ -461,21 +692,80 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
     };
   }, [store.id, store.slug]);
 
-  const handleDirectAddAppleWallet = async () => {
-    const effectiveCustomer: Customer = customer || {
-      id: 'guest',
-      store_id: store.id,
-      name: guestName || 'عميل مميز',
-      phone: guestPhone || '',
-      wallet_balance: 0,
-      lifetime_xp: 0,
-      last_visit_date: new Date().toISOString(),
-      created_at: new Date().toISOString(),
+  const hasRegisteredPhone = (cust: Customer | null): cust is Customer => {
+    if (!cust || cust.id === 'guest') return false;
+    const digits = normalizePhone(cust.phone || '').replace(/\D/g, '');
+    return digits.length >= 9;
+  };
+
+  const buildAdaptiveEarnNotification = (
+    targetStore: Store,
+    addedAmount: number,
+    newBalance: number
+  ): { title: string; body: string } => {
+    const cfg = WalletPassService.getWalletConfig(targetStore);
+    if (cfg.loyalty_mode === 'stamps') {
+      const stampsTarget = Math.max(2, cfg.stamps_target || 6);
+      const stampsIcon = cfg.stamps_icon || '☕';
+      const rewardTitle = cfg.stamps_reward_title || 'هديتك المجانية';
+      const displayStamps =
+        newBalance > 0 && newBalance % stampsTarget === 0
+          ? stampsTarget
+          : newBalance % stampsTarget;
+      const isComplete = newBalance > 0 && newBalance % stampsTarget === 0;
+      return {
+        title: isComplete ? 'اكتملت بطاقة الأختام! 🎁' : `ختم ولاء جديد ${stampsIcon}`,
+        body: isComplete
+          ? `مبروك! أكملت ${stampsTarget} من ${stampsTarget} ${stampsIcon} — هديتك (${rewardTitle}) جاهزة للاستلام 🎁`
+          : `تمت إضافة +${addedAmount} ${addedAmount === 1 ? 'ختم' : 'أختام'} بنجاح! بطاقتك الآن: ${displayStamps} من ${stampsTarget} ${stampsIcon}.`,
+      };
+    }
+    if (cfg.loyalty_mode === 'cashback') {
+      return {
+        title: 'رصيد محفظة جديد 💳',
+        body: `تمت إضافة +${addedAmount} ر.س بنجاح! رصيدك الجديد: ${newBalance} ر.س.`,
+      };
+    }
+    return {
+      title: 'نقاط ولاء جديدة 🌟',
+      body: `تمت إضافة +${addedAmount} نقطة بنجاح! رصيدك الجديد: ${newBalance} نقطة.`,
     };
+  };
+
+  const handleDirectAddAppleWallet = async (overrideCustomer?: Customer) => {
+    const targetCustomer = overrideCustomer || customer;
+    if (!hasRegisteredPhone(targetCustomer)) {
+      setPendingAuthAction({ type: 'DOWNLOAD_APPLE_WALLET' });
+      setShowLoginModal(true);
+      return;
+    }
 
     setIsAddingAppleWallet(true);
     try {
-      await WalletPassService.downloadPassFile(store, effectiveCustomer, currentTierObj, branches, walletConfig);
+      await WalletPassService.downloadPassFile(store, targetCustomer, currentTierObj, branches, walletConfig);
+      if (targetCustomer.phone) {
+        const isStamps = walletConfig.loyalty_mode === 'stamps';
+        const isCashback = walletConfig.loyalty_mode === 'cashback';
+        const stTarget = Math.max(2, walletConfig.stamps_target || 6);
+        const bal = targetCustomer.wallet_balance || 0;
+        const dispStamps = bal > 0 && bal % stTarget === 0 ? stTarget : (bal % stTarget);
+        saveInboxNotification(
+          {
+            title: 'بطاقة Apple Wallet جاهزة 📲',
+            body: isStamps
+              ? `تم تجهيز بطاقتك (${dispStamps} من ${stTarget} ${walletConfig.stamps_icon || '☕'}) — ستتحدث تلقائياً في محفظة آبل فور مسح أي ختم جديد.`
+              : isCashback
+              ? `تم تجهيز بطاقتك برصيد ${bal} ر.س — ستتحدث تلقائياً في محفظة آبل مع كل عملية.`
+              : `تم تجهيز بطاقتك برصيد ${bal} نقطة — ستتحدث تلقائياً في محفظة آبل عند كل زيارة.`,
+            soundType: 'success',
+            targetType: 'customer',
+            storeId: store.id,
+            userPhone: targetCustomer.phone,
+            portal: 'customer',
+          },
+          { portal: 'customer', storeId: store.id, userPhone: targetCustomer.phone }
+        );
+      }
       try {
         confetti({
           particleCount: 80,
@@ -492,21 +782,40 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
     }
   };
 
-  const handleDirectAddGoogleWallet = async () => {
-    const effectiveCustomer: Customer = customer || {
-      id: 'guest',
-      store_id: store.id,
-      name: guestName || 'عميل مميز',
-      phone: guestPhone || '',
-      wallet_balance: 0,
-      lifetime_xp: 0,
-      last_visit_date: new Date().toISOString(),
-      created_at: new Date().toISOString(),
-    };
+  const handleDirectAddGoogleWallet = async (overrideCustomer?: Customer) => {
+    const targetCustomer = overrideCustomer || customer;
+    if (!hasRegisteredPhone(targetCustomer)) {
+      setPendingAuthAction({ type: 'DOWNLOAD_GOOGLE_WALLET' });
+      setShowLoginModal(true);
+      return;
+    }
 
     setIsAddingGoogleWallet(true);
     try {
-      await WalletPassService.saveToGoogleWallet(store, effectiveCustomer, currentTierObj);
+      await WalletPassService.saveToGoogleWallet(store, targetCustomer, currentTierObj);
+      if (targetCustomer.phone) {
+        const isStamps = walletConfig.loyalty_mode === 'stamps';
+        const isCashback = walletConfig.loyalty_mode === 'cashback';
+        const stTarget = Math.max(2, walletConfig.stamps_target || 6);
+        const bal = targetCustomer.wallet_balance || 0;
+        const dispStamps = bal > 0 && bal % stTarget === 0 ? stTarget : (bal % stTarget);
+        saveInboxNotification(
+          {
+            title: 'بطاقة Google Wallet جاهزة 📲',
+            body: isStamps
+              ? `تم ربط بطاقتك (${dispStamps} من ${stTarget} ${walletConfig.stamps_icon || '☕'}) — ستصلك إشعارات وتحديثات فورية في محفظة قوقل.`
+              : isCashback
+              ? `تم ربط بطاقتك برصيد ${bal} ر.س — ستصلك تحديثات فورية في محفظة قوقل.`
+              : `تم ربط بطاقتك برصيد ${bal} نقطة — ستصلك إشعارات وتحديثات فورية في محفظة قوقل.`,
+            soundType: 'success',
+            targetType: 'customer',
+            storeId: store.id,
+            userPhone: targetCustomer.phone,
+            portal: 'customer',
+          },
+          { portal: 'customer', storeId: store.id, userPhone: targetCustomer.phone }
+        );
+      }
       try {
         confetti({
           particleCount: 80,
@@ -595,14 +904,45 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
       const searchParams = new URLSearchParams(window.location.search);
       let detectedTable = searchParams.get('table') || searchParams.get('table_number');
       let detectedBranch = searchParams.get('branch') || searchParams.get('branch_id');
+      let detectedRef = searchParams.get('ref');
+      let detectedWarranty = searchParams.get('warranty');
 
-      if (!detectedTable && window.location.hash.includes('?')) {
+      if (window.location.hash.includes('?')) {
         const hashQuery = window.location.hash.split('?')[1];
         if (hashQuery) {
           const hashParams = new URLSearchParams(hashQuery);
-          detectedTable = hashParams.get('table') || hashParams.get('table_number');
+          if (!detectedTable) detectedTable = hashParams.get('table') || hashParams.get('table_number');
           if (!detectedBranch) detectedBranch = hashParams.get('branch') || hashParams.get('branch_id');
+          if (!detectedRef) detectedRef = hashParams.get('ref');
+          if (!detectedWarranty) detectedWarranty = hashParams.get('warranty');
         }
+      }
+
+      if (detectedRef && detectedRef.trim()) {
+        const cleanRef = detectedRef.trim().toUpperCase();
+        setPendingReferralCode(cleanRef);
+        try {
+          sessionStorage.setItem(`radar_pending_ref_${store.id}`, cleanRef);
+        } catch {}
+      } else {
+        try {
+          const savedRef = sessionStorage.getItem(`radar_pending_ref_${store.id}`);
+          if (savedRef) setPendingReferralCode(savedRef);
+        } catch {}
+      }
+
+      if (detectedWarranty && detectedWarranty.trim() && store?.id) {
+        ReferralsAndWarrantyService.getCustomerWarrantiesPublic(
+          store.id,
+          undefined,
+          detectedWarranty.trim()
+        )
+          .then((list) => {
+            if (list && list.length > 0) {
+              setActiveWarrantyModal(list[0]);
+            }
+          })
+          .catch(() => {});
       }
 
       if (detectedTable) {
@@ -894,6 +1234,11 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
     code: string;
   } | null>(null);
 
+  const [customerWarranties, setCustomerWarranties] = useState<CustomerWarrantyRecord[]>([]);
+  const [activeWarrantyModal, setActiveWarrantyModal] = useState<CustomerWarrantyRecord | null>(null);
+  const [pendingReferralCode, setPendingReferralCode] = useState<string | null>(null);
+  const [referralJoinedToast, setReferralJoinedToast] = useState<string | null>(null);
+
   const [isEditingName, setIsEditingName] = useState(false);
   const [nameInput, setNameInput] = useState('');
   const [savingName, setSavingName] = useState(false);
@@ -1039,12 +1384,36 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
         );
         if (isTargetCustomer && (event.storeId === store?.id || event.storeId === 'all')) {
           playBeepSound('success');
+          const invitedType =
+            (event as any).gameType === 'scratch' || (event as any).gameType === 'scratch_card'
+              ? 'scratch_card'
+              : 'spin_wheel';
+          setCustomer((prev) => {
+            if (!prev) return prev;
+            const existing = prev.active_game_invites || [];
+            if (existing.some((inv) => inv.status === 'PENDING' && inv.game_type === invitedType)) {
+              return prev;
+            }
+            return {
+              ...prev,
+              active_game_invites: [
+                ...existing,
+                {
+                  id: event.eventId || `live_inv_${Date.now()}`,
+                  game_type: invitedType,
+                  campaign_title: event.title || 'هدية خاصة من المتجر',
+                  status: 'PENDING' as const,
+                  granted_at: new Date().toISOString(),
+                },
+              ],
+            };
+          });
           if (curCust?.phone && store?.id) {
             LoyaltyService.getCustomer(store.id, curCust.phone).then((fresh) => {
               if (fresh) setCustomer(fresh);
             }).catch(() => {});
           }
-          if ((event as any).gameType === 'scratch' || (event as any).gameType === 'scratch_card') {
+          if (invitedType === 'scratch_card') {
             setActiveTab('pass');
             setIsCardFlipped(true);
           } else {
@@ -1078,18 +1447,28 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                 title: event.title || 'إشعار من المتجر 🔔',
                 body: event.message || '',
                 soundType: event.soundType || 'notification',
-                targetType: 'customer',
+                targetType: event.targetType || 'customer',
                 storeId: curStore.id,
                 userPhone: curCust.phone,
+                userId: curCust.id,
                 portal: 'customer',
               },
               {
                 portal: 'customer',
                 storeId: curStore.id,
                 userPhone: curCust.phone,
+                userId: curCust.id,
               }
             );
           }
+
+          sendPortalNotification({
+            title: event.title || `إشعار جديد من ${curStore.name} 🔔`,
+            body: event.message || '',
+            soundType: event.soundType || 'notification',
+            tag: `cust-${event.eventId || Date.now()}`,
+            playSound: false,
+          }).catch(() => {});
         }
         return;
       }
@@ -1163,13 +1542,14 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
               origin: { y: 0.5 },
               colors: [curStore.secondary_color || '#d4af37', '#10B981', '#38BDF8', '#FFFFFF'],
             });
-            const isStampsCfg = WalletPassService.getWalletConfig(curStore).loyalty_mode === 'stamps';
+            const earnWalletCfg = WalletPassService.getWalletConfig(curStore);
+            const isStampsCfg = earnWalletCfg.loyalty_mode === 'stamps';
             setCelebrationModal({
               isOpen: true,
               type: 'POINTS_EARNED',
               title: curStore.name,
               subtitle: isStampsCfg
-                ? 'شكراً لزيارتك! تم إضافة ختم الزيارة إلى بطاقتك بنجاح ☕✨'
+                ? `شكراً لزيارتك! تم إضافة ختم الزيارة إلى بطاقتك بنجاح ${earnWalletCfg.stamps_icon || '💮'}✨`
                 : 'شكراً لزيارتك! تم تسجيل نقاط الزيارة بنجاح ✨',
               points: event.points,
               newBalance: event.newBalance,
@@ -1178,12 +1558,13 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
               setCustomer((prev) => prev ? { ...prev, wallet_balance: event.newBalance! } : prev);
             }
 
-            // 📬 Save isolated inbox notification for this customer
+            // 📬 Save adaptive inbox notification for this customer
             if (effectivePhone) {
+              const earnNotif = buildAdaptiveEarnNotification(curStore, event.points, event.newBalance ?? 0);
               saveInboxNotification(
                 {
-                  title: 'نقاط ولاء جديدة 🌟',
-                  body: `تمت إضافة +${event.points} نقطة بنجاح! رصيدك الجديد: ${event.newBalance ?? 0} نقطة.`,
+                  title: earnNotif.title,
+                  body: earnNotif.body,
                   soundType: 'success',
                   targetType: 'customer',
                   storeId: curStore.id,
@@ -1251,7 +1632,10 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
 
           if (event.type === 'STORE_UPDATED' || event.type === 'BRANCHES_UPDATED') {
             LoyaltyService.resolveStore(store.id || store.slug, true).then((fresh) => {
-              if (fresh) setStore(fresh);
+              if (fresh) {
+                setStore(fresh);
+                setWalletConfig(WalletPassService.getWalletConfig(fresh));
+              }
             }).catch(() => {});
             LoyaltyService.getStoreBranches(store.id).then((brs) => {
               if (brs && Array.isArray(brs)) {
@@ -1291,7 +1675,10 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
         LoyaltyService.getStoreBranches(store.id),
       ]);
 
-      if (freshStore) setStore(freshStore);
+      if (freshStore) {
+        setStore(freshStore);
+        setWalletConfig(WalletPassService.getWalletConfig(freshStore));
+      }
       setTiers(t.sort((a, b) => a.required_xp - b.required_xp));
       setPrivileges(p);
       setCatalogItems(cat || []);
@@ -1349,6 +1736,11 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
         LoyaltyService.getCustomerOrders(store.id, effectivePhone)
           .then((ords) => {
             if (ords && Array.isArray(ords)) setPastOrders(ords);
+          })
+          .catch(() => {});
+        ReferralsAndWarrantyService.getCustomerWarrantiesPublic(store.id, effectivePhone)
+          .then((wList) => {
+            if (Array.isArray(wList)) setCustomerWarranties(wList);
           })
           .catch(() => {});
       }
@@ -1415,25 +1807,27 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
               origin: { y: 0.5 },
               colors: [store.secondary_color || '#d4af37', '#10B981', '#38BDF8', '#FFFFFF'],
             });
-            const isStampsCfg = WalletPassService.getWalletConfig(store).loyalty_mode === 'stamps';
+            const earnWalletCfg = WalletPassService.getWalletConfig(store);
+            const isStampsCfg = earnWalletCfg.loyalty_mode === 'stamps';
             setCelebrationModal({
               isOpen: true,
               type: 'POINTS_EARNED',
               title: store.name,
               subtitle: isStampsCfg
-                ? 'شكراً لزيارتك! تم إضافة ختم الزيارة إلى بطاقتك بنجاح ☕✨'
+                ? `شكراً لزيارتك! تم إضافة ختم الزيارة إلى بطاقتك بنجاح ${earnWalletCfg.stamps_icon || '💮'}✨`
                 : 'شكراً لزيارتك! تم تسجيل نقاط الزيارة بنجاح ✨',
               points: pointsGained,
               newBalance: freshCust.wallet_balance,
             });
 
-            // 📬 Save isolated inbox notification for this customer as backup sync
+            // 📬 Save adaptive inbox notification for this customer as backup sync
             const effectivePhone = freshCust.phone || savedProfile?.phone || guestPhone;
             if (effectivePhone) {
+              const earnNotif = buildAdaptiveEarnNotification(store, pointsGained, freshCust.wallet_balance);
               saveInboxNotification(
                 {
-                  title: 'نقاط ولاء جديدة 🌟',
-                  body: `تمت إضافة +${pointsGained} نقطة بنجاح! رصيدك الجديد: ${freshCust.wallet_balance} نقطة.`,
+                  title: earnNotif.title,
+                  body: earnNotif.body,
                   soundType: 'success',
                   targetType: 'customer',
                   storeId: store.id,
@@ -1735,6 +2129,22 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
             }
           }
         )
+        .on(
+          'postgres_changes',
+          {
+            event: '*',
+            schema: 'public',
+            table: 'privileges',
+            filter: `store_id=eq.${validStoreUuid}`,
+          },
+          () => {
+            LoyaltyService.getPrivileges(store.id).then((fresh) => {
+              if (fresh && Array.isArray(fresh) && !isCancelled) {
+                setPrivileges(fresh);
+              }
+            }).catch(() => {});
+          }
+        )
         .on('postgres_changes', { event: '*', schema: 'public', table: 'store_customers', filter: 'phone=eq.' + (customer?.phone || '') }, () => {
           // ⚡ Instant push update when cashier adds points or edits customer
           if (customer?.phone) {
@@ -1752,6 +2162,14 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
             LoyaltyService.getCustomerCoupons(customer.id, store.id, (effectivePhone || customer?.phone)!).then((freshCoupons) => {
               if (freshCoupons && !isCancelled) setCustomerCoupons(freshCoupons);
             });
+          }
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'customer_warranties', filter: `store_id=eq.${validStoreUuid}` }, () => {
+          const phoneToCheck = effectivePhone || customerRef.current?.phone;
+          if (phoneToCheck) {
+            ReferralsAndWarrantyService.getCustomerWarrantiesPublic(store.id, phoneToCheck).then((wList) => {
+              if (!isCancelled && Array.isArray(wList)) setCustomerWarranties(wList);
+            }).catch(() => {});
           }
         })
         .on(
@@ -1894,14 +2312,60 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
     setShowLoginModal(false);
 
     try {
-      const [cpns, bks, ords] = await Promise.all([
+      const [cpns, bks, ords, wList] = await Promise.all([
         LoyaltyService.getCustomerCoupons(authCustomer.id, store.id, authCustomer.phone),
         LoyaltyService.getStoreBookings(store.id, authCustomer.phone),
         LoyaltyService.getCustomerOrders(store.id, authCustomer.phone),
+        ReferralsAndWarrantyService.getCustomerWarrantiesPublic(store.id, authCustomer.phone),
       ]);
       setCustomerCoupons(cpns);
       if (bks) setStoreBookings(bks);
       if (ords && Array.isArray(ords)) setPastOrders(ords);
+      if (Array.isArray(wList)) setCustomerWarranties(wList);
+
+      // 🤝 Complete pending customer-to-customer referral registration if arrived via ?ref=CODE
+      let refCode = pendingReferralCode;
+      if (!refCode) {
+        try {
+          refCode = sessionStorage.getItem(`radar_pending_ref_${store.id}`);
+        } catch {}
+      }
+      if (refCode && walletConfig.enable_customer_referrals) {
+        ReferralsAndWarrantyService.registerCustomerReferral({
+          storeId: store.id,
+          referralCode: refCode,
+          referredPhone: authCustomer.phone,
+          referredName: authCustomer.name || undefined,
+        })
+          .then(async (refRes) => {
+            setPendingReferralCode(null);
+            try {
+              sessionStorage.removeItem(`radar_pending_ref_${store.id}`);
+            } catch {}
+            if (refRes.friend_coupon_code) {
+              const refreshedCpns = await LoyaltyService.getCustomerCoupons(
+                authCustomer.id,
+                store.id,
+                authCustomer.phone
+              );
+              setCustomerCoupons(refreshedCpns);
+              setReferralJoinedToast(
+                `🎁 مبروك! تم تسجيل دعوتك من (${refRes.referrer_name || 'صديقك'}) ونزلت هديتك (${refRes.friend_gift_title || refRes.friend_coupon_code}) في حصرياتي!`
+              );
+            } else if (!refRes.already_registered) {
+              setReferralJoinedToast(
+                `🤝 تم ربط حسابك بدعوة (${refRes.referrer_name || 'صديقك'}) — فور أول زيارة ستُحتسب المكافأة تلقائياً!`
+              );
+            }
+            setTimeout(() => setReferralJoinedToast(null), 7000);
+          })
+          .catch(() => {
+            setPendingReferralCode(null);
+            try {
+              sessionStorage.removeItem(`radar_pending_ref_${store.id}`);
+            } catch {}
+          });
+      }
     } catch (e) {
       console.error(e);
     }
@@ -1923,6 +2387,10 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
         }, 150);
       } else if (action.type === 'REDEEM_PRIVILEGE') {
         setPurchasingPrivilege(action.privilege);
+      } else if (action.type === 'DOWNLOAD_APPLE_WALLET') {
+        handleDirectAddAppleWallet(authCustomer);
+      } else if (action.type === 'DOWNLOAD_GOOGLE_WALLET') {
+        handleDirectAddGoogleWallet(authCustomer);
       }
     }
   };
@@ -1993,7 +2461,12 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
 
     const cost = purchasingPrivilege.cost_points || 0;
     if ((customer.wallet_balance || 0) < cost) {
-      setPurchaseError(`رصيد نقاطك غير كافٍ! تحتاج إلى ${cost} نقطة ورصيدك الحالي هو ${customer.wallet_balance} نقطة`);
+      const isStamps = walletConfig.loyalty_mode === 'stamps';
+      const isCashback = walletConfig.loyalty_mode === 'cashback';
+      const unitLabel = isStamps ? 'ختم' : isCashback ? 'ر.س' : 'نقطة';
+      setPurchaseError(
+        `رصيد ${isStamps ? 'أختامك' : isCashback ? 'محفظتك' : 'نقاطك'} غير كافٍ! تحتاج إلى ${cost} ${unitLabel} ورصيدك الحالي هو ${customer.wallet_balance} ${unitLabel}`
+      );
       setPurchaseLoading(false);
       return;
     }
@@ -2977,7 +3450,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
             <div className="flex items-center gap-1.5">
               <span className={`text-[11px] font-medium ${isDarkTheme ? 'text-slate-400' : 'text-slate-500'}`}>مرحباً بك،</span>
               <span className={`font-black text-sm sm:text-base truncate ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>
-                {customer?.name || savedProfile?.name || (guestName.trim() ? guestName : ('ضيف ' + getActiveTenantConfig().brandName))}
+                {customer?.name || savedProfile?.name || (guestName.trim() ? guestName : ('ضيف ' + (store?.name?.trim() || 'المتجر')))}
               </span>
               {(customer || savedProfile) && (
                 <button
@@ -2999,7 +3472,16 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                   color: isDarkTheme ? brandSecondary : brandColors.textOnLightHex,
                 }}
               >
-                {currentTierObj?.tier_name ? `عضو ${currentTierObj.tier_name}` : `متجر ${store.name}`}
+                {isStampsMode
+                  ? (() => {
+                      const target = Math.max(2, Number(walletConfig.stamps_target || 6));
+                      const bal = Number(customer?.wallet_balance || 0);
+                      const curStamps = bal > 0 && bal % target === 0 ? target : bal % target;
+                      return customer ? `بطاقة الأختام (${curStamps} من ${target})` : 'عضو بطاقة الأختام';
+                    })()
+                  : currentTierObj?.tier_name && !/ضيف|guest/i.test(currentTierObj.tier_name)
+                  ? `عضو ${currentTierObj.tier_name}`
+                  : `عضو ${store.name}`}
               </span>
               <p className={`text-[10px] font-mono truncate ${isDarkTheme ? 'text-slate-400' : 'text-slate-500'}`} dir="ltr">
                 {customer?.phone || savedProfile?.phone || (guestPhone.trim() ? guestPhone : '')}
@@ -3030,6 +3512,8 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
             portalFilter="customer"
             storeId={store.id}
             userPhone={customer?.phone || savedProfile?.phone || guestPhone}
+            userId={customer?.id}
+            loyaltyMode={walletConfig.loyalty_mode}
             buttonClassName={`w-10 h-10 rounded-2xl p-0 shadow-sm flex items-center justify-center transition ${
               isDarkTheme
                 ? 'bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 hover:text-white'
@@ -3114,6 +3598,34 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
 
       {activeTab === 'pass' && activeModules.loyalty && (
         <div className="space-y-4 animate-fade-in">
+
+          {pendingReferralCode && (!customer || customer.id === 'guest') && walletConfig.enable_customer_referrals && (
+            <div className="p-4 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
+              <div className="text-xs space-y-0.5">
+                <strong className="text-emerald-300 font-black block">
+                  🎁 وصلت عبر دعوة صديق ({pendingReferralCode})!
+                </strong>
+                <span className="text-slate-300">
+                  {walletConfig.referral_friend_gift_enabled && walletConfig.referral_friend_gift_title
+                    ? `سجّل رقم جوالك الآن لتحصل فوراً على: ${walletConfig.referral_friend_gift_title}`
+                    : 'سجّل رقم جوالك الآن لتوثيق الدعوة والانضمام لبطاقة المتجر.'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowLoginModal(true)}
+                className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs shrink-0 transition"
+              >
+                سجّل برقمك الآن 📲
+              </button>
+            </div>
+          )}
+
+          {referralJoinedToast && (
+            <div className="p-3.5 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs font-bold shadow-md animate-fade-in">
+              {referralJoinedToast}
+            </div>
+          )}
           
           {/* 🌟 03 - Edge-to-Edge Hero Banner */}
           <div
@@ -3243,59 +3755,25 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
               }}
             >
               {isCardFlipped ? (() => {
-                const pendingInvites = (customer?.active_game_invites || []).filter(
-                  (inv) => inv.status === 'PENDING'
-                );
-                const scratchInvite = pendingInvites.find((inv) => inv.game_type === 'scratch_card');
-                const spinInvite = pendingInvites.find((inv) => inv.game_type === 'spin_wheel');
-                const anyInvite = scratchInvite || spinInvite || pendingInvites[0];
-
-                const scratchStampsReq = Number(walletConfig.scratch_card_trigger_stamps || 0);
-                const spinStampsReq = Number(walletConfig.spin_wheel_trigger_stamps || 0);
-                const custBalance = Number(customer?.wallet_balance || 0);
-
-                const canPlayScratch = Boolean(
-                  scratchInvite ||
-                  !isStampsMode ||
-                  scratchStampsReq <= 0 ||
-                  custBalance >= scratchStampsReq
-                );
-                const scratchLockMsg =
-                  !canPlayScratch && isStampsMode && scratchStampsReq > 0
-                    ? `تُفتح عند الوصول إلى ${scratchStampsReq} أختام (رصيدك الحالي: ${custBalance} ختم)`
-                    : null;
-
-                const canPlaySpin = Boolean(
-                  spinInvite ||
-                  !isStampsMode ||
-                  spinStampsReq <= 0 ||
-                  custBalance >= spinStampsReq
-                );
-                const spinLockMsg =
-                  !canPlaySpin && isStampsMode && spinStampsReq > 0
-                    ? `تُفتح عند ${spinStampsReq} ختم (رصيدك: ${custBalance})`
-                    : null;
-
-                const effectiveScratchTitle =
-                  scratchInvite?.reward_label ||
-                  walletConfig.scratch_card_reward_title ||
-                  walletConfig.stamps_reward_title ||
-                  'قسيمة مكافأة خاصة من المتجر 🎁';
-
-                const existingScratchCoupon = customerCoupons.find(
-                  (c) =>
-                    c.status === 'ACTIVE' &&
-                    c.coupon_code?.startsWith('WIN-') &&
-                    c.privilege_title === effectiveScratchTitle
-                );
+                const scratchInvite = gameEligibility.pendingScratchInvite;
+                const spinInvite = gameEligibility.pendingSpinInvite;
+                const anyInvite = scratchInvite || spinInvite || pendingGameInvites[0];
+                const {
+                  canPlayScratch,
+                  scratchLockMsg,
+                  canPlaySpin,
+                  spinLockMsg,
+                  effectiveScratchTitle,
+                  activeScratchCoupon,
+                } = gameEligibility;
 
                 return (
                   /* 🎰 BACK OF CARD: Interactive Scratch & Win, Spin Wheel & Visit Streaks */
                   <EmbeddedCardBackGamification
                     store={store}
                     scratchRewardTitle={effectiveScratchTitle}
-                    enableSpinWheel={Boolean(walletConfig.enable_spin_wheel || spinInvite)}
-                    enableScratchCard={Boolean(walletConfig.enable_scratch_card || scratchInvite)}
+                    enableSpinWheel={canPlaySpin}
+                    enableScratchCard={Boolean(canPlayScratch || activeScratchCoupon)}
                     enableStreaks={Boolean(walletConfig.enable_streaks)}
                     currentStreak={
                       customer?.lifetime_xp
@@ -3307,7 +3785,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                     }
                     streakTargetDays={walletConfig.streak_target_days || 3}
                     streakRewardTitle={walletConfig.streak_reward_title || 'مشروب مجاني'}
-                    wonScratchCouponCode={!scratchInvite ? existingScratchCoupon?.coupon_code || null : null}
+                    wonScratchCouponCode={!scratchInvite ? activeScratchCoupon?.coupon_code || null : null}
                     canPlayScratch={canPlayScratch}
                     scratchLockMessage={scratchLockMsg}
                     canPlaySpinWheel={canPlaySpin}
@@ -3315,6 +3793,10 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                     activeGameInviteTitle={anyInvite?.campaign_title || null}
                     onFlipBack={() => setIsCardFlipped(false)}
                     onOpenSpinWheel={() => {
+                      if (!customer || customer.id === 'guest') {
+                        setShowLoginModal(true);
+                        return;
+                      }
                       if (!canPlaySpin) {
                         playBeepSound('error');
                         setCelebrationModal({
@@ -3323,14 +3805,14 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                           title: 'عجلة الحظ مقفلة حالياً 🔒',
                           subtitle:
                             spinLockMsg ||
-                            'أكمل عدد الأختام المطلوب أو انتظر هدية خاصة من المتجر لتدوير عجلة الحظ!',
+                            'تم استخدام فرصتك الحالية — تتجدد مع زيارتك أو إكمال أختامك القادمة!',
                         });
                         return;
                       }
                       setShowSpinWheel(true);
                     }}
                     onRewardRevealed={async () => {
-                      if (!customer?.phone) return;
+                      if (!customer?.phone || customer.id === 'guest' || !canPlayScratch) return;
                       try {
                         const issued = await LoyaltyService.issueCustomerCoupon(store.id, {
                           phone: customer.phone,
@@ -3340,6 +3822,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                           privilegeId: walletConfig.scratch_card_privilege_id || undefined,
                           source: 'SCRATCH_CARD',
                         });
+                        recordGamePlayed('scratch', issued.coupon_code);
                         setCustomerCoupons((prev) => [
                           issued,
                           ...prev.filter((c) => c.coupon_code !== issued.coupon_code),
@@ -3584,21 +4067,29 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                 </>
               )}
 
-              {/* 🎰 زر قلب البطاقة للألعاب واكشط واربح على خلفية البطاقة (بدون تكرار للألعاب في وجه البطاقة) */}
-              <div className="relative z-10 my-3 pt-2.5 border-t border-white/15">
-                <button
-                  type="button"
-                  onClick={() => setIsCardFlipped(true)}
-                  className="w-full py-2.5 px-4 rounded-2xl bg-gradient-to-r from-amber-500/25 via-emerald-500/20 to-amber-500/25 hover:from-amber-500/40 hover:to-emerald-500/40 border border-amber-400/50 text-white font-black text-xs flex items-center justify-center gap-2 shadow-md transition active:scale-95"
-                >
-                  <Sparkles className="w-4 h-4 text-amber-300" />
-                  <span>
-                    {(customer?.active_game_invites || []).some((inv) => inv.status === 'PENDING')
-                      ? '🎁 لديك لعبة حظ مفتوحة من المتجر! اقلب البطاقة الآن'
-                      : '🎰 اقلب البطاقة (اكشط واربح والألعاب التفاعلية)'}
-                  </span>
-                </button>
-              </div>
+              {/* 🎰 زر قلب البطاقة للألعاب واكشط واربح على خلفية البطاقة — يظهر فقط عند تفعيل لعبة واحدة على الأقل أو وجود هدية خاصة */}
+              {hasAnyGamificationEnabled && (
+                <div className="relative z-10 my-3 pt-2.5 border-t border-white/15">
+                  <button
+                    type="button"
+                    onClick={() => setIsCardFlipped(true)}
+                    className="w-full py-2.5 px-4 rounded-2xl bg-gradient-to-r from-amber-500/25 via-emerald-500/20 to-amber-500/25 hover:from-amber-500/40 hover:to-emerald-500/40 border border-amber-400/50 text-white font-black text-xs flex items-center justify-center gap-2 shadow-md transition active:scale-95"
+                  >
+                    <Sparkles className="w-4 h-4 text-amber-300" />
+                    <span>
+                      {pendingGameInvites.length > 0
+                        ? `🎁 لديك مفاجأة خاصة من ${store.name}! اقلب البطاقة الآن`
+                        : gameEligibility.canPlayScratch && gameEligibility.canPlaySpin
+                        ? '🎰 اقلب البطاقة (اكشط واربح وعجلة الحظ)'
+                        : gameEligibility.canPlayScratch
+                        ? '🪙 اقلب البطاقة (اكشط واربح هدية فورية)'
+                        : gameEligibility.canPlaySpin
+                        ? '🎡 اقلب البطاقة (جرّب عجلة الحظ الآن)'
+                        : '🔥 اقلب البطاقة (تحدي سلسلة الزيارات)'}
+                    </span>
+                  </button>
+                </div>
+              )}
 
               {/* Bottom Interactive Pill Buttons */}
               <div className="relative z-10 mt-4 pt-1 flex items-center justify-between gap-2.5">
@@ -3659,7 +4150,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
             <button
               type="button"
               disabled={isAddingAppleWallet}
-              onClick={handleDirectAddAppleWallet}
+              onClick={() => handleDirectAddAppleWallet()}
               className="py-3 px-3 rounded-2xl bg-black hover:bg-neutral-900 border border-black/80 text-white keep-white font-black text-xs flex items-center justify-center gap-2 shadow-md transition hover:scale-[1.02] active:scale-95 disabled:opacity-75 disabled:pointer-events-none group"
               style={{ backgroundColor: '#000000', color: '#FFFFFF' }}
             >
@@ -3678,7 +4169,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
             <button
               type="button"
               disabled={isAddingGoogleWallet}
-              onClick={handleDirectAddGoogleWallet}
+              onClick={() => handleDirectAddGoogleWallet()}
               className={`py-3 px-3 rounded-2xl border font-black text-xs flex items-center justify-center gap-2 shadow-sm transition hover:scale-[1.02] active:scale-95 disabled:opacity-75 disabled:pointer-events-none group ${
                 isDarkTheme
                   ? 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-white'
@@ -3700,6 +4191,23 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
               </span>
             </button>
           </div>
+
+          <CustomerWarrantiesListCard
+            warranties={customerWarranties}
+            isDarkTheme={isDarkTheme}
+            onSelectWarranty={(w) => setActiveWarrantyModal(w)}
+          />
+
+          <CustomerReferralShareCard
+            store={store}
+            customer={customer}
+            walletConfig={walletConfig}
+            isDarkTheme={isDarkTheme}
+            safeAccentFill={safeAccentFill}
+            safeAccentFillContrast={safeAccentFillContrast}
+            safeAccentText={safeAccentText}
+            onRequireLogin={() => setShowLoginModal(true)}
+          />
 
           {/* Active Privilege/Coupon Notice if selected */}
           {selectedCouponForQR && (
@@ -5728,7 +6236,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
             <div className={`p-3.5 rounded-2xl border flex items-center gap-2.5 text-xs ${
               isDarkTheme ? 'bg-amber-500/10 border-amber-500/25 text-slate-300' : 'bg-amber-50/80 border-amber-200 text-slate-700'
             }`}>
-              <span className="text-xl">☕</span>
+              <span className="text-xl">{walletConfig.stamps_icon || '💮'}</span>
               <div>
                 <strong className={`block font-bold ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>
                   نظام المكافآت بالمتجر يعتمد بطاقة الأختام التراكمية!
@@ -5740,7 +6248,87 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
             </div>
           )}
 
-          {!customer?.special_date && showSpecialDateForm && (
+          {customer && customer.id !== 'guest' && customer.special_date && (() => {
+            const currentYear = new Date().getFullYear();
+            const claimedThisYear = customer.special_date_claimed_year === currentYear;
+            const nextEligibleYear =
+              customer.special_date_next_eligible_year ||
+              (claimedThisYear ? currentYear + 1 : currentYear);
+            const isDeferredOrClaimed = claimedThisYear || nextEligibleYear > currentYear;
+
+            return (
+              <div
+                className={`p-3.5 sm:p-4 rounded-2xl relative overflow-hidden space-y-2.5 transition-colors ${
+                  isDarkTheme
+                    ? 'bg-white/[0.03] border border-white/[0.08] backdrop-blur-md shadow-lg text-white'
+                    : 'bg-white border border-slate-200/90 shadow-sm text-slate-900'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-base">🎁</span>
+                    <h4 className={`font-black text-xs sm:text-sm ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>
+                      يومك المفضل الموثّق
+                    </h4>
+                  </div>
+                  <span
+                    className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-black border ${
+                      isDarkTheme
+                        ? 'bg-slate-800/90 text-slate-300 border-slate-700'
+                        : 'bg-slate-100 text-slate-700 border-slate-300'
+                    }`}
+                  >
+                    <span>مقفل</span>
+                    <span>🔒</span>
+                  </span>
+                </div>
+
+                <div
+                  className={`p-3 rounded-xl border flex items-center justify-between gap-3 ${
+                    isDarkTheme
+                      ? 'bg-slate-950/70 border-slate-800/90'
+                      : 'bg-slate-50 border-slate-200/80'
+                  }`}
+                >
+                  <div>
+                    <span className={`text-[10px] block ${isDarkTheme ? 'text-slate-400' : 'text-slate-500'}`}>
+                      المناسبة المعتمدة:
+                    </span>
+                    <strong className={`text-xs sm:text-sm font-black ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>
+                      {customer.special_date_type || 'يوم ميلادي'}
+                    </strong>
+                  </div>
+                  <div className="text-left" dir="ltr">
+                    <span className="font-mono text-xs sm:text-sm font-black px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-500 border border-amber-500/30">
+                      {customer.special_date}
+                    </span>
+                  </div>
+                </div>
+
+                <div
+                  className={`px-3 py-2 rounded-xl text-[11px] font-bold border ${
+                    isDeferredOrClaimed
+                      ? isDarkTheme
+                        ? 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                        : 'bg-amber-50 text-amber-800 border-amber-200'
+                      : isDarkTheme
+                      ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                      : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  }`}
+                >
+                  {isDeferredOrClaimed
+                    ? `✅ تم الاستفادة من هدية هذا العام — موعد هديتك القادمة تلقائياً في عام ${nextEligibleYear} 🎉`
+                    : `✨ مؤهل لهدية مناسبتك لعام ${currentYear} عند حلول موعدها!`}
+                </div>
+
+                <p className={`text-[10px] leading-relaxed ${isDarkTheme ? 'text-slate-500' : 'text-slate-500'}`}>
+                  تم اعتماد التاريخ بشكل دائم؛ للتعديل أو التصحيح يرجى التواصل مع إدارة {store.name}.
+                </p>
+              </div>
+            );
+          })()}
+
+          {customer && customer.id !== 'guest' && !customer.special_date && showSpecialDateForm && (
             <div className={`p-3.5 sm:p-4 rounded-2xl relative overflow-hidden space-y-2.5 transition-colors ${
               isDarkTheme
                 ? 'bg-white/[0.03] border border-white/[0.08] backdrop-blur-md shadow-lg text-white'
@@ -5761,7 +6349,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
               </div>
 
               <p className={`text-[11px] leading-relaxed ${isDarkTheme ? 'text-slate-400' : 'text-slate-600'}`}>
-                سجل يومك المميز مرة واحدة (ميلادك أو زواجك) وخلي هديتك علينا! (لا يمكن تعديله لاحقاً).
+                سجل يومك المميز مرة واحدة فقط — بعد الاعتماد يُقفل التاريخ لحماية هديتك السنوية، وأي تعديل لاحق يكون عبر إدارة المتجر فقط.
               </p>
 
               <div className="grid grid-cols-2 gap-2">
@@ -5878,14 +6466,18 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
             {privileges
               .filter((p) => p.is_active && !p.is_hidden)
               .map((priv) => {
+                const customerLoyaltyCopy = resolveLoyaltyUnit(walletConfig.loyalty_mode);
                 const requiredTier = tiers.find((t) => t.id === priv.required_tier_id);
-                const isTierUnlocked = customer
+                const isTierUnlocked = !customerLoyaltyCopy.supportsTiers
+                  ? true
+                  : customer
                   ? requiredTier
                     ? customer.lifetime_xp >= requiredTier.required_xp
                     : true
                   : true;
-
-                const hasEnoughPoints = customer ? (customer.wallet_balance || 0) >= (priv.cost_points || 0) : true;
+                const privCost = Number(priv.cost_points || 0);
+                const isFreeOffer = privCost <= 0;
+                const hasEnoughPoints = customer ? (customer.wallet_balance || 0) >= privCost : true;
                 const isSoldOut =
                   priv.quantity_limit !== null &&
                   priv.quantity_limit > 0 &&
@@ -5935,7 +6527,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
 
                     <div className="space-y-3">
                       <div className="flex items-center justify-between gap-2">
-                        {requiredTier && (
+                        {customerLoyaltyCopy.supportsTiers && requiredTier && (
                           <span
                             className="px-2.5 py-0.5 rounded-full text-[10px] font-bold border flex items-center gap-1"
                             style={{
@@ -5958,7 +6550,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                             color: safeAccentFillContrast,
                           }}
                         >
-                          {priv.cost_points} نقطة
+                          {isFreeOffer ? 'عرض مجاني 🎁' : customerLoyaltyCopy.formatCost(privCost)}
                         </span>
                       </div>
 
@@ -5982,9 +6574,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                             <span>ساعات الصرف:</span>
                           </span>
                           <span className={`font-mono font-bold ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>
-                            {priv.valid_start_time && priv.valid_end_time
-                              ? `${priv.valid_start_time} - ${priv.valid_end_time}`
-                              : 'متاح 24/7'}
+                            {formatTimeRange12hAr(priv.valid_start_time, priv.valid_end_time, 'متاح 24/7')}
                           </span>
                         </div>
 
@@ -6074,11 +6664,15 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                         >
                           <ShoppingBag className="w-4 h-4" />
                           <span>
-                            {!customer
-                              ? `استبدال وشراء بالنقاط (${priv.cost_points} نقطة) 🛍️`
+                            {isFreeOffer
+                              ? !customer
+                                ? 'سجّل للحصول على العرض مجاناً 🎁'
+                                : 'احصل على العرض مجاناً 🎁'
+                              : !customer
+                              ? `استبدال (${customerLoyaltyCopy.formatCost(privCost)}) 🛍️`
                               : hasEnoughPoints
-                              ? `شراء الامتياز (${priv.cost_points} نقطة) 🛍️`
-                              : `تحتاج ${priv.cost_points} نقطة (رصيدك غير كافٍ)`}
+                              ? `استبدال الامتياز (${customerLoyaltyCopy.formatCost(privCost)}) 🛍️`
+                              : `تحتاج ${customerLoyaltyCopy.formatCost(privCost)} (رصيدك غير كافٍ)`}
                           </span>
                         </button>
                       )}
@@ -6338,6 +6932,23 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
             )}
           </div>
 
+          <CustomerWarrantiesListCard
+            warranties={customerWarranties}
+            isDarkTheme={isDarkTheme}
+            onSelectWarranty={(w) => setActiveWarrantyModal(w)}
+          />
+
+          <CustomerReferralShareCard
+            store={store}
+            customer={customer}
+            walletConfig={walletConfig}
+            isDarkTheme={isDarkTheme}
+            safeAccentFill={safeAccentFill}
+            safeAccentFillContrast={safeAccentFillContrast}
+            safeAccentText={safeAccentText}
+            onRequireLogin={() => setShowLoginModal(true)}
+          />
+
           <div className="flex flex-col gap-3 pt-1">
             <div className="flex items-center justify-between">
               <div>
@@ -6427,7 +7038,9 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                     {ticketsFilter === 'used' && customerCoupons.length > 0
                       ? 'جميع الامتيازات المصروفة سابقاً ستظهر هنا في سجلك.'
                       : isStampsMode
-                      ? 'اجمع أختام زياراتك أو اقلب البطاقة للعب اكشط واربح والحصول على هدايا فورية 🎁'
+                      ? hasAnyGamificationEnabled
+                        ? 'اجمع أختام زياراتك أو اقلب البطاقة للعب والحصول على هدايا فورية 🎁'
+                        : 'اجمع أختام زياراتك للحصول على هديتك المجانية والعروض الحصرية هنا 🎁'
                       : 'استبدل رصيد نقاطك من قائمة العروض لتفتح هدايا وتذاكر فورية 🎁'}
                   </p>
                   {ticketsFilter === 'active' && (
@@ -6544,14 +7157,20 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                         <div className={`flex items-center justify-between ${isDarkTheme ? 'text-slate-400' : 'text-slate-600'}`}>
                           <span>ساعات الصرف:</span>
                           <span className="font-mono font-bold" style={{ color: safeAccentText }}>
-                            {coupon.valid_start_time && coupon.valid_end_time
-                              ? `${coupon.valid_start_time} - ${coupon.valid_end_time}`
-                              : 'متاح 24/7'}
+                            {!coupon.valid_start_time ||
+                            !coupon.valid_end_time ||
+                            (coupon.valid_start_time === '00:00' && coupon.valid_end_time === '23:59')
+                              ? 'متاح 24/7'
+                              : formatTimeRange12hAr(coupon.valid_start_time, coupon.valid_end_time)}
                           </span>
                         </div>
                         <div className={`flex items-center justify-between ${isDarkTheme ? 'text-slate-400' : 'text-slate-600'}`}>
                           <span>القيمة:</span>
-                          <span className={`font-mono font-bold ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>{coupon.cost_points} نقطة</span>
+                          <span className={`font-mono font-bold ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>
+                            {Number(coupon.cost_points || 0) <= 0
+                              ? 'هدية مجانية 🎁'
+                              : resolveLoyaltyUnit(walletConfig.loyalty_mode).formatCost(coupon.cost_points)}
+                          </span>
                         </div>
                       </div>
                     </div>
@@ -7008,8 +7627,8 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                     <span className="w-4 h-1 opacity-0" />
                   )}
                 </button>
-              ) : isStampsMode ? (
-                /* 🎰 وضع بطاقة الأختام: زر "الألعاب واكشط واربح" يقلب البطاقة مباشرة */
+              ) : isStampsMode && hasAnyGamificationEnabled ? (
+                /* 🎰 وضع بطاقة الأختام مع ألعاب مفعّلة أو هدية خاصة */
                 <button
                   type="button"
                   onClick={() => {
@@ -7022,10 +7641,29 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                       ? 'font-black scale-105'
                       : isDarkTheme ? 'font-bold text-slate-400 hover:text-white hover:scale-105' : 'font-bold text-slate-500 hover:text-slate-900 hover:scale-105'
                   }`}
-                  title="خلفية البطاقة للألعاب واكشط واربح"
+                  title="خلفية البطاقة للألعاب التفاعلية"
                 >
-                  <Sparkles className="w-5 h-5 transition-transform duration-300" />
+                  <div className="relative">
+                    <Sparkles className="w-5 h-5 transition-transform duration-300" />
+                    {pendingGameInvites.length > 0 && (
+                      <span className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full bg-amber-400 animate-ping" />
+                    )}
+                  </div>
                   <span className="text-[10px] sm:text-[11px] leading-tight">الألعاب</span>
+                  <span className="w-4 h-1 opacity-0" />
+                </button>
+              ) : isStampsMode ? (
+                /* 🎁 وضع بطاقة الأختام النظيف (بدون ألعاب): زر متوازن لشرح طريقة جمع الأختام والربح */
+                <button
+                  type="button"
+                  onClick={() => setShowHowToEarnPoints(true)}
+                  className={`w-full py-2 px-1 rounded-2xl flex flex-col items-center justify-center gap-1 transition-all duration-300 relative ${
+                    isDarkTheme ? 'font-bold text-slate-400 hover:text-white hover:scale-105' : 'font-bold text-slate-500 hover:text-slate-900 hover:scale-105'
+                  }`}
+                  title="كيف تجمع الأختام وتربح هديتك؟"
+                >
+                  <Gift className="w-5 h-5 transition-transform duration-300" />
+                  <span className="text-[10px] sm:text-[11px] leading-tight">كيف أربح؟</span>
                   <span className="w-4 h-1 opacity-0" />
                 </button>
               ) : (
@@ -7339,9 +7977,14 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                   🎁
                 </div>
               )}
-              <h3 className="text-lg font-black text-white">تأكيد شراء واستبدال الامتياز</h3>
+              <h3 className="text-lg font-black text-white">
+                {Number(purchasingPrivilege.cost_points || 0) <= 0
+                  ? 'تأكيد الحصول على العرض'
+                  : 'تأكيد استبدال الامتياز'}
+              </h3>
               <p className="text-xs text-slate-300">
-                أنت على وشك شراء <strong style={{ color: safeAccentText }}>"{purchasingPrivilege.title}"</strong>
+                {Number(purchasingPrivilege.cost_points || 0) <= 0 ? 'أنت على وشك إصدار كوبون ' : 'أنت على وشك استبدال '}
+                <strong style={{ color: safeAccentText }}>"{purchasingPrivilege.title}"</strong>
               </p>
             </div>
 
@@ -7351,46 +7994,67 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
               </div>
             )}
 
-            <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-2 text-xs">
-              <div className="flex items-center justify-between text-slate-400">
-                <span>رصيدك الحالي:</span>
-                <span className="font-mono text-white font-bold">{customer?.wallet_balance} نقطة</span>
-              </div>
-              <div className="flex items-center justify-between font-bold" style={{ color: safeAccentText }}>
-                <span>النقاط المستحقة:</span>
-                <span className="font-mono">-{purchasingPrivilege.cost_points} نقطة</span>
-              </div>
-              <div className="pt-2 border-t border-slate-800 flex items-center justify-between text-emerald-500 font-bold">
-                <span>رصيدك بعد الشراء:</span>
-                <span className="font-mono">
-                  {(customer?.wallet_balance || 0) - purchasingPrivilege.cost_points} نقطة
-                </span>
-              </div>
-            </div>
+            {(() => {
+              const modalUnit = resolveLoyaltyUnit(walletConfig.loyalty_mode);
+              const modalCost = Number(purchasingPrivilege.cost_points || 0);
+              const isFreeModalOffer = modalCost <= 0;
+              return (
+                <>
+                  <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-2 text-xs">
+                    <div className="flex items-center justify-between text-slate-400">
+                      <span>رصيدك الحالي:</span>
+                      <span className="font-mono text-white font-bold">
+                        {formatCustomerBalanceText(customer?.wallet_balance || 0, walletConfig.loyalty_mode, walletConfig.stamps_target)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between font-bold" style={{ color: safeAccentText }}>
+                      <span>{isFreeModalOffer ? 'التكلفة:' : `التكلفة (${modalUnit.unitPlural}):`}</span>
+                      <span className="font-mono">
+                        {isFreeModalOffer ? 'مجاني (0)' : `-${modalUnit.formatCost(modalCost)}`}
+                      </span>
+                    </div>
+                    <div className="pt-2 border-t border-slate-800 flex items-center justify-between text-emerald-500 font-bold">
+                      <span>رصيدك بعد الإصدار:</span>
+                      <span className="font-mono">
+                        {formatCustomerBalanceText(
+                          Math.max(0, (customer?.wallet_balance || 0) - modalCost),
+                          walletConfig.loyalty_mode,
+                          walletConfig.stamps_target
+                        )}
+                      </span>
+                    </div>
+                  </div>
 
-            <div className="pt-2 flex items-center space-x-3 rtl:space-x-reverse">
-              <button
-                type="button"
-                onClick={handleConfirmPurchaseCoupon}
-                disabled={purchaseLoading}
-                style={{
-                  backgroundColor: safeAccentFill,
-                  color: safeAccentFillContrast,
-                }}
-                className={`flex-1 py-3.5 rounded-xl font-black text-sm transition shadow-lg hover:brightness-110 disabled:opacity-50 ${
-                  safeAccentFillContrast === '#FFFFFF' ? 'keep-white' : ''
-                }`}
-              >
-                {purchaseLoading ? 'جاري الشراء...' : 'تأكيد الشراء الفوري 🛍️'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setPurchasingPrivilege(null)}
-                className="px-4 py-3.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-400 text-xs font-semibold"
-              >
-                إلغاء
-              </button>
-            </div>
+                  <div className="pt-2 flex items-center space-x-3 rtl:space-x-reverse">
+                    <button
+                      type="button"
+                      onClick={handleConfirmPurchaseCoupon}
+                      disabled={purchaseLoading}
+                      style={{
+                        backgroundColor: safeAccentFill,
+                        color: safeAccentFillContrast,
+                      }}
+                      className={`flex-1 py-3.5 rounded-xl font-black text-sm transition shadow-lg hover:brightness-110 disabled:opacity-50 ${
+                        safeAccentFillContrast === '#FFFFFF' ? 'keep-white' : ''
+                      }`}
+                    >
+                      {purchaseLoading
+                        ? 'جاري الإصدار...'
+                        : isFreeModalOffer
+                        ? 'تأكيد الحصول على العرض 🎁'
+                        : 'تأكيد الاستبدال الفوري 🛍️'}
+                    </button>
+                <button
+                  type="button"
+                  onClick={() => setPurchasingPrivilege(null)}
+                  className="px-4 py-3.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-400 text-xs font-semibold"
+                >
+                  إلغاء
+                </button>
+              </div>
+            </>
+          );
+        })()}
           </div>
         </div>
       )}
@@ -7526,7 +8190,11 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                       color: safeAccentText,
                     }}
                   >
-                    +{celebrationModal.points} نقطة جديدة ✨
+                    {walletConfig.loyalty_mode === 'stamps'
+                      ? `+${celebrationModal.points} ${Number(celebrationModal.points) === 1 ? 'ختم جديد' : 'أختام جديدة'} ${walletConfig.stamps_icon || '💮'}`
+                      : walletConfig.loyalty_mode === 'cashback'
+                      ? `+${celebrationModal.points} ر.س رصيد جديد 💳`
+                      : `+${celebrationModal.points} نقطة جديدة ✨`}
                   </span>
                   <h3 className="text-xl font-black text-white">شكراً لزيارتك لـ {store.name}!</h3>
                   <p className="text-xs text-slate-300 max-w-xs mx-auto leading-relaxed pt-1">
@@ -7535,7 +8203,11 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                   <div className="mt-3 p-3 rounded-2xl bg-slate-950 border border-slate-800 inline-flex items-center gap-2">
                     <span className="text-xs text-slate-400">رصيدك الحالي أصبح:</span>
                     <strong className="text-base font-black font-mono" style={{ color: safeAccentText }}>
-                      {celebrationModal.newBalance?.toLocaleString()} نقطة
+                      {formatCustomerBalanceText(
+                        celebrationModal.newBalance ?? 0,
+                        walletConfig.loyalty_mode,
+                        walletConfig.stamps_target
+                      )}
                     </strong>
                   </div>
                 </div>
@@ -9332,6 +10004,24 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
               store={store}
               initialName={guestName || savedProfile?.name || ''}
               initialPhone={guestPhone || savedProfile?.phone || ''}
+              requireName={
+                pendingAuthAction?.type !== 'DOWNLOAD_APPLE_WALLET' &&
+                pendingAuthAction?.type !== 'DOWNLOAD_GOOGLE_WALLET'
+              }
+              contextHint={
+                pendingAuthAction?.type === 'DOWNLOAD_APPLE_WALLET'
+                  ? 'أدخل رقم جوالك لتحميل بطاقة Apple Wallet وتحديث أختامك تلقائياً'
+                  : pendingAuthAction?.type === 'DOWNLOAD_GOOGLE_WALLET'
+                  ? 'أدخل رقم جوالك لحفظ بطاقة Google Wallet وربط حسابك فوراً'
+                  : undefined
+              }
+              submitLabel={
+                pendingAuthAction?.type === 'DOWNLOAD_APPLE_WALLET'
+                  ? 'متابعة وتحميل بطاقة آبل 📲'
+                  : pendingAuthAction?.type === 'DOWNLOAD_GOOGLE_WALLET'
+                  ? 'متابعة والحفظ في قوقل والت 📲'
+                  : undefined
+              }
               onClose={() => {
                 setShowLoginModal(false);
                 setPendingAuthAction(null);
@@ -9370,19 +10060,41 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
         tier={currentTierObj}
         storeBranches={branches}
         initialPlatform={walletPassPlatform}
+        onRequireAuth={(platform) => {
+          setPendingAuthAction({
+            type: platform === 'apple' ? 'DOWNLOAD_APPLE_WALLET' : 'DOWNLOAD_GOOGLE_WALLET',
+          });
+          setShowLoginModal(true);
+        }}
       />
 
-      {/* 🎡 محرك الألعاب التفاعلية المصاحب (Gamification Modals) */}
-      {(walletConfig.enable_spin_wheel || showSpinWheel) && (
+      {/* 🎡 محرك الألعاب التفاعلية المصاحب (Gamification Modals — محمي بصرامة وفق مفاتيح التاجر أو الهدية المرسلة) */}
+      {(walletConfig.enable_spin_wheel || hasPendingSpinInvite || (isStampsMode && walletConfig.stamps_completion_mode === 'spin_wheel')) && (
         <SpinWheelModal
           isOpen={showSpinWheel}
-          onClose={() => setShowSpinWheel(false)}
+          onClose={() => {
+            setShowSpinWheel(false);
+            setIsCardFlipped(false);
+          }}
+          onGoToTickets={() => {
+            setShowSpinWheel(false);
+            setIsCardFlipped(false);
+            setActiveTab('tickets');
+          }}
           prizes={walletConfig.spin_wheel_prizes || []}
           store={store}
           customer={customer}
+          loyaltyMode={walletConfig.loyalty_mode}
+          excludeNoLuck={Boolean(
+            isStampsMode &&
+              walletConfig.stamps_completion_mode === 'spin_wheel' &&
+              !gameEligibility.pendingSpinInvite &&
+              Number(customer?.wallet_balance || 0) >= Math.max(2, walletConfig.stamps_target || 6)
+          )}
           onPrizeWon={async (prize) => {
             const stampsTarget = Math.max(2, walletConfig.stamps_target || 6);
             const isStampsCompleted = walletConfig.loyalty_mode === 'stamps' && (customer?.wallet_balance || 0) > 0 && ((customer?.wallet_balance || 0) % stampsTarget === 0);
+            let issuedCouponCode: string | undefined;
             if (prize.reward_type !== 'no_luck') {
               playBeepSound('success');
               if (customer?.phone) {
@@ -9396,6 +10108,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                     deductStamps: isStampsCompleted ? stampsTarget : 0,
                     source: 'SPIN_WHEEL',
                   });
+                  issuedCouponCode = issued.coupon_code;
                   setCustomerCoupons((prev) => [
                     issued,
                     ...prev.filter((c) => c.coupon_code !== issued.coupon_code),
@@ -9411,6 +10124,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                 }
               }
             }
+            recordGamePlayed('spin', issuedCouponCode);
             if (customer?.phone) {
               const spinInvite = (customer.active_game_invites || []).find(
                 (i) => i.status === 'PENDING' && i.game_type === 'spin_wheel'
@@ -9438,10 +10152,13 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
         />
       )}
 
-      {(walletConfig.enable_scratch_card || showScratchCard) && (
+      {(walletConfig.enable_scratch_card || hasPendingScratchInvite || (isStampsMode && walletConfig.stamps_completion_mode === 'scratch_card')) && (
         <ScratchCardModal
           isOpen={showScratchCard}
-          onClose={() => setShowScratchCard(false)}
+          onClose={() => {
+            setShowScratchCard(false);
+            setIsCardFlipped(false);
+          }}
           rewardTitle={walletConfig.scratch_card_reward_title || 'خصم 20% بمناسبة زيارتك 🎁'}
           store={store}
           onRewardRevealed={async () => {
@@ -9459,6 +10176,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                   deductStamps: isStampsCompleted ? stampsTarget : 0,
                   source: 'SCRATCH_CARD',
                 });
+                recordGamePlayed('scratch', issued.coupon_code);
                 setCustomerCoupons((prev) => [
                   issued,
                   ...prev.filter((c) => c.coupon_code !== issued.coupon_code),
@@ -9497,6 +10215,28 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
           }}
         />
       )}
+
+      <WarrantyDirectViewModal
+        warranty={activeWarrantyModal}
+        onClose={() => setActiveWarrantyModal(null)}
+        store={store}
+        walletConfig={walletConfig}
+        safeAccentFill={safeAccentFill}
+        safeAccentText={safeAccentText}
+        onSaveAppleWallet={() => handleDirectAddAppleWallet()}
+        onSaveGoogleWallet={() => handleDirectAddGoogleWallet()}
+        onOpenReferrals={
+          walletConfig.enable_customer_referrals ? () => setActiveTab('pass') : undefined
+        }
+        notificationsEnabled={
+          typeof window !== 'undefined' &&
+          'Notification' in window &&
+          Notification.permission === 'granted'
+        }
+        onEnableNotifications={() => {
+          requestNotificationPermission().catch(() => {});
+        }}
+      />
 
     </div>
   );

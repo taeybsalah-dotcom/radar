@@ -3,19 +3,6 @@ import { getActiveTenantConfig } from '../config/tenant';
 
 let activeBlobUrl: string | null = null;
 
-function toAbsoluteUrl(urlOrPath: string): string {
-  if (typeof window === 'undefined') return urlOrPath || '/';
-  if (!urlOrPath) return window.location.origin + '/';
-  if (urlOrPath.startsWith('http://') || urlOrPath.startsWith('https://') || urlOrPath.startsWith('data:')) {
-    return urlOrPath;
-  }
-  try {
-    return new URL(urlOrPath, window.location.origin).href;
-  } catch {
-    return window.location.origin + (urlOrPath.startsWith('/') ? urlOrPath : '/' + urlOrPath);
-  }
-}
-
 function generateStoreSvgIcon(storeName: string, primaryColor: string, secondaryColor: string): string {
   const char = (storeName || 'ST').trim().slice(0, 2).toUpperCase();
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="192" height="192">
@@ -105,18 +92,18 @@ export function updateDynamicPWA(store: Store | null, portal: string = 'customer
 
     case 'partner':
       pageTitle = `بوابة الشريك | ${tenantBrand}`;
-      manifestName = `بوابة شركاء المبيعات | ${tenantBrand}`;
-      manifestShortName = `شريك ${tenantBrand}`;
+      manifestName = `شركاء ${tenantBrand}`;
+      manifestShortName = tenantBrand;
       primaryColor = '#0B0F17';
       secondaryColor = '#10B981';
       break;
 
     case 'admin':
-      pageTitle = effectiveStore?.name || 'لوحة التاجر';
+      pageTitle = effectiveStore?.name ? `${effectiveStore.name} - الإدارة` : 'لوحة التاجر';
       manifestName = effectiveStore?.name
-        ? `${effectiveStore.name} - لوحة الإدارة`
+        ? `${effectiveStore.name} - الإدارة`
         : 'لوحة تحكم التاجر';
-      manifestShortName = effectiveStore?.name ? effectiveStore.name.slice(0, 12) : 'إدارة المتجر';
+      manifestShortName = effectiveStore?.name ? `${effectiveStore.name} إدارة` : 'إدارة المتجر';
       primaryColor = effectiveStore?.primary_color || '#0F172A';
       secondaryColor = effectiveStore?.secondary_color || '#F59E0B';
       break;
@@ -126,10 +113,10 @@ export function updateDynamicPWA(store: Store | null, portal: string = 'customer
         ? `${effectiveStore.name} - ماسح الولاء`
         : 'بوابة ماسح الولاء';
       manifestName = effectiveStore?.name
-        ? `${effectiveStore.name} - بوابة ماسح الولاء`
+        ? `${effectiveStore.name} - ماسح الولاء`
         : `ماسح الولاء | ${tenantBrand}`;
       manifestShortName = effectiveStore?.name
-        ? `${effectiveStore.name.slice(0, 8)} ماسح`
+        ? `${effectiveStore.name} ماسح`
         : 'ماسح الولاء';
       primaryColor = effectiveStore?.primary_color || '#0F172A';
       secondaryColor = effectiveStore?.secondary_color || '#F59E0B';
@@ -140,10 +127,10 @@ export function updateDynamicPWA(store: Store | null, portal: string = 'customer
         ? `${effectiveStore.name} - الكاشير`
         : 'نظام الكاشير';
       manifestName = effectiveStore?.name
-        ? `${effectiveStore.name} - كاشير الولاء`
+        ? `${effectiveStore.name} - الكاشير`
         : `كاشير ${tenantBrand}`;
       manifestShortName = effectiveStore?.name
-        ? `${effectiveStore.name.slice(0, 8)} POS`
+        ? `${effectiveStore.name} POS`
         : 'الكاشير';
       primaryColor = effectiveStore?.primary_color || '#0F172A';
       secondaryColor = effectiveStore?.secondary_color || '#F59E0B';
@@ -154,9 +141,9 @@ export function updateDynamicPWA(store: Store | null, portal: string = 'customer
         ? `${effectiveStore.name} - شاشة المطبخ KDS`
         : 'شاشة المطبخ والعرض';
       manifestName = effectiveStore?.name
-        ? `${effectiveStore.name} - شاشة العرض المباشر`
+        ? `${effectiveStore.name} - المطبخ`
         : 'شاشة العرض المباشر';
-      manifestShortName = 'شاشة KDS';
+      manifestShortName = effectiveStore?.name ? `${effectiveStore.name} KDS` : 'شاشة KDS';
       primaryColor = '#0F172A';
       secondaryColor = '#F59E0B';
       break;
@@ -166,10 +153,10 @@ export function updateDynamicPWA(store: Store | null, portal: string = 'customer
         ? `${effectiveStore.name} - تطبيق كابتن التوصيل 🛵`
         : `كابتن التوصيل | ${tenantBrand}`;
       manifestName = effectiveStore?.name
-        ? `${effectiveStore.name} - كابتن التوصيل`
+        ? `${effectiveStore.name} - السائق`
         : `كابتن توصيل ${tenantBrand}`;
       manifestShortName = effectiveStore?.name
-        ? `${effectiveStore.name.slice(0, 8)} سائق`
+        ? `${effectiveStore.name} سائق`
         : 'كابتن التوصيل';
       primaryColor = effectiveStore?.primary_color || '#0F172A';
       secondaryColor = effectiveStore?.secondary_color || '#F59E0B';
@@ -180,25 +167,25 @@ export function updateDynamicPWA(store: Store | null, portal: string = 'customer
         ? effectiveStore.name
         : 'بطاقة الولاء';
       manifestName = effectiveStore?.name
-        ? `${effectiveStore.name} - بطاقة الولاء`
+        ? effectiveStore.name
         : 'محفظة الولاء';
-      manifestShortName = effectiveStore?.name ? effectiveStore.name.slice(0, 12) : 'بطاقتي';
+      manifestShortName = effectiveStore?.name || 'بطاقتي';
       primaryColor = effectiveStore?.primary_color || '#0F172A';
       secondaryColor = effectiveStore?.secondary_color || '#F59E0B';
       break;
 
     case 'join':
-      pageTitle = `بوابة التسجيل | ${tenantBrand}`;
-      manifestName = `تسجيل متجر جديد | ${tenantBrand}`;
-      manifestShortName = 'بوابة التسجيل';
+      pageTitle = tenantBrand;
+      manifestName = `انضم إلى ${tenantBrand}`;
+      manifestShortName = tenantBrand;
       primaryColor = '#0B0F17';
       secondaryColor = '#F59E0B';
       break;
 
     case 'partner-landing':
       pageTitle = `بوابة الشريك | ${tenantBrand}`;
-      manifestName = 'بوابة الشريك المعتمد';
-      manifestShortName = `شريك ${tenantBrand}`;
+      manifestName = `شركاء ${tenantBrand}`;
+      manifestShortName = tenantBrand;
       primaryColor = '#0B0F17';
       secondaryColor = '#10B981';
       break;
@@ -227,53 +214,36 @@ export function updateDynamicPWA(store: Store | null, portal: string = 'customer
     }
   }
 
-  // 1. Build Dynamic Manifest Object with Absolute URLs (prevents Chromium blob URL resolution warnings)
-  const absoluteIconUrl = toAbsoluteUrl(storeIconUrl);
-  const manifestIcons = [
-    {
-      src: absoluteIconUrl,
-      sizes: '192x192 512x512',
-      type: absoluteIconUrl.startsWith('data:image/svg')
-        ? 'image/svg+xml'
-        : absoluteIconUrl.startsWith('data:image/png')
-        ? 'image/png'
-        : 'image/png',
-      purpose: 'any maskable',
-    },
-    {
-      src: absoluteIconUrl,
-      sizes: '192x192',
-      type: 'image/png',
-      purpose: 'any',
-    },
-  ];
-
   const slug = effectiveStore?.slug || '';
-  const startUrl =
-    portal === 'super-admin'
-      ? '/super-admin'
-      : portal === 'partner'
-      ? '/partner'
-      : portal === 'join'
-      ? '/join'
-      : slug
-      ? `/?store=${encodeURIComponent(slug)}&portal=${encodeURIComponent(portal)}`
-      : `/?portal=${encodeURIComponent(portal)}`;
+  const currentParams = new URLSearchParams(window.location.search);
+  const tenantPathMatch = window.location.pathname.match(/^\/t\/([^/]+)/i);
+  const pathTenant = tenantPathMatch ? decodeURIComponent(tenantPathMatch[1]).trim().toLowerCase() : '';
+  const urlTenant = pathTenant || (currentParams.get('tenant') || '').trim().toLowerCase();
+  const activeTenantId = urlTenant || (tenant.tenantId && tenant.tenantId !== 'radar' ? tenant.tenantId : '');
 
-  const manifestObject = {
-    name: manifestName,
-    short_name: manifestShortName,
-    description: `منصة ${tenantBrand} للولاء والمكافآت الذكية - ${manifestName}`,
-    start_url: toAbsoluteUrl(startUrl),
-    scope: toAbsoluteUrl('/'),
-    display: 'standalone',
-    background_color: primaryColor,
-    theme_color: secondaryColor,
-    orientation: 'portrait',
-    icons: manifestIcons,
+  const buildCleanStartUrl = () => {
+    if (slug) {
+      if (portal === 'cashier') return `/${slug}/cashier`;
+      if (portal === 'scanner') return `/${slug}/scan`;
+      if (portal === 'admin') return `/${slug}/admin`;
+      if (portal === 'kds') return `/${slug}/kds`;
+      if (portal === 'driver') return `/${slug}/driver`;
+      return `/${slug}`;
+    }
+    if (activeTenantId) {
+      if (portal === 'super-admin') return `/t/${encodeURIComponent(activeTenantId)}/super-admin`;
+      if (portal === 'partner') return `/t/${encodeURIComponent(activeTenantId)}/partner`;
+      return `/t/${encodeURIComponent(activeTenantId)}`;
+    }
+    if (portal === 'super-admin') return '/super-admin';
+    if (portal === 'partner') return '/partner';
+    if (portal === 'join') return window.location.pathname === '/join' ? '/join' : '/';
+    return `${window.location.pathname}${window.location.search}`;
   };
 
-  // 2. Inject or Update Dynamic Manifest Link (same-origin HTTPS prevents Chromium blob URL invalid warnings)
+  const startUrl = buildCleanStartUrl();
+
+  // 2. Inject or Update Dynamic Manifest Link (preserve Edge-injected manifest href when identical)
   try {
     if (activeBlobUrl) {
       URL.revokeObjectURL(activeBlobUrl);
@@ -286,10 +256,15 @@ export function updateDynamicPWA(store: Store | null, portal: string = 'customer
       manifestLink.rel = 'manifest';
       document.head.appendChild(manifestLink);
     }
-    const manifestUrl = slug
-      ? `/api/manifest?portal=${encodeURIComponent(portal)}&store=${encodeURIComponent(slug)}`
-      : `/api/manifest?portal=${encodeURIComponent(portal)}`;
-    manifestLink.href = manifestUrl;
+    const manifestParams = new URLSearchParams();
+    manifestParams.set('portal', portal);
+    if (slug) manifestParams.set('store', slug);
+    if (activeTenantId && !slug) manifestParams.set('tenant', activeTenantId);
+    manifestParams.set('start_url', startUrl);
+    const expectedManifestHref = `/api/manifest?${manifestParams.toString()}`;
+    if (manifestLink.getAttribute('href') !== expectedManifestHref) {
+      manifestLink.href = expectedManifestHref;
+    }
   } catch (e) {
     console.warn('Dynamic manifest link error:', e);
   }

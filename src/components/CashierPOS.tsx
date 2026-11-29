@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Store, Customer, Tier, Privilege, DynamicQRToken, StoreStaff, CustomerCoupon, StoreBranch, getStoreActiveModules, StoreDriver, DriverWorkStatus } from '../types';
-import { LoyaltyService, normalizePhone, getSupabaseClient, cleanBranchUUID } from '../lib/supabase';
+import { Store, Customer, Tier, Privilege, DynamicQRToken, StoreStaff, CustomerCoupon, StoreBranch, getStoreActiveModules, StoreDriver, DriverWorkStatus, StoreWalletPassConfig } from '../types';
+import { LoyaltyService, normalizePhone, getSupabaseClient, cleanBranchUUID, getTenantStoreCodePrefix } from '../lib/supabase';
 import { getActiveTenantConfig } from '../config/tenant';
 import { QRScannerModal } from './QRScannerModal';
 import { StaffLoginGate } from './StaffLoginGate';
@@ -17,6 +17,12 @@ import { OfflineSyncEngine } from '../lib/offlineSync';
 import { KitchenDisplaySystem } from './KitchenDisplaySystem';
 import { CashierCashMovementModal } from './CashierCashMovementModal';
 import { WalletPassService } from '../lib/walletPassService';
+import { resolveLoyaltyUnit } from '../lib/loyaltyCopy';
+import { LoyaltyQrPosterModal } from './merchant/LoyaltyQrPosterModal';
+import { IssueWarrantyModal, WarrantyVerifyModal } from './merchant/IssueWarrantyModal';
+import { ReferralsAndWarrantyService } from '../lib/referralsAndWarrantyService';
+import { CustomerWarrantyRecord } from '../types';
+import { useAuth } from '../context/AuthContext';
 import { QRCodeSVG } from 'qrcode.react';
 import {
   Camera, QrCode, ShoppingBag, Calendar,
@@ -64,6 +70,7 @@ import {
   Coffee,
   Navigation,
   MapPin,
+  Edit3,
 } from 'lucide-react';
 import { DriverService } from '../lib/driverService';
 import { InventoryService } from '../lib/inventoryService';
@@ -73,14 +80,71 @@ interface CashierPOSProps {
   scannerOnlyMode?: boolean;
 }
 
+const ARABIC_SCAN_DIGITS = '٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹';
+
+function normalizeScanDigits(str: string): string {
+  return (str || '').replace(/[٠-٩۰۱۲۳۴۵۶۷۸۹]/g, (d) => (ARABIC_SCAN_DIGITS.indexOf(d) % 10).toString());
+}
+
+function isMissingCustomerPhone(phone?: string | null): boolean {
+  const raw = (phone || '').trim().toUpperCase();
+  if (!raw || raw === 'GUEST' || raw === 'VIP') return true;
+  const digits = normalizeScanDigits(raw).replace(/\D/g, '');
+  if (digits.length < 9) return true;
+  if (digits === '0500000000' || digits === '500000000' || digits === '966500000000') return true;
+  return false;
+}
+
+function isMissingCustomerName(name?: string | null): boolean {
+  const s = (name || '').trim().toLowerCase();
+  if (!s) return true;
+  if (s.startsWith('ضيف ')) return true;
+  return [
+    'عميل المتجر',
+    'عميل مميز',
+    'عميل',
+    'عميل جديد',
+    'ضيف',
+    'guest',
+    'vip',
+    'عميل رادار',
+    'ضيف رادار',
+    'ضيف (guest)',
+  ].includes(s);
+}
+
 export const CashierPOS: React.FC<CashierPOSProps> = ({ store, scannerOnlyMode }) => {
-  // 🛡️ ZERO ADMIN FALLBACK: Check staff session & valid token for cashier or admin operating POS
+  const { role: authRole, user: authUser } = useAuth();
+  const isSuperAdminSession = authRole === 'super_admin';
+
+  const buildSuperAdminCashierStaff = (targetStoreId: string): StoreStaff => ({
+    id: `sa_${targetStoreId}`,
+    store_id: targetStoreId,
+    name: authUser?.name || 'وكيل / مالك المنصة',
+    phone: authUser?.phone || '0500000000',
+    role: 'admin',
+    is_active: true,
+    can_manual_input_phone: true,
+  });
+
+  // Check staff session & valid token, OR allow authenticated reseller / super admin preview without PIN
   const [authenticatedCashier, setAuthenticatedCashier] = useState<StoreStaff | null>(() => {
     if (!store?.id) return null;
     const session = LoyaltyService.getStaffSession(store.id, 'any', store.slug);
     const token = LoyaltyService.getStaffToken(store.id, 'any');
-    if (!session || !token) return null;
-    return session;
+    if (session && token) return session;
+    if (authRole === 'super_admin') {
+      return {
+        id: `sa_${store.id}`,
+        store_id: store.id,
+        name: authUser?.name || 'وكيل / مالك المنصة',
+        phone: authUser?.phone || '0500000000',
+        role: 'admin',
+        is_active: true,
+        can_manual_input_phone: true,
+      };
+    }
+    return null;
   });
 
   useEffect(() => {
@@ -146,6 +210,23 @@ export const CashierPOS: React.FC<CashierPOSProps> = ({ store, scannerOnlyMode }
 
   // 📱 KDS & Services Display QR Codes Modal for Kitchen/Salon Tablets
   const [isScreensModalOpen, setIsScreensModalOpen] = useState(false);
+  const [isLoyaltyQrModalOpen, setIsLoyaltyQrModalOpen] = useState(false);
+  const [isIssueWarrantyOpen, setIsIssueWarrantyOpen] = useState(false);
+  const [verifyingWarranty, setVerifyingWarranty] = useState<CustomerWarrantyRecord | null>(null);
+  const [cashierWalletConfig, setCashierWalletConfig] = useState<StoreWalletPassConfig>(() =>
+    WalletPassService.getWalletConfig(store)
+  );
+  const isWarrantyEnabled = Boolean(cashierWalletConfig.enable_warranty_cards);
+
+  useEffect(() => {
+    if (!store?.id) return;
+    setCashierWalletConfig(WalletPassService.getWalletConfig(store));
+    WalletPassService.fetchCloudWalletConfig(store.id || store.slug)
+      .then((cloudCfg) => {
+        if (cloudCfg) setCashierWalletConfig(cloudCfg);
+      })
+      .catch(() => {});
+  }, [store?.id, store?.slug, store?.fulfillment_settings]);
   const [copiedScreenKey, setCopiedScreenKey] = useState<string | null>(null);
   const [screensModalBranchId, setScreensModalBranchId] = useState<string>('');
 
@@ -200,12 +281,18 @@ export const CashierPOS: React.FC<CashierPOSProps> = ({ store, scannerOnlyMode }
   const [invoiceAmount, setInvoiceAmount] = useState<number | ''>('');
   const [stampCountToAdd, setStampCountToAdd] = useState<number>(1);
   const [pendingCustomerScan, setPendingCustomerScan] = useState<{
+    customerId?: string;
     phone: string;
     name?: string;
     balance?: number;
     qrTokenObj?: DynamicQRToken;
     entryMethod: 'qr_scan' | 'manual';
   } | null>(null);
+  const [scanEditPhone, setScanEditPhone] = useState('');
+  const [scanEditName, setScanEditName] = useState('');
+  const [isEditingScanIdentity, setIsEditingScanIdentity] = useState(false);
+  const [savingScanIdentity, setSavingScanIdentity] = useState(false);
+  const [scanIdentityNotice, setScanIdentityNotice] = useState<string | null>(null);
 
   // 🛡️ High Invoice Manager Approval State
   const [isManagerApprovalModalOpen, setIsManagerApprovalModalOpen] = useState(false);
@@ -250,6 +337,8 @@ export const CashierPOS: React.FC<CashierPOSProps> = ({ store, scannerOnlyMode }
   const [successResult, setSuccessResult] = useState<{
     message: string;
     points?: number;
+    customerId?: string;
+    customerName?: string;
     phone?: string;
     tier?: string;
     balance?: number;
@@ -257,6 +346,10 @@ export const CashierPOS: React.FC<CashierPOSProps> = ({ store, scannerOnlyMode }
     couponCode?: string;
     type: 'PURCHASE' | 'REDEEM' | 'COUPON';
   } | null>(null);
+  const [postScanPhone, setPostScanPhone] = useState('');
+  const [postScanName, setPostScanName] = useState('');
+  const [savingPostScanIdentity, setSavingPostScanIdentity] = useState(false);
+  const [postScanSaved, setPostScanSaved] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   // 🛒 Live Orders State
@@ -1083,7 +1176,7 @@ ${portalUrl}`;
             if (payload.eventType === 'INSERT' || (payload.new && (payload.new.status === 'USED' || payload.new.status === 'REDEEMED'))) {
               const phone = payload.new.customer_phone || '';
               const title = payload.new.privilege_title || 'مكافأة ولاء';
-              triggerLiveAlert('عملية استبدال نقاط / كوبون 🎁', `تم حرق/صرف (${title}) للعميل ${phone}`, 'coupon');
+              triggerLiveAlert('استبدال مكافأة / كوبون 🎁', `تم حرق/صرف (${title}) للعميل ${phone}`, 'coupon');
             }
           }
         )
@@ -1159,12 +1252,21 @@ ${portalUrl}`;
   }, [store?.name]);
 
   useEffect(() => {
-    if (store?.id) {
-      const session = LoyaltyService.getStaffSession(store.id, 'any', store.slug);
+    if (!store?.id) return;
+    const session = LoyaltyService.getStaffSession(store.id, 'any', store.slug);
+    const token = LoyaltyService.getStaffToken(store.id, 'any');
+    if (session && token) {
       setAuthenticatedCashier(session);
       setActiveStaff(session);
+    } else if (isSuperAdminSession) {
+      const superStaff = buildSuperAdminCashierStaff(store.id);
+      setAuthenticatedCashier(superStaff);
+      setActiveStaff(superStaff);
+    } else {
+      setAuthenticatedCashier(null);
+      setActiveStaff(null);
     }
-  }, [store?.id, store?.slug]);
+  }, [store?.id, store?.slug, isSuperAdminSession]);
 
   useEffect(() => {
     if (!store?.id || !authenticatedCashier) return;
@@ -1347,6 +1449,11 @@ ${portalUrl}`;
         }
 
         if (event.type === 'STORE_UPDATED') {
+          WalletPassService.fetchCloudWalletConfig(store.id || store.slug)
+            .then((freshCfg) => {
+              if (freshCfg) setCashierWalletConfig(freshCfg);
+            })
+            .catch(() => {});
           return;
         }
       }
@@ -1376,7 +1483,7 @@ ${portalUrl}`;
       }
 
       // Real-time synchronization of cashier / staff permissions and branch assignment
-      if (authenticatedCashier) {
+      if (authenticatedCashier && !authenticatedCashier.id?.startsWith('sa_')) {
         const freshAuth = staff.find(
           (s) =>
             s.id === authenticatedCashier.id ||
@@ -1457,8 +1564,9 @@ ${portalUrl}`;
         );
 
         setCustomer(res.customer);
+        const redeemUnit = resolveLoyaltyUnit(cashierWalletConfig.loyalty_mode);
         setSuccessResult({
-          message: `تم حرق ${burnAmount} نقطة واستلام (${selectedReward.title}) بنجاح!`,
+          message: `تم ${redeemUnit.isStamps ? 'استبدال' : 'حرق'} ${redeemUnit.formatCost(burnAmount)} واستلام (${selectedReward.title}) بنجاح!`,
           points: burnAmount,
           phone: phoneToBurn,
           tier: 'Member',
@@ -1481,7 +1589,8 @@ ${portalUrl}`;
         setSelectedReward(null);
         setManualInput('');
       } catch (err: any) {
-        setErrorMessage(err.message || 'فشلت عملية حرق النقاط للمكافأة');
+        const redeemUnit = resolveLoyaltyUnit(cashierWalletConfig.loyalty_mode);
+        setErrorMessage(err.message || `فشلت عملية استبدال ${redeemUnit.unitPlural} للمكافأة`);
         playBeepSound('error');
       } finally {
         setLoading(false);
@@ -1490,6 +1599,27 @@ ${portalUrl}`;
     }
 
     try {
+      // 🛡️ Check if scanned code is a Digital Warranty Certificate (WRN-XXXXXX or ?warranty=WRN-XXXXXX)
+      const trimmedScan = rawData.trim();
+      const warrantyUrlMatch = trimmedScan.match(/[?&]warranty=(WRN-[A-Z0-9]+)/i);
+      const warrantyCodeDirect = /^WRN-[A-Z0-9]{4,}$/i.test(trimmedScan)
+        ? trimmedScan.toUpperCase()
+        : warrantyUrlMatch?.[1]?.toUpperCase();
+
+      if (warrantyCodeDirect) {
+        const foundWarranties = await ReferralsAndWarrantyService.getCustomerWarrantiesPublic(
+          store.id,
+          undefined,
+          warrantyCodeDirect
+        );
+        if (foundWarranties.length > 0) {
+          playBeepSound('success');
+          setVerifyingWarranty(foundWarranties[0]);
+          setLoading(false);
+          return;
+        }
+      }
+
       // ⚡ استدعاء المحرك الأمني الموحد (Guard Clauses + Single Query + Store Isolation)
       const scanResult = await LoyaltyService.smartScanProcess(
         store,
@@ -1513,11 +1643,18 @@ ${portalUrl}`;
       if (scanResult.type === 'COUPON' && scanResult.coupon) {
         playBeepSound('redeem');
 
+        const cPhone = scanResult.coupon.customer_phone || '';
+        const cName = scanResult.coupon.customer_name || '';
+        setPostScanPhone(isMissingCustomerPhone(cPhone) ? '' : cPhone);
+        setPostScanName(isMissingCustomerName(cName) ? '' : cName);
+        setPostScanSaved(false);
         setSuccessResult({
           message: scanResult.message || 'تم بنجاح حرق الكوبون وتسليم الطلب للعميل!',
           couponTitle: scanResult.coupon.privilege_title,
           couponCode: scanResult.coupon.coupon_code,
-          phone: scanResult.coupon.customer_phone,
+          customerId: scanResult.coupon.customer_id,
+          customerName: cName,
+          phone: cPhone,
           type: 'COUPON',
         });
 
@@ -1539,20 +1676,33 @@ ${portalUrl}`;
 
 
       // 2️⃣ إذا كان باركود عميل (PASS) تم التحقق من سلامته ومطابقته للمتجر
-      if (scanResult.type === 'PASS' && scanResult.customerPhone) {
+      if (scanResult.type === 'PASS') {
         playBeepSound('success');
 
-        // إذا كان الكاشير في تبويب نقطة البيع (register) وموديول POS مفعل يتم ربط العميل فوراً بالسلة وتطبيق الخصومات
-        if (activeTab === 'register' && activeModules.pos) {
+        const missingPhone =
+          Boolean(scanResult.missingPhone) || isMissingCustomerPhone(scanResult.customerPhone);
+        const missingName =
+          Boolean(scanResult.missingName) || isMissingCustomerName(scanResult.customerName);
+
+        // إذا كان الكاشير في تبويب نقطة البيع (register) وموديول POS مفعل ورقم الجوال موجود يتم ربط العميل فوراً بالسلة
+        if (activeTab === 'register' && activeModules.pos && !missingPhone && scanResult.customerPhone) {
+          let resolvedCust: Customer | null = null;
           try {
-            const freshCust = await LoyaltyService.getCustomer(store.id, scanResult.customerPhone);
-            if (freshCust) {
-              setCustomer(freshCust);
+            resolvedCust = await LoyaltyService.getCustomer(store.id, scanResult.customerPhone);
+            if (resolvedCust) {
+              setCustomer(resolvedCust);
             }
           } catch {}
+          const linkedName = resolvedCust?.name || scanResult.customerName || '';
+          const linkedPhone = resolvedCust?.phone || scanResult.customerPhone;
+          setPostScanPhone(isMissingCustomerPhone(linkedPhone) ? '' : linkedPhone);
+          setPostScanName(isMissingCustomerName(linkedName) ? '' : linkedName);
+          setPostScanSaved(false);
           setSuccessResult({
-            message: `تم ربط حساب العميل (${scanResult.customerName || scanResult.customerPhone}) بنقطة البيع بنجاح! 👑`,
-            phone: scanResult.customerPhone,
+            message: `تم ربط حساب العميل (${(!isMissingCustomerName(linkedName) ? linkedName : linkedPhone)}) بنقطة البيع بنجاح! 👑`,
+            customerId: resolvedCust?.id || scanResult.customerId,
+            customerName: linkedName,
+            phone: linkedPhone,
             type: 'PURCHASE',
           });
           setLoading(false);
@@ -1560,11 +1710,16 @@ ${portalUrl}`;
         }
 
         setPendingCustomerScan({
-          phone: scanResult.customerPhone,
-          name: scanResult.customerName,
+          customerId: scanResult.customerId,
+          phone: missingPhone ? '' : (scanResult.customerPhone || ''),
+          name: missingName ? '' : (scanResult.customerName || ''),
           balance: scanResult.customerBalance ?? 0,
           entryMethod,
         });
+        setScanEditPhone(missingPhone ? '' : (scanResult.customerPhone || ''));
+        setScanEditName(missingName ? '' : (scanResult.customerName || ''));
+        setIsEditingScanIdentity(missingPhone || missingName);
+        setScanIdentityNotice(null);
         setStampCountToAdd(1);
         setInvoiceAmount('');
         setIsAmountModalOpen(true);
@@ -1578,6 +1733,151 @@ ${portalUrl}`;
     }
   };
 
+  // 💾 حفظ أو استكمال رقم جوال واسم العميل بعد المسح مباشرة من نافذة الكاشير
+  const handleSaveScanCustomerIdentity = async (): Promise<Customer | null> => {
+    if (!pendingCustomerScan) return null;
+    const cleanPhone = normalizeScanDigits(scanEditPhone).replace(/[^\d+]/g, '');
+    const phoneDigits = cleanPhone.replace(/\D/g, '');
+    const trimmedName = scanEditName.trim();
+
+    if (isMissingCustomerPhone(pendingCustomerScan.phone) && phoneDigits.length < 9) {
+      setErrorMessage('يرجى إدخال رقم جوال صحيح للعميل (مثال: 05XXXXXXXX) قبل المتابعة');
+      setIsEditingScanIdentity(true);
+      return null;
+    }
+    if (cleanPhone && phoneDigits.length < 9) {
+      setErrorMessage('يرجى إدخال رقم جوال صحيح (9 أرقام على الأقل)');
+      return null;
+    }
+    if (!cleanPhone && !trimmedName) {
+      setErrorMessage('يرجى إدخال رقم الجوال أو الاسم للحفظ');
+      return null;
+    }
+
+    setSavingScanIdentity(true);
+    setErrorMessage(null);
+    setScanIdentityNotice(null);
+    try {
+      const updated = await LoyaltyService.cashierUpdateCustomerIdentity(store.id, {
+        customerId: pendingCustomerScan.customerId,
+        currentPhone: pendingCustomerScan.phone,
+        newPhone: cleanPhone || undefined,
+        newName: trimmedName || undefined,
+      });
+
+      setCustomer(updated);
+      setPendingCustomerScan((prev) =>
+        prev
+          ? {
+              ...prev,
+              customerId: updated.id,
+              phone: updated.phone,
+              name: isMissingCustomerName(updated.name) ? '' : (updated.name || ''),
+              balance: updated.wallet_balance,
+            }
+          : null
+      );
+      setScanEditPhone(updated.phone || '');
+      setScanEditName(isMissingCustomerName(updated.name) ? '' : (updated.name || ''));
+      setScanIdentityNotice('✅ تم حفظ بيانات العميل بنجاح');
+      if (!isMissingCustomerPhone(updated.phone) && !isMissingCustomerName(updated.name)) {
+        setIsEditingScanIdentity(false);
+      }
+      playBeepSound('success');
+      return updated;
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'تعذر حفظ بيانات العميل حالياً');
+      playBeepSound('error');
+      return null;
+    } finally {
+      setSavingScanIdentity(false);
+    }
+  };
+
+  // 🛡️ التأكد من اكتمال رقم الجوال وحفظ أي بيانات مدخلة قبل تنفيذ الختم/النقاط/المكافأة
+  const ensurePendingScanIdentityReady = async (): Promise<string | null> => {
+    if (!pendingCustomerScan) return null;
+    const typedPhone = normalizeScanDigits(scanEditPhone).replace(/[^\d+]/g, '');
+    const typedDigits = typedPhone.replace(/\D/g, '');
+    const typedName = scanEditName.trim();
+    const currentPhone = pendingCustomerScan.phone || '';
+    const currentName = (pendingCustomerScan.name || '').trim();
+
+    if (isMissingCustomerPhone(currentPhone)) {
+      if (typedDigits.length < 9) {
+        setIsEditingScanIdentity(true);
+        setErrorMessage('يرجى إدخال رقم جوال العميل أولاً في تنبيه البيانات الناقصة بالأعلى');
+        playBeepSound('error');
+        return null;
+      }
+      const saved = await handleSaveScanCustomerIdentity();
+      return saved?.phone || null;
+    }
+
+    const phoneChanged =
+      Boolean(typedPhone) &&
+      typedDigits.length >= 9 &&
+      normalizePhone(typedPhone) !== normalizePhone(currentPhone);
+    const nameChanged = Boolean(typedName) && typedName !== currentName;
+
+    if (phoneChanged || nameChanged) {
+      const saved = await handleSaveScanCustomerIdentity();
+      return saved?.phone || currentPhone;
+    }
+
+    return currentPhone;
+  };
+
+  // 💾 استكمال بيانات العميل داخل بطاقة النجاح (بعد حرق كوبون أو ربط سريع)
+  const handleSavePostScanCustomerIdentity = async () => {
+    if (!successResult) return;
+    const cleanPhone = normalizeScanDigits(postScanPhone).replace(/[^\d+]/g, '');
+    const digits = cleanPhone.replace(/\D/g, '');
+    const trimmedName = postScanName.trim();
+
+    if (isMissingCustomerPhone(successResult.phone) && digits.length < 9) {
+      setErrorMessage('يرجى إدخال رقم جوال صحيح للعميل (مثال: 05XXXXXXXX)');
+      return;
+    }
+    if (cleanPhone && digits.length < 9) {
+      setErrorMessage('يرجى إدخال رقم جوال صحيح (9 أرقام على الأقل)');
+      return;
+    }
+    if (!cleanPhone && !trimmedName) {
+      setErrorMessage('يرجى إدخال رقم الجوال أو الاسم أولاً');
+      return;
+    }
+
+    setSavingPostScanIdentity(true);
+    setErrorMessage(null);
+    try {
+      const updated = await LoyaltyService.cashierUpdateCustomerIdentity(store.id, {
+        customerId: successResult.customerId,
+        currentPhone: successResult.phone,
+        newPhone: cleanPhone || undefined,
+        newName: trimmedName || undefined,
+      });
+      setCustomer(updated);
+      setSuccessResult((prev) =>
+        prev
+          ? {
+              ...prev,
+              customerId: updated.id,
+              phone: updated.phone,
+              customerName: isMissingCustomerName(updated.name) ? '' : (updated.name || ''),
+            }
+          : null
+      );
+      setPostScanSaved(true);
+      playBeepSound('success');
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'تعذر حفظ بيانات العميل');
+      playBeepSound('error');
+    } finally {
+      setSavingPostScanIdentity(false);
+    }
+  };
+
   // تأكيد مبلغ الفاتورة واحتساب وإيداع النقاط لمحفظة العميل
   const handleConfirmPurchaseAmount = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -1586,6 +1886,9 @@ ${portalUrl}`;
       setErrorMessage('يرجى إدخال مبلغ فاتورة صحيح أكبر من صفر');
       return;
     }
+
+    const readyPhone = await ensurePendingScanIdentityReady();
+    if (!readyPhone) return;
 
     const amountNum = Number(invoiceAmount);
     const maxSafeThreshold = store.max_cashier_invoice_amount ?? 500;
@@ -1604,7 +1907,7 @@ ${portalUrl}`;
     try {
       const res = await LoyaltyService.processPurchase(
         store.id,
-        pendingCustomerScan.phone,
+        readyPhone,
         amountNum,
         pendingCustomerScan.entryMethod === 'manual'
           ? `إدخال يدوي بواسطة: ${effectiveStaff?.name || 'الكاشير'}`
@@ -1625,13 +1928,18 @@ ${portalUrl}`;
 
       let successMessage = `تم بنجاح إضافة ${res.pointsEarned} نقطة لرصيد العميل!`;
       if (res.customer.lifetime_xp === res.pointsEarned && pendingCustomerScan.entryMethod === 'manual') {
-        successMessage = `✅ تم تسجيل عميل جديد برقم (${pendingCustomerScan.phone}) وإضافة ${res.pointsEarned} نقطة بنجاح! ذكّر العميل بالدخول للرابط لاحقاً لاستكمال بياناته.`;
+        successMessage = `✅ تم تسجيل عميل جديد برقم (${readyPhone}) وإضافة ${res.pointsEarned} نقطة بنجاح!`;
       }
 
+      setPostScanPhone(isMissingCustomerPhone(readyPhone) ? '' : readyPhone);
+      setPostScanName(isMissingCustomerName(res.customer.name) ? '' : (res.customer.name || ''));
+      setPostScanSaved(false);
       setSuccessResult({
         message: successMessage,
         points: res.pointsEarned,
-        phone: pendingCustomerScan.phone,
+        customerId: res.customer.id,
+        customerName: res.customer.name || '',
+        phone: readyPhone,
         tier: res.currentTier,
         balance: res.customer.wallet_balance,
         type: 'PURCHASE',
@@ -1642,7 +1950,7 @@ ${portalUrl}`;
       LoyaltyEvents.emit({
         type: 'POINTS_ADDED',
         storeId: store.id,
-        phone: pendingCustomerScan.phone,
+        phone: readyPhone,
         points: res.pointsEarned,
         newBalance: res.customer.wallet_balance,
         newLifetimeXP: res.customer.lifetime_xp,
@@ -1657,14 +1965,14 @@ ${portalUrl}`;
           LoyaltyEvents.emit({
             type: 'GAME_TRIGGERED',
             storeId: store.id,
-            phone: pendingCustomerScan.phone,
+            phone: readyPhone,
             gameType: 'spin',
           });
         } else if (cfg.enable_scratch_card && amountNum >= (cfg.scratch_card_trigger_min_spend ?? 25)) {
           LoyaltyEvents.emit({
             type: 'GAME_TRIGGERED',
             storeId: store.id,
-            phone: pendingCustomerScan.phone,
+            phone: readyPhone,
             gameType: 'scratch',
           });
         }
@@ -2075,7 +2383,7 @@ ${portalUrl}`;
                       : 'bg-slate-100 border-slate-200 text-slate-700'
                   }`}
                 >
-                  {store.store_code || `RD-${store.id.replace(/-/g, '').substring(0, 4).toUpperCase()}`}
+                  {store.store_code || `${getTenantStoreCodePrefix((store as any).tenant_id)}-${store.id.replace(/-/g, '').substring(0, 4).toUpperCase()}`}
                 </span>
               )}
               {isScannerOnly && (
@@ -2187,6 +2495,37 @@ ${portalUrl}`;
               </span>
             )}
           </button>
+
+          {/* 🎫 Loyalty Card Customer QR Stand Button (Visible to all staff including Scanner-only) */}
+          <button
+            type="button"
+            onClick={() => setIsLoyaltyQrModalOpen(true)}
+            className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center space-x-1.5 rtl:space-x-reverse transition shadow-sm ${
+              isDarkTheme
+                ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/40'
+                : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
+            }`}
+            title="عرض باركود تحميل بطاقة الولاء أمام العميل"
+          >
+            <QrCode className="w-3.5 h-3.5 text-emerald-400" />
+            <span>باركود الولاء للعميل</span>
+          </button>
+
+          {isWarrantyEnabled && (
+            <button
+              type="button"
+              onClick={() => setIsIssueWarrantyOpen(true)}
+              className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center space-x-1.5 rtl:space-x-reverse transition shadow-sm ${
+                isDarkTheme
+                  ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border-emerald-500/45'
+                  : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
+              }`}
+              title="إصدار شهادة ضمان رقمية جديدة وإرسالها للعميل"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+              <span>إصدار ضمان</span>
+            </button>
+          )}
 
           {/* 📱 Screens Barcode Modal Button (for kitchen/salon tablets) */}
           {!isScannerOnly && (activeModules.orders || activeModules.bookings) && (
@@ -2445,7 +2784,7 @@ ${portalUrl}`;
                   مسح الباركود الذكي الفوري
                 </h2>
                 <p className={`text-xs ${isDarkTheme ? 'text-slate-400' : 'text-slate-500'}`}>
-                  {WalletPassService.getWalletConfig(store).loyalty_mode === 'stamps'
+                  {cashierWalletConfig.loyalty_mode === 'stamps'
                     ? 'يميز النظام تلقائياً باركود العميل لإضافة الأختام وصرف هدية البطاقة المكتملة، أو باركود الكوبون لحرقه فوراً.'
                     : 'يميز النظام تلقائياً باركود العميل لإضافة النقاط، أو باركود الكوبون لحرقه فوراً دون أي لبس.'}
                 </p>
@@ -2470,6 +2809,17 @@ ${portalUrl}`;
               <span>افتح الكاميرا وامسح الباركود 📸</span>
             </button>
 
+            {isWarrantyEnabled && (
+              <button
+                type="button"
+                onClick={() => setIsIssueWarrantyOpen(true)}
+                className="w-full py-3.5 px-4 rounded-2xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-400 border border-emerald-500/35 font-black text-xs sm:text-sm flex items-center justify-center gap-2 transition shadow-sm"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                <span>إصدار بطاقة ضمان رقمية جديدة وإرسالها للعميل 🛡️</span>
+              </button>
+            )}
+
             {/* Features summary under scanner button */}
             <div className="grid grid-cols-2 gap-3 pt-1 text-xs">
               <div className={`p-3 rounded-2xl border flex items-center space-x-2 rtl:space-x-reverse ${
@@ -2484,7 +2834,7 @@ ${portalUrl}`;
                 <div className="min-w-0">
                   <strong className={`block text-[11px] truncate ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>باركود العميل</strong>
                   <span className={`text-[10px] ${isDarkTheme ? 'text-slate-400' : 'text-slate-500'}`}>
-                    {WalletPassService.getWalletConfig(store).loyalty_mode === 'stamps'
+                    {cashierWalletConfig.loyalty_mode === 'stamps'
                       ? 'إضافة ختم زيارة فوري ☕'
                       : 'إضافة النقاط بالمبلغ فوراً'}
                   </span>
@@ -2554,7 +2904,7 @@ ${portalUrl}`;
 
             {/* Success Notification Alert */}
             {successResult && (
-              <div className="p-5 rounded-2xl bg-gradient-to-br from-emerald-950/90 to-slate-900 border-2 border-emerald-500/60 text-emerald-300 space-y-2 shadow-2xl animate-fade-in relative">
+              <div className="p-5 rounded-2xl bg-gradient-to-br from-emerald-950/90 to-slate-900 border-2 border-emerald-500/60 text-emerald-300 space-y-3 shadow-2xl animate-fade-in relative">
                 <button
                   onClick={() => setSuccessResult(null)}
                   className="absolute top-3 left-3 text-slate-400 hover:text-white p-1"
@@ -2569,29 +2919,84 @@ ${portalUrl}`;
                     <h4 className="text-sm sm:text-base font-black text-white">{successResult.message}</h4>
                     {successResult.type === 'COUPON' ? (
                       <p className="text-xs text-emerald-400 font-mono mt-0.5">
-                        الكوبون: <strong className="text-white">{successResult.couponTitle}</strong> ({successResult.couponCode}) | العميل: {successResult.phone}
+                        الكوبون: <strong className="text-white">{successResult.couponTitle}</strong> ({successResult.couponCode}) | العميل: {successResult.customerName && !isMissingCustomerName(successResult.customerName) ? `${successResult.customerName} — ` : ''}{!isMissingCustomerPhone(successResult.phone) ? successResult.phone : 'بدون رقم جوال'}
                       </p>
                     ) : successResult.type === 'PURCHASE' ? (
                       <p className="text-xs text-emerald-400 font-mono mt-0.5">
-                        {WalletPassService.getWalletConfig(store).loyalty_mode === 'stamps' ? (
+                        {cashierWalletConfig.loyalty_mode === 'stamps' ? (
                           <>
-                            العميل: <strong className="text-white">{successResult.phone}</strong>
+                            العميل: <strong className="text-white">{!isMissingCustomerName(successResult.customerName) ? `${successResult.customerName} (` : ''}{!isMissingCustomerPhone(successResult.phone) ? successResult.phone : 'بدون رقم جوال'}{!isMissingCustomerName(successResult.customerName) ? ')' : ''}</strong>
                             {successResult.points !== undefined ? ` | الأختام المضافة: +${successResult.points} ☕ | إجمالي الأختام: ${successResult.balance} ختم` : ''}
                           </>
                         ) : (
                           <>
-                            العميل: <strong className="text-white">{successResult.phone}</strong> | النقاط المكتسبة: +{successResult.points} | الرصيد الجديد: {successResult.balance} نقطة ({successResult.tier})
+                            العميل: <strong className="text-white">{!isMissingCustomerName(successResult.customerName) ? `${successResult.customerName} (` : ''}{!isMissingCustomerPhone(successResult.phone) ? successResult.phone : 'بدون رقم جوال'}{!isMissingCustomerName(successResult.customerName) ? ')' : ''}</strong>
+                            {successResult.points !== undefined ? ` | النقاط المكتسبة: +${successResult.points} | الرصيد الجديد: ${successResult.balance} نقطة (${successResult.tier})` : ''}
                           </>
                         )}
                       </p>
                     ) : (
                       <p className="text-xs text-emerald-400 font-mono mt-0.5">
-                        العميل: <strong className="text-white">{successResult.phone}</strong> | الرصيد المتبقي: {successResult.balance}{' '}
-                        {WalletPassService.getWalletConfig(store).loyalty_mode === 'stamps' ? 'ختم ☕' : 'نقطة'}
+                        العميل: <strong className="text-white">{!isMissingCustomerPhone(successResult.phone) ? successResult.phone : 'بدون رقم جوال'}</strong> | الرصيد المتبقي: {successResult.balance}{' '}
+                        {cashierWalletConfig.loyalty_mode === 'stamps' ? 'ختم ☕' : 'نقطة'}
                       </p>
                     )}
                   </div>
                 </div>
+
+                {/* ⚠️ تنبيه واستكمال بيانات العميل إذا ظهر بدون رقم جوال أو اسم */}
+                {(isMissingCustomerPhone(successResult.phone) || isMissingCustomerName(successResult.customerName)) && !postScanSaved && (
+                  <div className="p-3.5 rounded-xl bg-amber-500/15 border border-amber-400/50 space-y-2.5 text-xs">
+                    <div className="flex items-center gap-2 text-amber-200 font-black">
+                      <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>
+                        تنبيه: بيانات هذا العميل غير مكتملة (
+                        {isMissingCustomerPhone(successResult.phone) && isMissingCustomerName(successResult.customerName)
+                          ? 'بدون رقم جوال واسم'
+                          : isMissingCustomerPhone(successResult.phone)
+                          ? 'بدون رقم جوال'
+                          : 'بدون اسم'}
+                        ) — يمكنك استكمالها الآن:
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {isMissingCustomerPhone(successResult.phone) && (
+                        <input
+                          type="tel"
+                          inputMode="numeric"
+                          dir="ltr"
+                          placeholder="رقم الجوال (05xxxxxxxx)"
+                          value={postScanPhone}
+                          onChange={(e) => setPostScanPhone(normalizeScanDigits(e.target.value))}
+                          className="w-full bg-slate-950 border border-amber-400/40 focus:border-amber-400 rounded-xl px-3 py-2 text-xs font-mono font-bold text-white outline-none text-center"
+                        />
+                      )}
+                      <input
+                        type="text"
+                        placeholder="اسم العميل (مثال: محمد)"
+                        value={postScanName}
+                        onChange={(e) => setPostScanName(e.target.value)}
+                        className={`w-full bg-slate-950 border border-amber-400/40 focus:border-amber-400 rounded-xl px-3 py-2 text-xs font-bold text-white outline-none ${
+                          isMissingCustomerPhone(successResult.phone) ? '' : 'sm:col-span-2'
+                        }`}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={savingPostScanIdentity}
+                      onClick={handleSavePostScanCustomerIdentity}
+                      className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs transition disabled:opacity-50"
+                    >
+                      {savingPostScanIdentity ? 'جاري الحفظ...' : 'حفظ بيانات العميل ✅'}
+                    </button>
+                  </div>
+                )}
+
+                {postScanSaved && (
+                  <div className="text-xs font-bold text-emerald-300 bg-emerald-500/15 border border-emerald-500/30 rounded-xl px-3 py-2">
+                    ✅ تم تحديث وحفظ بيانات العميل ({successResult.customerName || ''} {successResult.phone ? `— ${successResult.phone}` : ''}) في قاعدة البيانات.
+                  </div>
+                )}
               </div>
             )}
 
@@ -3953,6 +4358,7 @@ ${portalUrl}`;
       {activeTab === 'rewards' && (() => {
         const rewardsWalletConfig = WalletPassService.getWalletConfig(store);
         const isStampsRewardsMode = rewardsWalletConfig.loyalty_mode === 'stamps';
+        const cashierLoyaltyCopy = resolveLoyaltyUnit(rewardsWalletConfig.loyalty_mode);
         const stampsTargetCount = rewardsWalletConfig.stamps_target || 6;
         const stampsRewardTitle = rewardsWalletConfig.stamps_reward_title || 'قهوة مجانية من اختيارك ☕';
         const stampsIconChar = rewardsWalletConfig.stamps_icon || '☕';
@@ -4061,7 +4467,7 @@ ${portalUrl}`;
                           <p className="text-xs font-bold text-white truncate">{priv.title}</p>
                           <div className="flex items-center gap-2 mt-0.5">
                             <span className="text-[11px] text-amber-400 font-mono font-bold">
-                              {priv.cost_points || 0} نقطة
+                              {cashierLoyaltyCopy.formatCost(priv.cost_points || 0)}
                             </span>
                             {priv.valid_start_time && priv.valid_end_time && (
                               <span className="text-[10px] text-slate-400 flex items-center gap-0.5">
@@ -4090,7 +4496,7 @@ ${portalUrl}`;
                         }`}
                       >
                         <Camera className="w-3 h-3" />
-                        <span>{isSoldOut ? 'نفد 🚫' : 'حرق بالنقاط 🔥'}</span>
+                        <span>{isSoldOut ? 'نفد 🚫' : cashierLoyaltyCopy.burnButtonLabel}</span>
                       </button>
                     </div>
                   );
@@ -4345,24 +4751,118 @@ ${portalUrl}`;
             </div>
 
             {/* Customer Info Card */}
-            <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 flex items-center justify-between text-xs">
-              <div>
-                <span className="text-slate-400 block text-[10px]">العميل المستفيد:</span>
-                <strong className="text-white text-sm">
-                  {pendingCustomerScan.name || 'عميل المتجر'}
-                </strong>
-              </div>
-              <div className="text-left rtl:text-right">
-                <div className="font-mono text-amber-400 font-bold" dir="ltr">
-                  {pendingCustomerScan.phone}
+            {(() => {
+              const missingScanPhone = isMissingCustomerPhone(pendingCustomerScan.phone);
+              const missingScanName = isMissingCustomerName(pendingCustomerScan.name);
+              const hasIncompleteIdentity = missingScanPhone || missingScanName;
+              return (
+                <div className="space-y-3">
+                  <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 flex items-center justify-between text-xs">
+                    <div>
+                      <span className="text-slate-400 block text-[10px]">العميل المستفيد:</span>
+                      <div className="flex items-center gap-2">
+                        <strong className={`text-sm ${missingScanName ? 'text-amber-300' : 'text-white'}`}>
+                          {missingScanName ? 'عميل غير مسمى' : pendingCustomerScan.name}
+                        </strong>
+                        <button
+                          type="button"
+                          onClick={() => setIsEditingScanIdentity((prev) => !prev)}
+                          className="text-[10px] font-bold text-amber-400 hover:text-amber-300 flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-500/10 border border-amber-500/30"
+                        >
+                          <Edit3 className="w-3 h-3" />
+                          <span>{isEditingScanIdentity ? 'إخفاء' : 'تعديل البيانات'}</span>
+                        </button>
+                      </div>
+                    </div>
+                    <div className="text-left rtl:text-right">
+                      <div className={`font-mono font-bold ${missingScanPhone ? 'text-rose-400' : 'text-amber-400'}`} dir="ltr">
+                        {missingScanPhone ? 'بدون رقم جوال' : pendingCustomerScan.phone}
+                      </div>
+                      <span className="text-[10px] text-emerald-400 font-bold block mt-0.5">
+                        {isStampsMode
+                          ? `الأختام الحالية: ${displayStampsProgress} من ${stampsTarget} ${stampsIcon}`
+                          : `الرصيد الحالي: ${custRawBalance} نقطة`}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* ⚠️ تنبيه وحقول إدخال رقم جوال واسم العميل عند ظهوره ناقصاً بعد المسح */}
+                  {(hasIncompleteIdentity || isEditingScanIdentity) && (
+                    <div className={`p-3.5 rounded-2xl border space-y-2.5 text-xs ${
+                      missingScanPhone
+                        ? 'bg-rose-500/10 border-rose-500/50'
+                        : hasIncompleteIdentity
+                        ? 'bg-amber-500/10 border-amber-500/50'
+                        : 'bg-slate-950 border-slate-800'
+                    }`}>
+                      <div className="flex items-center gap-2 font-black text-amber-300">
+                        <AlertTriangle className={`w-4 h-4 shrink-0 ${missingScanPhone ? 'text-rose-400' : 'text-amber-400'}`} />
+                        <span>
+                          {hasIncompleteIdentity
+                            ? `تنبيه: العميل مسجّل ${
+                                missingScanPhone && missingScanName
+                                  ? 'بدون رقم جوال وبدون اسم'
+                                  : missingScanPhone
+                                  ? 'بدون رقم جوال'
+                                  : 'بدون اسم'
+                              } — يمكنك إدخالها الآن`
+                            : 'تحديث بيانات العميل'}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-bold text-slate-300 block">
+                            رقم جوال العميل {missingScanPhone ? '(مطلوب)' : ''}:
+                          </label>
+                          <input
+                            type="tel"
+                            inputMode="numeric"
+                            dir="ltr"
+                            placeholder="05xxxxxxxx"
+                            value={scanEditPhone}
+                            onChange={(e) => setScanEditPhone(normalizeScanDigits(e.target.value))}
+                            className="w-full bg-slate-950 border border-slate-700 focus:border-amber-400 rounded-xl px-3 py-2 text-xs font-mono font-bold text-white outline-none text-center"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-bold text-slate-300 block">
+                            اسم العميل:
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="مثال: أحمد، نورة..."
+                            value={scanEditName}
+                            onChange={(e) => setScanEditName(e.target.value)}
+                            className="w-full bg-slate-950 border border-slate-700 focus:border-amber-400 rounded-xl px-3 py-2 text-xs font-bold text-white outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          disabled={savingScanIdentity}
+                          onClick={handleSaveScanCustomerIdentity}
+                          className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs transition disabled:opacity-50"
+                        >
+                          {savingScanIdentity ? 'جاري الحفظ...' : 'حفظ بيانات العميل ✅'}
+                        </button>
+                        {scanIdentityNotice && (
+                          <span className="text-[11px] font-bold text-emerald-400">{scanIdentityNotice}</span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {scanIdentityNotice && !hasIncompleteIdentity && !isEditingScanIdentity && (
+                    <div className="px-3 py-2 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs font-bold">
+                      {scanIdentityNotice}
+                    </div>
+                  )}
                 </div>
-                <span className="text-[10px] text-emerald-400 font-bold block mt-0.5">
-                  {isStampsMode
-                    ? `الأختام الحالية: ${displayStampsProgress} من ${stampsTarget} ${stampsIcon}`
-                    : `الرصيد الحالي: ${custRawBalance} نقطة`}
-                </span>
-              </div>
-            </div>
+              );
+            })()}
 
             {isStampsMode ? (
               /* =========================================================
@@ -4414,13 +4914,15 @@ ${portalUrl}`;
                       type="button"
                       disabled={loading}
                       onClick={async () => {
+                        const readyPhone = await ensurePendingScanIdentityReady();
+                        if (!readyPhone) return;
                         const effectiveStaff = activeStaff || authenticatedCashier;
                         setLoading(true);
                         setErrorMessage(null);
                         try {
                           const res = await LoyaltyService.processRedeem(
                             store.id,
-                            pendingCustomerScan.phone,
+                            readyPhone,
                             stampsTarget,
                             stampsRewardTitle,
                             pendingCustomerScan.qrTokenObj,
@@ -4434,10 +4936,15 @@ ${portalUrl}`;
                           setIsAmountModalOpen(false);
                           setPendingCustomerScan(null);
                           setManualInput('');
+                          setPostScanPhone(isMissingCustomerPhone(readyPhone) ? '' : readyPhone);
+                          setPostScanName(isMissingCustomerName(res.customer.name) ? '' : (res.customer.name || ''));
+                          setPostScanSaved(false);
                           setSuccessResult({
                             message: `🎁 تم صرف هدية البطاقة المكتملة (${stampsRewardTitle}) وتصفير ${stampsTarget} أختام بنجاح!`,
                             points: stampsTarget,
-                            phone: pendingCustomerScan.phone,
+                            customerId: res.customer.id,
+                            customerName: res.customer.name || '',
+                            phone: readyPhone,
                             tier: 'بطاقة أختام ☕',
                             balance: res.customer.wallet_balance,
                             type: 'REDEEM',
@@ -4446,7 +4953,7 @@ ${portalUrl}`;
                           LoyaltyEvents.emit({
                             type: 'REWARD_REDEEMED',
                             storeId: store.id,
-                            phone: pendingCustomerScan.phone,
+                            phone: readyPhone,
                             points: stampsTarget,
                             newBalance: res.customer.wallet_balance,
                             newLifetimeXP: res.customer.lifetime_xp,
@@ -4509,13 +5016,15 @@ ${portalUrl}`;
                   type="button"
                   disabled={loading}
                   onClick={async () => {
+                    const readyPhone = await ensurePendingScanIdentityReady();
+                    if (!readyPhone) return;
                     const effectiveStaff = activeStaff || authenticatedCashier;
                     setLoading(true);
                     setErrorMessage(null);
                     try {
                       const res = await LoyaltyService.addCustomerStamps(
                         store.id,
-                        pendingCustomerScan.phone,
+                        readyPhone,
                         stampCountToAdd,
                         `إضافة ${stampCountToAdd === 1 ? 'ختم زيارة' : `${stampCountToAdd} أختام`} بواسطة: ${effectiveStaff?.name || 'الكاشير'}`,
                         pendingCustomerScan.qrTokenObj,
@@ -4531,12 +5040,17 @@ ${portalUrl}`;
                       setManualInput('');
                       const newBal = res.customer.wallet_balance;
                       const isNowComplete = newBal >= stampsTarget && newBal % stampsTarget === 0;
+                      setPostScanPhone(isMissingCustomerPhone(readyPhone) ? '' : readyPhone);
+                      setPostScanName(isMissingCustomerName(res.customer.name) ? '' : (res.customer.name || ''));
+                      setPostScanSaved(false);
                       setSuccessResult({
                         message: isNowComplete
                           ? `🎉 اكتملت بطاقة أختام العميل (${stampsTarget} من ${stampsTarget} ${stampsIcon})! يستحق الآن: ${stampsRewardTitle}`
                           : `تم بنجاح إضافة ${res.stampsAdded === 1 ? `ختم زيارة (+1 ${stampsIcon})` : `+${res.stampsAdded} أختام ${stampsIcon}`} لبطاقة العميل!`,
                         points: res.stampsAdded,
-                        phone: pendingCustomerScan.phone,
+                        customerId: res.customer.id,
+                        customerName: res.customer.name || '',
+                        phone: readyPhone,
                         tier: 'بطاقة أختام ☕',
                         balance: newBal,
                         type: 'PURCHASE',
@@ -5222,6 +5736,39 @@ ${portalUrl}`;
           </div>
         </div>
       )}
+
+      {/* 🎫 Customer Loyalty Card QR Stand & Poster Modal */}
+      <LoyaltyQrPosterModal
+        isOpen={isLoyaltyQrModalOpen}
+        onClose={() => setIsLoyaltyQrModalOpen(false)}
+        store={store}
+        walletConfig={cashierWalletConfig}
+        customerUrl={
+          store.custom_domain
+            ? `https://${store.custom_domain.replace(/^https?:\/\//, '').replace(/\/$/, '')}/`
+            : `${typeof window !== 'undefined' ? window.location.origin : ''}/${store.slug}`
+        }
+      />
+
+      {/* 🛡️ Digital Warranty Issuance & Verification Modals (Only when merchant enabled Warranties) */}
+      {isWarrantyEnabled && (
+        <IssueWarrantyModal
+          isOpen={isIssueWarrantyOpen}
+          onClose={() => setIsIssueWarrantyOpen(false)}
+          store={store}
+          walletConfig={cashierWalletConfig}
+          staffName={activeStaff?.name || authenticatedCashier?.name || 'كاشير الفرع'}
+          prefillPhone={customer?.phone || undefined}
+          prefillName={customer?.name || undefined}
+        />
+      )}
+
+      <WarrantyVerifyModal
+        warranty={verifyingWarranty}
+        onClose={() => setVerifyingWarranty(null)}
+        store={store}
+        staffName={activeStaff?.name || authenticatedCashier?.name || 'كاشير الفرع'}
+      />
 
       {/* 💵 MODAL: DRIVER CUSTODY HANDOVER & CASHIER SIGN-OFF (استلام وتصفير عهدة الكابتن) */}
       {driverSettlementModal && (() => {

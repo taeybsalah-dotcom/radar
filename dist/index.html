@@ -15,15 +15,57 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
     
-    <!-- ⚡ Instant Zero-Flicker Branding Hydration Script (Runs before HTML paints) -->
+    <!-- ⚡ Instant Zero-Flicker Branding & Manifest Hydration Script (Runs before HTML paints) -->
     <script>
       (function() {
         try {
-          var cached = localStorage.getItem('radar_cached_tenant_branding');
-          if (cached) {
+          var RESERVED = {
+            '': 1, 'join': 1, 'admin': 1, 'login': 1, 'logout': 1, 'clean': 1, 'api': 1, 'assets': 1,
+            'sounds': 1, 'partner': 1, 'merchant': 1, 'cashier': 1, 'kds': 1, 'kitchen': 1, 'driver': 1,
+            'dashboard': 1, 'app': 1, 'super-admin': 1, 'superadmin': 1, 'pos': 1, 'scan': 1, 'scanner': 1,
+            'track': 1, 'onboarding': 1, 'owner': 1, 'store': 1, 'store-admin': 1, 't': 1
+          };
+          var params = new URLSearchParams(window.location.search);
+          var urlTenant = (params.get('tenant') || '').trim().toLowerCase();
+          var urlStore = (params.get('store') || '').trim().toLowerCase();
+          var urlPortal = (params.get('portal') || '').trim().toLowerCase();
+          var segs = window.location.pathname.toLowerCase().split('/').filter(Boolean);
+
+          if (segs[0] === 't' && segs[1]) {
+            urlTenant = decodeURIComponent(segs[1]);
+            if (!urlPortal && segs[2]) urlPortal = segs[2];
+          } else if (!urlStore && segs.length >= 2 && !RESERVED[segs[0]] && ['cashier', 'pos', 'scan', 'scanner', 'loyalty', 'admin', 'merchant', 'store', 'kds', 'kitchen', 'driver'].indexOf(segs[1]) !== -1) {
+            urlStore = decodeURIComponent(segs[0]);
+            if (!urlPortal) urlPortal = segs[1];
+          } else if (!urlStore && segs.length >= 2 && ['app', 'cashier', 'pos', 'scan', 'scanner', 'admin', 'kds', 'driver'].indexOf(segs[0]) !== -1) {
+            urlStore = decodeURIComponent(segs[1]);
+            if (!urlPortal) urlPortal = segs[0] === 'app' ? 'customer' : segs[0];
+          } else if (!urlStore && segs.length === 1 && !RESERVED[segs[0]] && segs[0].indexOf('.') === -1) {
+            urlStore = decodeURIComponent(segs[0]);
+            if (!urlPortal) urlPortal = 'customer';
+          }
+
+          var manifestEl = document.getElementById('app-manifest');
+          if (manifestEl && manifestEl.getAttribute('href') === '/api/manifest') {
+            var mParams = new URLSearchParams();
+            if (urlPortal) mParams.set('portal', urlPortal);
+            if (urlStore) mParams.set('store', urlStore);
+            if (urlTenant) mParams.set('tenant', urlTenant);
+            mParams.set('start_url', window.location.pathname + window.location.search);
+            manifestEl.href = '/api/manifest?' + mParams.toString();
+          }
+
+          var targetHost = urlTenant || sessionStorage.getItem('radar_active_tenant_override') || window.location.hostname.toLowerCase();
+          var cleanHost = targetHost.replace(/[^a-z0-9]/g, '_');
+          window.__RADAR_IS_STORE_ROUTE__ = Boolean(urlStore);
+          window.__RADAR_CLEAN_TENANT_HOST__ = cleanHost;
+          var cached = localStorage.getItem('radar_cached_tenant_branding_' + cleanHost) || localStorage.getItem('radar_cached_tenant_branding');
+          if (cached && !urlStore) {
             var b = JSON.parse(cached);
             if (b.brand_name) {
               document.title = b.brand_name;
+              var appleTitle = document.querySelector('meta[name="apple-mobile-web-app-title"]');
+              if (appleTitle) appleTitle.setAttribute('content', b.brand_name);
             }
             if (b.favicon_url || b.logo_url) {
               var fav = document.getElementById('app-favicon');
@@ -84,8 +126,8 @@
         });
       }
     </script>
-    <script type="module" crossorigin src="/assets/index-BtafnwSB.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-Z_PY_9Bf.css">
+    <script type="module" crossorigin src="/assets/index-DZ_wUU5u.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-DA_ypyPq.css">
   </head>
   <body class="bg-[#0B0F17] text-slate-100 font-sans min-h-screen antialiased selection:bg-amber-500 selection:text-black">
     <div id="root">
@@ -106,22 +148,64 @@
         </div>
       </div>
       <script>
-        // ⚡ Neutral Instant Hydration from Cached Tenant Branding
+        // ⚡ Isolated Instant Hydration (Stores use Edge SSR Meta; Tenants use Host-Scoped Cache + Edge SSR)
         (function() {
           try {
-            var raw = localStorage.getItem('radar_cached_tenant_branding');
+            var isStoreRoute = Boolean(window.__RADAR_IS_STORE_ROUTE__);
+            var titleEl = document.getElementById('preloader-title');
+            var subEl = document.getElementById('preloader-subtitle');
+            var logoContainer = document.getElementById('preloader-logo-container');
+            var edgeIconEl = document.querySelector('link[rel="apple-touch-icon"]');
+            var edgeIconHref = edgeIconEl ? edgeIconEl.getAttribute('href') : '';
+            var themeMetaEl = document.querySelector('meta[name="theme-color"]');
+            var edgeTheme = themeMetaEl ? themeMetaEl.getAttribute('content') : '';
+
+            var renderLogoImg = function(src, altText, bgColor) {
+              if (!logoContainer || !src) return;
+              logoContainer.style.background = bgColor || '#0F172A';
+              logoContainer.innerHTML = '';
+              var img = document.createElement('img');
+              img.src = src;
+              img.alt = altText || '';
+              img.style.cssText = 'width:100%;height:100%;object-fit:cover;border-radius:22px;';
+              img.onerror = function() {
+                this.onerror = null;
+                logoContainer.textContent = '⚡';
+              };
+              logoContainer.appendChild(img);
+            };
+
+            if (isStoreRoute) {
+              if (titleEl && document.title) {
+                titleEl.textContent = document.title;
+              }
+              if (subEl) {
+                subEl.textContent = 'جاري تحميل البوابة...';
+              }
+              if (edgeIconHref) {
+                renderLogoImg(edgeIconHref, document.title || '', edgeTheme || '#0F172A');
+              }
+              return;
+            }
+
+            var cleanHost = window.__RADAR_CLEAN_TENANT_HOST__ || '';
+            var raw = (cleanHost && localStorage.getItem('radar_cached_tenant_branding_' + cleanHost))
+              || localStorage.getItem('radar_cached_tenant_branding');
+
             if (raw) {
               var b = JSON.parse(raw);
-              if (b.brand_name) {
-                var titleEl = document.getElementById('preloader-title');
-                if (titleEl) titleEl.textContent = b.brand_name;
+              if (b.brand_name && titleEl) {
+                titleEl.textContent = b.brand_name;
               }
               if (b.logo_url) {
-                var logoContainer = document.getElementById('preloader-logo-container');
-                if (logoContainer) {
-                  logoContainer.style.background = b.primary_color_hex || '#0F172A';
-                  logoContainer.innerHTML = '<img src="' + b.logo_url + '" alt="' + (b.brand_name || '') + '" style="width:100%;height:100%;object-fit:cover;border-radius:22px;" onerror="this.onerror=null;this.parentElement.textContent=\'⚡\';" />';
-                }
+                renderLogoImg(b.logo_url, b.brand_name || '', b.primary_color_hex || edgeTheme || '#0F172A');
+              }
+            } else {
+              if (titleEl && document.title) {
+                titleEl.textContent = document.title;
+              }
+              if (edgeIconHref) {
+                renderLogoImg(edgeIconHref, document.title || '', edgeTheme || '#0F172A');
               }
             }
           } catch(e) {}

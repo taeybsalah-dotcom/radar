@@ -75,6 +75,7 @@ import {
   INITIAL_BOOKINGS,
 } from './demoData';
 import { LoyaltyEvents } from './events';
+import { buildSafeWhatsAppUrl, resolveLoyaltyUnit } from './loyaltyCopy';
 import { isDemoStoreSlug, isDemoStore } from './slugUtils';
 import {
   DEMO_STORE_ID,
@@ -429,6 +430,21 @@ export function normalizePhone(rawPhone?: string | null): string {
 // خدمات النظام الموحدة (Unified Service Layer)
 // ==============================================================================
 
+export function getTenantStoreCodePrefix(tenantId?: string | null): string {
+  const clean = String(tenantId || 'radar').trim().toLowerCase();
+  if (clean === 'radar') return 'RD';
+  if (clean === 'sadeem') return 'SD';
+  const alpha = clean.replace(/[^a-z]/g, '').toUpperCase();
+  if (alpha.length >= 2) {
+    const p2 = alpha.substring(0, 2);
+    if ((p2 === 'RD' || p2 === 'SD') && alpha.length >= 3) {
+      return alpha.substring(0, 3);
+    }
+    return p2;
+  }
+  return 'ST';
+}
+
 export function normalizeStore(s: any): Store {
   if (!s || typeof s !== 'object') return s;
   let slider_images: StoreBanner[] = [];
@@ -606,7 +622,7 @@ export function normalizeStore(s: any): Store {
     ? 'جاري التأسيس'
     : 'تم التأسيس';
 
-  const storeCode = s.store_code || (s.id && isUUID(s.id) ? `RD-${s.id.replace(/-/g, '').substring(0, 4).toUpperCase()}` : undefined);
+  const storeCode = s.store_code || (s.id && isUUID(s.id) ? `${getTenantStoreCodePrefix(s.tenant_id)}-${s.id.replace(/-/g, '').substring(0, 4).toUpperCase()}` : undefined);
 
   const rawFulfill = s.fulfillment_settings ?? localExistingStore?.fulfillment_settings;
   let parsedFulfill: any = rawFulfill;
@@ -632,123 +648,153 @@ export function normalizeStore(s: any): Store {
     return defaultVal;
   };
 
+  const activeTenantCfg = getActiveTenantConfig();
+  const tenantAllowed = activeTenantCfg?.allowedModules || {
+    loyalty: true,
+    pos: true,
+    orders: true,
+    bookings: true,
+    kds: true,
+    drivers: true,
+    inventory: true,
+  };
+  const tenantMode = activeTenantCfg?.operatingMode || 'full';
+
   const effectiveBusinessType =
-    s.business_type ||
-    parsedFulfill?.business_type ||
-    localExistingStore?.business_type ||
-    undefined;
+    tenantMode === 'loyalty_only'
+      ? 'retail_loyalty'
+      : s.business_type ||
+        parsedFulfill?.business_type ||
+        localExistingStore?.business_type ||
+        undefined;
 
-  const isLoyaltyOnlyPreset = effectiveBusinessType === 'retail_loyalty';
+  const isLoyaltyOnlyPreset = effectiveBusinessType === 'retail_loyalty' || tenantMode === 'loyalty_only';
 
-  const resolvedOwnerOrders = isLoyaltyOnlyPreset
+  const resolvedOwnerOrders =
+    !tenantAllowed.orders || isLoyaltyOnlyPreset
+      ? false
+      : resolveModuleFlag(
+          s.owner_enable_orders,
+          parsedFulfill?.owner_enable_orders,
+          localExistingStore?.owner_enable_orders,
+          true
+        );
+  const resolvedOwnerBookings =
+    !tenantAllowed.bookings || isLoyaltyOnlyPreset
+      ? false
+      : resolveModuleFlag(
+          s.owner_enable_bookings,
+          parsedFulfill?.owner_enable_bookings,
+          localExistingStore?.owner_enable_bookings,
+          true
+        );
+  const resolvedOwnerLoyalty = !tenantAllowed.loyalty
     ? false
     : resolveModuleFlag(
-        s.owner_enable_orders,
-        parsedFulfill?.owner_enable_orders,
-        localExistingStore?.owner_enable_orders,
+        s.owner_enable_loyalty,
+        parsedFulfill?.owner_enable_loyalty,
+        localExistingStore?.owner_enable_loyalty,
         true
       );
-  const resolvedOwnerBookings = isLoyaltyOnlyPreset
-    ? false
-    : resolveModuleFlag(
-        s.owner_enable_bookings,
-        parsedFulfill?.owner_enable_bookings,
-        localExistingStore?.owner_enable_bookings,
-        true
-      );
-  const resolvedOwnerLoyalty = resolveModuleFlag(
-    s.owner_enable_loyalty,
-    parsedFulfill?.owner_enable_loyalty,
-    localExistingStore?.owner_enable_loyalty,
-    true
-  );
-  const resolvedOwnerPos = isLoyaltyOnlyPreset
-    ? false
-    : resolveModuleFlag(
-        s.owner_enable_pos,
-        parsedFulfill?.owner_enable_pos,
-        localExistingStore?.owner_enable_pos,
-        true
-      );
-  const resolvedOwnerKds = isLoyaltyOnlyPreset
-    ? false
-    : resolveModuleFlag(
-        s.owner_enable_kds,
-        parsedFulfill?.owner_enable_kds,
-        localExistingStore?.owner_enable_kds,
-        true
-      );
-  const resolvedOwnerDrivers = isLoyaltyOnlyPreset
-    ? false
-    : resolveModuleFlag(
-        s.owner_enable_drivers,
-        parsedFulfill?.owner_enable_drivers,
-        localExistingStore?.owner_enable_drivers,
-        true
-      );
-  const resolvedOwnerInventory = isLoyaltyOnlyPreset
-    ? false
-    : resolveModuleFlag(
-        s.owner_enable_inventory,
-        parsedFulfill?.owner_enable_inventory,
-        localExistingStore?.owner_enable_inventory,
-        true
-      );
+  const resolvedOwnerPos =
+    !tenantAllowed.pos || isLoyaltyOnlyPreset
+      ? false
+      : resolveModuleFlag(
+          s.owner_enable_pos,
+          parsedFulfill?.owner_enable_pos,
+          localExistingStore?.owner_enable_pos,
+          true
+        );
+  const resolvedOwnerKds =
+    !tenantAllowed.kds || isLoyaltyOnlyPreset
+      ? false
+      : resolveModuleFlag(
+          s.owner_enable_kds,
+          parsedFulfill?.owner_enable_kds,
+          localExistingStore?.owner_enable_kds,
+          true
+        );
+  const resolvedOwnerDrivers =
+    !tenantAllowed.drivers || isLoyaltyOnlyPreset
+      ? false
+      : resolveModuleFlag(
+          s.owner_enable_drivers,
+          parsedFulfill?.owner_enable_drivers,
+          localExistingStore?.owner_enable_drivers,
+          true
+        );
+  const resolvedOwnerInventory =
+    !tenantAllowed.inventory || isLoyaltyOnlyPreset
+      ? false
+      : resolveModuleFlag(
+          s.owner_enable_inventory,
+          parsedFulfill?.owner_enable_inventory,
+          localExistingStore?.owner_enable_inventory,
+          true
+        );
 
-  const resolvedEnableOrders = isLoyaltyOnlyPreset
+  const resolvedEnableOrders =
+    !tenantAllowed.orders || isLoyaltyOnlyPreset
+      ? false
+      : resolveModuleFlag(
+          s.enable_orders,
+          parsedFulfill?.enable_orders,
+          localExistingStore?.enable_orders,
+          resolvedOwnerOrders
+        );
+  const resolvedEnableBookings =
+    !tenantAllowed.bookings || isLoyaltyOnlyPreset
+      ? false
+      : resolveModuleFlag(
+          s.enable_bookings,
+          parsedFulfill?.enable_bookings,
+          localExistingStore?.enable_bookings,
+          resolvedOwnerBookings
+        );
+  const resolvedEnableLoyalty = !tenantAllowed.loyalty
     ? false
     : resolveModuleFlag(
-        s.enable_orders,
-        parsedFulfill?.enable_orders,
-        localExistingStore?.enable_orders,
-        resolvedOwnerOrders
+        s.enable_loyalty,
+        parsedFulfill?.enable_loyalty,
+        localExistingStore?.enable_loyalty,
+        resolvedOwnerLoyalty
       );
-  const resolvedEnableBookings = isLoyaltyOnlyPreset
-    ? false
-    : resolveModuleFlag(
-        s.enable_bookings,
-        parsedFulfill?.enable_bookings,
-        localExistingStore?.enable_bookings,
-        resolvedOwnerBookings
-      );
-  const resolvedEnableLoyalty = resolveModuleFlag(
-    s.enable_loyalty,
-    parsedFulfill?.enable_loyalty,
-    localExistingStore?.enable_loyalty,
-    resolvedOwnerLoyalty
-  );
-  const resolvedEnablePos = isLoyaltyOnlyPreset
-    ? false
-    : resolveModuleFlag(
-        s.enable_pos,
-        parsedFulfill?.enable_pos,
-        localExistingStore?.enable_pos,
-        resolvedOwnerPos
-      );
-  const resolvedEnableKds = isLoyaltyOnlyPreset
-    ? false
-    : resolveModuleFlag(
-        s.enable_kds,
-        parsedFulfill?.enable_kds,
-        localExistingStore?.enable_kds,
-        resolvedOwnerKds
-      );
-  const resolvedEnableDrivers = isLoyaltyOnlyPreset
-    ? false
-    : resolveModuleFlag(
-        s.enable_drivers,
-        parsedFulfill?.enable_drivers,
-        localExistingStore?.enable_drivers,
-        resolvedOwnerDrivers
-      );
-  const resolvedEnableInventory = isLoyaltyOnlyPreset
-    ? false
-    : resolveModuleFlag(
-        s.enable_inventory,
-        parsedFulfill?.enable_inventory,
-        localExistingStore?.enable_inventory,
-        resolvedOwnerInventory
-      );
+  const resolvedEnablePos =
+    !tenantAllowed.pos || isLoyaltyOnlyPreset
+      ? false
+      : resolveModuleFlag(
+          s.enable_pos,
+          parsedFulfill?.enable_pos,
+          localExistingStore?.enable_pos,
+          resolvedOwnerPos
+        );
+  const resolvedEnableKds =
+    !tenantAllowed.kds || isLoyaltyOnlyPreset
+      ? false
+      : resolveModuleFlag(
+          s.enable_kds,
+          parsedFulfill?.enable_kds,
+          localExistingStore?.enable_kds,
+          resolvedOwnerKds
+        );
+  const resolvedEnableDrivers =
+    !tenantAllowed.drivers || isLoyaltyOnlyPreset
+      ? false
+      : resolveModuleFlag(
+          s.enable_drivers,
+          parsedFulfill?.enable_drivers,
+          localExistingStore?.enable_drivers,
+          resolvedOwnerDrivers
+        );
+  const resolvedEnableInventory =
+    !tenantAllowed.inventory || isLoyaltyOnlyPreset
+      ? false
+      : resolveModuleFlag(
+          s.enable_inventory,
+          parsedFulfill?.enable_inventory,
+          localExistingStore?.enable_inventory,
+          resolvedOwnerInventory
+        );
   const resolvedPosWhatsappReceipt = resolveModuleFlag(
     s.enable_pos_whatsapp_receipt,
     parsedFulfill?.enable_pos_whatsapp_receipt,
@@ -1022,7 +1068,7 @@ try {
 // polling queries and fetched once per hour per client via attachStoreAssets().
 // ==============================================================================
 const STORE_SAFE_COLS =
-  'id, slug, name, store_code, logo_url, slider_images, primary_color, secondary_color, points_per_riyal, subscription_active, status, subscription_status, lifecycle_stage, setup_fee_paid, manager_name, manager_contact, custom_domain, welcome_gift_type, welcome_points, welcome_offer_title, telegram_chat_id, telegram_notifications_enabled, trial_start_date, trial_end_date, subscription_plan_id, subscription_plan, plan_code, renewal_amount, subscription_start_date, subscription_end_date, enable_orders, enable_bookings, enable_loyalty, owner_enable_orders, owner_enable_bookings, owner_enable_loyalty, fulfillment_settings, created_at, updated_at';
+  'id, slug, name, store_code, logo_url, slider_images, primary_color, secondary_color, points_per_riyal, subscription_active, status, subscription_status, lifecycle_stage, setup_fee_paid, partner_id, referral_code, manager_name, manager_contact, custom_domain, welcome_gift_type, welcome_points, welcome_offer_title, telegram_chat_id, telegram_notifications_enabled, trial_start_date, trial_end_date, subscription_plan_id, subscription_plan, plan_code, renewal_amount, subscription_start_date, subscription_end_date, enable_orders, enable_bookings, enable_loyalty, owner_enable_orders, owner_enable_bookings, owner_enable_loyalty, fulfillment_settings, created_at, updated_at';
 const STORE_FULL_COLS = STORE_SAFE_COLS;
 const CUSTOMER_SAFE_COLS = 'id, store_id, phone, name, lifetime_xp, wallet_balance, last_visit_date, created_at, updated_at';
 const CUSTOMER_FULL_COLS = 'id, store_id, phone, name, lifetime_xp, wallet_balance, last_visit_date, created_at, updated_at, special_date, special_date_type, is_active, visits_count';
@@ -1102,7 +1148,7 @@ const STAFF_COLS = 'id, store_id, branch_id, assigned_branch_ids, user_id, name,
 const TIER_COLS = 'id, store_id, tier_name, required_xp, badge_color, created_at, updated_at';
 const PRIVILEGE_COLS = 'id, store_id, required_tier_id, title, description, image_url, cost_points, quantity_limit, per_customer_limit, redeemed_count, valid_start_time, valid_end_time, is_active, is_hidden, created_at';
 const LEDGER_COLS = 'id, transaction_id, invoice_id, store_id, affiliate_id, payment_id, transaction_type, gross_amount, vat_amount, gateway_fee, affiliate_commission, net_platform_amount, status, reversal_of, refund_of, created_by, metadata, effective_at, created_at';
-const LEAD_COLS = 'id, store_name, manager_name, phone, normalized_phone, city, business_type, attribution_source, referral_code, affiliate_id, status, conversion_started_at, conversion_error, converted_store_id, notes, created_at, updated_at';
+const LEAD_COLS = 'id, store_name, manager_name, phone, normalized_phone, city, business_type, requested_mode, attribution_source, referral_code, affiliate_id, status, conversion_started_at, conversion_error, converted_store_id, notes, created_at, updated_at';
 const PLAN_COLS = 'id, code, name, description, amount, currency, billing_interval, trial_days, active, provider_price_id, metadata, monthly_amount, yearly_amount, extra_branch_price, extra_branch_yearly_price, tier_level, badge_text, cumulative_note, features_list, created_at, updated_at';
 const walletCols = (s: any) => probeCols(s, 'store_wallets', WALLET_COLS, '*');
 const staffCols = (s: any) => probeCols(s, 'store_staff', STAFF_COLS, '*');
@@ -1225,6 +1271,55 @@ async function sendTelegramNotification(
   }
 }
 
+function triggerWalletPassUpdates(
+  storeId: string,
+  customerId?: string | null,
+  phone?: string | null,
+  meta?: {
+    delta?: number;
+    actionType?: 'earn' | 'redeem' | 'coupon' | 'update' | 'custom_message';
+    customHeader?: string;
+    customBody?: string;
+    broadcast?: boolean;
+  }
+): void {
+  if (typeof window === 'undefined' || !storeId || !isUUID(storeId)) return;
+  const payload = JSON.stringify({
+    store_id: storeId,
+    customer_id: isUUID(customerId) ? customerId : null,
+    phone: phone || null,
+    ...(meta?.delta !== undefined ? { delta: meta.delta } : {}),
+    ...(meta?.actionType ? { action_type: meta.actionType } : {}),
+    ...(meta?.customHeader ? { custom_header: meta.customHeader } : {}),
+    ...(meta?.customBody ? { custom_body: meta.customBody } : {}),
+    ...(meta?.broadcast ? { broadcast: true } : {}),
+  });
+  try {
+    fetch('/api/wallet/apple-push', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+      keepalive: true,
+    }).catch(() => {});
+  } catch {}
+  try {
+    fetch('/api/wallet/google-push', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+      keepalive: true,
+    }).catch(() => {});
+  } catch {}
+}
+
+function triggerAppleWalletPush(
+  storeId: string,
+  customerId?: string | null,
+  phone?: string | null
+): void {
+  triggerWalletPassUpdates(storeId, customerId, phone, { actionType: 'earn' });
+}
+
 export const LoyaltyService = {
   // 1. جلب جميع المتاجر (من Supabase مباشرة Server-First)
   async getAllStores(forceFresh: boolean = true): Promise<Store[]> {
@@ -1331,7 +1426,7 @@ export const LoyaltyService = {
       const { data, error } = await supabase.rpc('verify_super_admin_session');
       if (!error && data && data.is_super_admin) {
         const assignedTenantId = (data as any).tenant_id || (session.user.app_metadata as any)?.tenant_id;
-        if (data.role === 'tenant_admin' && assignedTenantId && getActiveTenantConfig().tenantId !== assignedTenantId) {
+        if (data.role === 'tenant_admin' && assignedTenantId) {
           try {
             const { data: tenantData } = await (supabase as any).rpc('get_active_tenant_by_domain', {
               p_host: assignedTenantId,
@@ -2497,8 +2592,13 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     }
 
     let lastDbError: any = null;
+    const rawTrialDays = payload.trial_days !== undefined ? Number(payload.trial_days) : 7;
+    if (!Number.isInteger(rawTrialDays) || rawTrialDays < 0 || rawTrialDays > 30) {
+      throw new Error('مدة التجربة المجانية يجب أن تكون عدداً صحيحاً بين 0 و 30 يوماً');
+    }
+    const trialDays = rawTrialDays;
     const nowIso = new Date().toISOString();
-    const trialEndIso = new Date(Date.now() + 14 * 86400000).toISOString();
+    const trialEndIso = new Date(Date.now() + trialDays * 86400000).toISOString();
 
     try {
       const activeTenant = getActiveTenantConfig();
@@ -2516,12 +2616,25 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
         p_manager_pin: payload.manager_pin || '9999',
         p_tenant_id: targetTenantId,
         p_custom_domain: payload.custom_domain ? payload.custom_domain.replace(/^https?:\/\//, '').replace(/\/$/, '') : null,
+        p_trial_days: trialDays,
+        p_partner_id: payload.partner_id || null,
+        p_referral_code: payload.referral_code || null,
       });
 
       if (!error && data && (data as any).success) {
         createdStore = (data as any).store as unknown as Store;
         createdManager = (data as any).manager as unknown as StoreStaff;
       } else {
+        const rpcErrCode = String((error as any)?.code || '');
+        const rpcErrMsg = String((error as any)?.message || '');
+        if (
+          rpcErrCode === '23505' ||
+          rpcErrCode === '22023' ||
+          /DUPLICATE_STORE_PHONE|INVALID_STORE_PHONE|SLUG_TAKEN|مسجل بالفعل/i.test(rpcErrMsg)
+        ) {
+          throw new Error(rpcErrMsg.replace(/^(DUPLICATE_STORE_PHONE|INVALID_STORE_PHONE|SLUG_TAKEN):\s*/i, ''));
+        }
+
         lastDbError = error;
         console.error('RPC create_store_concierge_onboarding failed, trying direct table insert:', error);
         const { data: storeData, error: sErr } = await (supabase as any)
@@ -2538,16 +2651,31 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
               points_per_riyal: payload.points_per_riyal || 1.0,
               manager_name: payload.manager_name.trim(),
               manager_contact: payload.manager_contact.trim(),
-              subscription_active: true,
+              partner_id: payload.partner_id || null,
+              referral_code: payload.referral_code || null,
+              subscription_active: trialDays > 0,
               status: 'trial',
               subscription_status: 'trial',
               setup_fee_paid: false,
+              trial_start_date: nowIso,
+              trial_end_date: trialEndIso,
+              subscription_end_date: trialEndIso,
+              lifecycle_stage: trialDays === 0 ? 'بانتظار التفعيل' : 'تم التأسيس',
             },
           ])
           .select(await storeCols(supabase))
           .single();
 
         if (sErr || !storeData) {
+          const sErrCode = String((sErr as any)?.code || '');
+          const sErrMsg = String((sErr as any)?.message || '');
+          if (
+            sErrCode === '23505' ||
+            sErrCode === '22023' ||
+            /DUPLICATE_STORE_PHONE|INVALID_STORE_PHONE|SLUG_TAKEN|مسجل بالفعل/i.test(sErrMsg)
+          ) {
+            throw new Error(sErrMsg.replace(/^(DUPLICATE_STORE_PHONE|INVALID_STORE_PHONE|SLUG_TAKEN):\s*/i, ''));
+          }
           lastDbError = sErr || lastDbError;
           console.error('Direct store insert failed:', sErr);
         } else {
@@ -2584,7 +2712,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
         }
       }
 
-      // 🛡️ Always enforce strict trial subscription defaults on newly founded store
+      // 🛡️ Enforce strict trial defaults matching server-calculated trial duration
       if (createdStore) {
         createdStore = {
           ...createdStore,
@@ -2592,31 +2720,11 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
           subscription_status: 'trial',
           subscription_plan: 'trial',
           setup_fee_paid: false,
-          subscription_active: true,
+          subscription_active: createdStore.subscription_active ?? trialDays > 0,
           trial_start_date: createdStore.trial_start_date || nowIso,
           trial_end_date: createdStore.trial_end_date || trialEndIso,
-          subscription_end_date: createdStore.trial_end_date || trialEndIso,
+          subscription_end_date: createdStore.subscription_end_date || createdStore.trial_end_date || trialEndIso,
         };
-
-        if (supabase && isUUID(createdStore.id)) {
-          try {
-            await supabase
-              .from('stores')
-              .update({
-                status: 'trial',
-                subscription_status: 'trial',
-                setup_fee_paid: false,
-                subscription_plan_id: null,
-                subscription_start_date: null,
-                subscription_end_date: createdStore.trial_end_date || trialEndIso,
-                trial_start_date: createdStore.trial_start_date || nowIso,
-                trial_end_date: createdStore.trial_end_date || trialEndIso,
-              })
-              .eq('id', createdStore.id);
-          } catch (uErr) {
-            console.warn('[createStoreConcierge] DB trial sync warning:', uErr);
-          }
-        }
       }
     } catch (e: any) {
       console.error('Supabase createStoreConcierge exception:', e);
@@ -2864,6 +2972,9 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     if (updates.primary_color !== undefined) themePayload.primary_color = updates.primary_color;
     if (updates.secondary_color !== undefined) themePayload.secondary_color = updates.secondary_color;
     if (updates.points_per_riyal !== undefined) themePayload.points_per_riyal = updates.points_per_riyal;
+    if (updates.welcome_gift_type !== undefined) themePayload.welcome_gift_type = updates.welcome_gift_type;
+    if (updates.welcome_points !== undefined) themePayload.welcome_points = updates.welcome_points;
+    if (updates.welcome_offer_title !== undefined) themePayload.welcome_offer_title = updates.welcome_offer_title;
     if (updates.slider_images !== undefined) themePayload.slider_images = updates.slider_images;
     if (updates.theme_mode !== undefined) themePayload.theme_mode = updates.theme_mode;
     if (updates.background_color !== undefined) themePayload.background_color = updates.background_color;
@@ -2929,22 +3040,42 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
           ? await query.eq('id', currentStore.id).select(await storeCols(supabase)).maybeSingle()
           : await query.eq('slug', currentStore.slug).select(await storeCols(supabase)).maybeSingle();
 
-        // 🛡️ مزامنة سيرفرية موثوقة لـ fulfillment_settings عبر RPC لضمان حفظها 100%
+        // 🛡️ مزامنة سيرفرية موثوقة لـ fulfillment_settings وبيانات الترحيب عبر RPC لضمان حفظها 100%
         let rpcFulfillmentSaved = false;
+        let rpcServerFields: Record<string, any> = {};
+        let rpcErrMsg = '';
         if (isUUID(currentStore.id) && mergedFulfillment) {
-          try {
-            const staffTok = getActiveStaffToken();
-            const rpcRes = await (supabase as any).rpc('update_store_fulfillment_settings', {
-              p_store_id: currentStore.id,
-              p_fulfillment_settings: mergedFulfillment,
-              ...(staffTok ? { p_staff_token: staffTok } : {}),
-            });
-            if (!rpcRes?.error && rpcRes?.data?.success) {
-              rpcFulfillmentSaved = true;
+          const staffTok = getActiveStaffToken();
+          const rpcRes = await (supabase as any).rpc('update_store_fulfillment_settings', {
+            p_store_id: currentStore.id,
+            p_fulfillment_settings: mergedFulfillment,
+            ...(staffTok ? { p_staff_token: staffTok } : {}),
+          });
+          if (!rpcRes?.error && rpcRes?.data?.success) {
+            rpcFulfillmentSaved = true;
+            if (rpcRes.data.fulfillment_settings) {
+              rpcServerFields.fulfillment_settings = rpcRes.data.fulfillment_settings;
             }
-          } catch (rpcErr) {
-            console.warn('update_store_fulfillment_settings RPC notice:', rpcErr);
+            if (rpcRes.data.welcome_gift_type !== undefined) {
+              rpcServerFields.welcome_gift_type = rpcRes.data.welcome_gift_type;
+            }
+            if (rpcRes.data.welcome_points !== undefined) {
+              rpcServerFields.welcome_points = Number(rpcRes.data.welcome_points);
+            }
+            if (rpcRes.data.welcome_offer_title !== undefined) {
+              rpcServerFields.welcome_offer_title = rpcRes.data.welcome_offer_title;
+            }
+            if (rpcRes.data.points_per_riyal !== undefined) {
+              rpcServerFields.points_per_riyal = Number(rpcRes.data.points_per_riyal);
+            }
+          } else if (rpcRes?.error) {
+            rpcErrMsg = String(rpcRes.error?.message || '');
+            console.warn('update_store_fulfillment_settings RPC notice:', rpcRes.error);
           }
+        }
+
+        if (/LOYALTY_MODE_LOCKED|حماية أرصدة|تغيير نظام الولاء/i.test(rpcErrMsg)) {
+          throw new Error(rpcErrMsg.replace(/^LOYALTY_MODE_LOCKED:\s*/i, ''));
         }
 
         if ((!res.error && res.data) || rpcFulfillmentSaved) {
@@ -2952,13 +3083,35 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
             ...((res.data as any) || currentStore),
             ...pickStoreAssets(safeDbUpdates),
             ...themePayload,
-            fulfillment_settings: mergedFulfillment,
+            fulfillment_settings: rpcServerFields.fulfillment_settings || mergedFulfillment,
+            ...rpcServerFields,
           } as Store;
           noteStoreAssetUpdates(currentStore.id, safeDbUpdates);
-        } else if (res.error) {
-          console.warn('Supabase updateStoreSettings error:', res.error);
+        } else {
+          const updErrCode = String((res.error as any)?.code || '');
+          const updErrMsg = String((res.error as any)?.message || '');
+          if (
+            updErrCode === '23505' ||
+            updErrCode === '22023' ||
+            /DUPLICATE_STORE_PHONE|INVALID_STORE_PHONE|مسجل بالفعل/i.test(updErrMsg)
+          ) {
+            throw new Error(updErrMsg.replace(/^(DUPLICATE_STORE_PHONE|INVALID_STORE_PHONE|SLUG_TAKEN):\s*/i, ''));
+          }
+          if (res.error || rpcErrMsg) {
+            throw new Error(
+              (rpcErrMsg || updErrMsg || 'تعذر حفظ إعدادات المتجر في السحابة، يرجى المحاولة مرة أخرى.')
+                .replace(/^(LOYALTY_MODE_LOCKED|DUPLICATE_STORE_PHONE|INVALID_STORE_PHONE|SLUG_TAKEN):\s*/i, '')
+            );
+          }
         }
-      } catch (e) {
+      } catch (e: any) {
+        if (
+          /مسجل بالفعل|رقم جوال صحيح|LOYALTY_MODE_LOCKED|تغيير نظام الولاء|تعذر حفظ إعدادات المتجر/i.test(
+            String(e?.message || '')
+          )
+        ) {
+          throw e;
+        }
         console.warn('Supabase updateStoreSettings failed', e);
       }
     }
@@ -2989,7 +3142,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       storeResolutionCache.set(merged.slug.toLowerCase(), { store: merged, timestamp: Date.now() });
     }
 
-    // مزامنة بيانات مدير المتجر في جدول الموظفين (إذا تم تعديل الاسم أو رقم الجوال أو الرمز السري)
+    // مزامنة كاش الموظفين المحلي عند تعديل بيانات المدير (المزامنة السحابية تتم ذرياً عبر Trigger في قاعدة البيانات)
     if (updates.manager_name || updates.manager_contact || updates.admin_pin) {
       const staffList = getLocalData<StoreStaff[]>(STORAGE_KEYS.LOCAL_STAFF, INITIAL_STAFF);
       const adminStaffIdx = staffList.findIndex(
@@ -3000,27 +3153,189 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
         if (updates.manager_contact) staffList[adminStaffIdx].phone = updates.manager_contact;
         if (updates.admin_pin) staffList[adminStaffIdx].pin_code = updates.admin_pin;
         saveLocalData(STORAGE_KEYS.LOCAL_STAFF, staffList);
-
-        if (supabase) {
-          try {
-            const staffUpdateObj: any = {};
-            if (updates.manager_name) staffUpdateObj.name = updates.manager_name;
-            if (updates.manager_contact) staffUpdateObj.phone = updates.manager_contact;
-            if (updates.admin_pin) staffUpdateObj.pin_code = updates.admin_pin;
-            await supabase
-              .from('store_staff')
-              .update(staffUpdateObj)
-              .eq('id', staffList[adminStaffIdx].id);
-          } catch (e) {
-            console.warn('Supabase sync staff manager contact/pin failed', e);
-          }
-        }
       }
     }
 
     invalidateAdminStoresCache();
     LoyaltyEvents.emit({ type: 'STORE_UPDATED', storeId: merged.id });
     return merged;
+  },
+
+  async updateStoreManagerCredentialsSecure(
+    storeId: string,
+    payload: {
+      manager_name?: string;
+      manager_contact?: string;
+      current_pin?: string;
+      new_pin?: string;
+    }
+  ): Promise<{ store: Store; phone_changed: boolean; pin_changed: boolean }> {
+    const resolvedStoreId = await this.resolveStoreId(storeId);
+    const supabase = getSupabaseClient();
+    if (!supabase || !isUUID(resolvedStoreId)) {
+      throw new Error('تعذر الاتصال بقاعدة البيانات السحابية لتحديث بيانات الدخول');
+    }
+
+    const staffToken =
+      this.getStaffToken(resolvedStoreId, 'admin') ||
+      this.getStaffToken(resolvedStoreId, 'any') ||
+      getActiveStaffToken();
+
+    const { data, error } = await (supabase as any).rpc('update_store_manager_credentials_secure', {
+      p_store_id: resolvedStoreId,
+      p_manager_name: payload.manager_name?.trim() || null,
+      p_manager_contact: payload.manager_contact?.trim() || null,
+      p_current_pin: payload.current_pin?.trim() || null,
+      p_new_pin: payload.new_pin?.trim() || null,
+      ...(staffToken ? { p_staff_token: staffToken } : {}),
+    });
+
+    if (error) {
+      const msg = String(error.message || 'تعذر تحديث بيانات دخول المدير').replace(
+        /^(UNAUTHORIZED|INVALID_PARAMETERS|STORE_NOT_FOUND|ADMIN_STAFF_NOT_FOUND|INVALID_PIN|INVALID_CURRENT_PIN|DUPLICATE_STORE_PHONE|INVALID_STORE_PHONE):\s*/i,
+        ''
+      );
+      throw new Error(msg);
+    }
+
+    if (!data || !data.success || !data.store) {
+      throw new Error((data && data.error) || 'تعذر تحديث بيانات دخول المدير');
+    }
+
+    const normalizedStore = normalizeStore(data.store);
+
+    if (typeof data.session_token === 'string' && data.session_token.length >= 16) {
+      this.saveStaffToken(resolvedStoreId, 'admin', data.session_token, normalizedStore.slug);
+    }
+
+    try {
+      const stores = getLocalData<Store[]>(STORAGE_KEYS.LOCAL_STORES, INITIAL_STORES);
+      const sIdx = stores.findIndex((s) => s.id === normalizedStore.id || s.slug === normalizedStore.slug);
+      if (sIdx !== -1) {
+        stores[sIdx] = { ...stores[sIdx], ...normalizedStore };
+      } else {
+        stores.unshift(normalizedStore);
+      }
+      saveLocalData(STORAGE_KEYS.LOCAL_STORES, stores);
+
+      storeResolutionCache.set(normalizedStore.id.toLowerCase(), { store: normalizedStore, timestamp: Date.now() });
+      if (normalizedStore.slug) {
+        storeResolutionCache.set(normalizedStore.slug.toLowerCase(), { store: normalizedStore, timestamp: Date.now() });
+      }
+      if (normalizedStore.store_code) {
+        storeResolutionCache.set(normalizedStore.store_code.toLowerCase(), { store: normalizedStore, timestamp: Date.now() });
+      }
+
+      const adminSession = this.getStaffSession(resolvedStoreId, 'admin');
+      if (adminSession) {
+        this.saveStaffSession(resolvedStoreId, {
+          ...adminSession,
+          name: normalizedStore.manager_name || adminSession.name,
+          phone: normalizedStore.manager_contact || adminSession.phone,
+        });
+      }
+    } catch {}
+
+    invalidateAdminStoresCache();
+    LoyaltyEvents.emit({ type: 'STORE_UPDATED', storeId: normalizedStore.id });
+
+    return {
+      store: normalizedStore,
+      phone_changed: Boolean(data.phone_changed),
+      pin_changed: Boolean(data.pin_changed),
+    };
+  },
+
+  async getStoreLoyaltyLockStatus(storeId: string): Promise<{
+    is_locked: boolean;
+    active_mode: string | null;
+    active_balance_customers: number;
+    has_loyalty_events: boolean;
+  }> {
+    const resolvedStoreId = await this.resolveStoreId(storeId);
+    const supabase = getSupabaseClient();
+    if (!supabase || !isUUID(resolvedStoreId)) {
+      return {
+        is_locked: false,
+        active_mode: null,
+        active_balance_customers: 0,
+        has_loyalty_events: false,
+      };
+    }
+
+    const { data, error } = await (supabase as any).rpc('get_store_loyalty_lock_status', {
+      p_store_id: resolvedStoreId,
+    });
+    if (error || !data || !data.success) {
+      return {
+        is_locked: false,
+        active_mode: null,
+        active_balance_customers: 0,
+        has_loyalty_events: false,
+      };
+    }
+
+    return {
+      is_locked: Boolean(data.is_locked),
+      active_mode: data.active_mode || null,
+      active_balance_customers: Number(data.active_balance_customers || 0),
+      has_loyalty_events: Boolean(data.has_loyalty_events),
+    };
+  },
+
+  async adminSwitchStoreLoyaltyModeSecure(
+    storeId: string,
+    newMode: 'stamps' | 'points',
+    resetBalances: boolean = false
+  ): Promise<{ store: Store; new_mode: string; reset_customers_count: number }> {
+    const resolvedStoreId = await this.resolveStoreId(storeId);
+    const supabase = getSupabaseClient();
+    if (!supabase || !isUUID(resolvedStoreId)) {
+      throw new Error('تعذر الاتصال بقاعدة البيانات السحابية لتبديل نمط الولاء');
+    }
+
+    const { data, error } = await (supabase as any).rpc('admin_switch_store_loyalty_mode_secure', {
+      p_store_id: resolvedStoreId,
+      p_new_mode: newMode,
+      p_reset_balances: resetBalances,
+    });
+
+    if (error) {
+      throw new Error(
+        String(error.message || 'تعذر تغيير نمط الولاء').replace(
+          /^(UNAUTHORIZED|INVALID_PARAMETERS|INVALID_LOYALTY_MODE|STORE_NOT_FOUND):\s*/i,
+          ''
+        )
+      );
+    }
+
+    if (!data || !data.success || !data.store) {
+      throw new Error((data && data.error) || 'تعذر تغيير نمط الولاء');
+    }
+
+    const normalizedStore = normalizeStore(data.store);
+    try {
+      const wpc = (normalizedStore as any)?.fulfillment_settings?.wallet_pass_config;
+      if (wpc) {
+        localStorage.setItem(`radar_wallet_pass_config_${normalizedStore.id}`, JSON.stringify(wpc));
+        if (normalizedStore.slug) {
+          localStorage.setItem(`radar_wallet_pass_config_${normalizedStore.slug}`, JSON.stringify(wpc));
+        }
+      }
+      storeResolutionCache.set(normalizedStore.id.toLowerCase(), { store: normalizedStore, timestamp: Date.now() });
+      if (normalizedStore.slug) {
+        storeResolutionCache.set(normalizedStore.slug.toLowerCase(), { store: normalizedStore, timestamp: Date.now() });
+      }
+    } catch {}
+
+    invalidateAdminStoresCache();
+    LoyaltyEvents.emit({ type: 'STORE_UPDATED', storeId: normalizedStore.id });
+
+    return {
+      store: normalizedStore,
+      new_mode: data.new_mode || newMode,
+      reset_customers_count: Number(data.reset_customers_count || 0),
+    };
   },
 
   // 6.1 إدارة محفظة باقات المتجر والحدود (Store Wallet & Quotas)
@@ -3197,31 +3512,38 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     const resolvedStoreId = await this.resolveStoreId(staffData.store_id);
     const cleanStaffData = { ...staffData, store_id: resolvedStoreId };
     const supabase = getSupabaseClient();
-    let createdStaff: StoreStaff | null = null;
-    if (supabase && isUUID(resolvedStoreId)) {
-      try {
-        const { data, error } = await supabase
-          .from('store_staff')
-          .insert([cleanStaffData as any])
-          .select()
-          .single();
-        if (!error && data) createdStaff = data as unknown as StoreStaff;
-      } catch (e) {
-        console.warn('Supabase addStoreStaff failed', e);
-      }
+
+    if (!supabase || !isUUID(resolvedStoreId)) {
+      throw new Error('تعذر الاتصال بقاعدة البيانات السحابية لإضافة الموظف');
     }
 
-    const staffList = getLocalData<StoreStaff[]>(STORAGE_KEYS.LOCAL_STAFF, INITIAL_STAFF);
-    const newStaff: StoreStaff = createdStaff || {
-      ...cleanStaffData,
-      id: 'staff-' + Date.now(),
-    };
-    if (!createdStaff) {
-      staffList.push(newStaff);
-    } else if (!staffList.some((s) => s.id === newStaff.id)) {
-      staffList.push(newStaff);
+    const staffToken =
+      this.getStaffToken(resolvedStoreId, 'admin') ||
+      this.getStaffToken(resolvedStoreId, 'any') ||
+      getActiveStaffToken();
+
+    const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc('create_store_staff_secure', {
+      p_store_id: resolvedStoreId,
+      p_payload: cleanStaffData,
+      p_staff_token: staffToken || null,
+    });
+
+    if (rpcErr || !rpcRes || rpcRes.success === false || !rpcRes.staff) {
+      if (rpcRes?.error === 'UNAUTHORIZED_ADMIN') {
+        this.revokeStaffToken(resolvedStoreId, 'admin');
+      }
+      throw new Error(rpcRes?.message || rpcErr?.message || 'تعذر حفظ الموظف في السحابة');
     }
-    saveLocalData(STORAGE_KEYS.LOCAL_STAFF, staffList);
+
+    const newStaff = rpcRes.staff as StoreStaff;
+
+    const staffList = getLocalData<StoreStaff[]>(STORAGE_KEYS.LOCAL_STAFF, INITIAL_STAFF);
+    const nextList = [...staffList.filter((s) => s.id !== newStaff.id), newStaff];
+    saveLocalData(STORAGE_KEYS.LOCAL_STAFF, nextList);
+
+    const storeKey = STORAGE_KEYS.LOCAL_STAFF + '_' + resolvedStoreId;
+    const storeStaffList = getLocalData<StoreStaff[]>(storeKey, []);
+    saveLocalData(storeKey, [...storeStaffList.filter((s) => s.id !== newStaff.id), newStaff]);
 
     LoyaltyEvents.emit({ type: 'STAFF_UPDATED', storeId: newStaff.store_id, staffId: newStaff.id });
     LoyaltyEvents.emit({ type: 'STORE_UPDATED', storeId: newStaff.store_id });
@@ -3229,43 +3551,65 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     return newStaff;
   },
 
-  async updateStoreStaff(staffId: string, updates: Partial<StoreStaff>): Promise<StoreStaff> {
+  async updateStoreStaff(staffId: string, updates: Partial<StoreStaff>, storeId?: string): Promise<StoreStaff> {
     const supabase = getSupabaseClient();
     let updatedStaff: StoreStaff | null = null;
-    
+
     const isSyntheticManager = staffId.startsWith('manager-');
     const targetStoreId = isSyntheticManager ? staffId.replace('manager-', '') : '';
 
-    if (supabase && !isSyntheticManager) {
-      try {
-        const { data, error } = await (supabase as any)
-          .from('store_staff')
-          .update(updates)
-          .eq('id', staffId)
-          .select()
-          .single();
-        if (!error && data) updatedStaff = data as StoreStaff;
-      } catch (e) {
-        console.warn('Supabase updateStoreStaff failed', e);
+    const staffList = getLocalData<StoreStaff[]>(STORAGE_KEYS.LOCAL_STAFF, INITIAL_STAFF);
+    const cachedStaff = staffList.find((s) => s.id === staffId);
+    const effectiveStoreId = storeId
+      ? await this.resolveStoreId(storeId)
+      : cachedStaff?.store_id
+        ? await this.resolveStoreId(cachedStaff.store_id)
+        : targetStoreId || undefined;
+
+    if (!isSyntheticManager) {
+      if (!supabase || !isUUID(staffId)) {
+        throw new Error('معرف الموظف غير صالح أو تعذر الاتصال بالسحابة');
       }
+
+      const staffToken =
+        (effectiveStoreId
+          ? this.getStaffToken(effectiveStoreId, 'admin') || this.getStaffToken(effectiveStoreId, 'any')
+          : null) || getActiveStaffToken();
+
+      const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc('update_store_staff_secure', {
+        p_staff_id: staffId,
+        p_updates: updates,
+        p_staff_token: staffToken || null,
+      });
+
+      if (rpcErr || !rpcRes || rpcRes.success === false || !rpcRes.staff) {
+        if (rpcRes?.error === 'UNAUTHORIZED_ADMIN' && effectiveStoreId) {
+          this.revokeStaffToken(effectiveStoreId, 'admin');
+        }
+        throw new Error(rpcRes?.message || rpcErr?.message || 'تعذر تحديث بيانات الموظف في السحابة');
+      }
+
+      updatedStaff = rpcRes.staff as StoreStaff;
     }
 
-    const staffList = getLocalData<StoreStaff[]>(STORAGE_KEYS.LOCAL_STAFF, INITIAL_STAFF);
     let index = staffList.findIndex((s) => s.id === staffId);
-
     if (index === -1 && isSyntheticManager) {
-      index = staffList.findIndex((s) => (s.store_id === targetStoreId) && s.role === 'admin');
+      index = staffList.findIndex((s) => s.store_id === targetStoreId && s.role === 'admin');
     }
 
     let finalStaff: StoreStaff;
-    if (index !== -1) {
-      staffList[index] = { ...staffList[index], ...(updatedStaff || updates) };
-      finalStaff = staffList[index];
-      saveLocalData(STORAGE_KEYS.LOCAL_STAFF, staffList);
-    } else if (updatedStaff) {
+    if (updatedStaff) {
       finalStaff = updatedStaff;
-      staffList.push(updatedStaff);
-      saveLocalData(STORAGE_KEYS.LOCAL_STAFF, staffList);
+      const nextList = index !== -1
+        ? staffList.map((s, idx) => (idx === index ? updatedStaff! : s))
+        : [...staffList.filter((s) => s.id !== updatedStaff!.id), updatedStaff!];
+      saveLocalData(STORAGE_KEYS.LOCAL_STAFF, nextList);
+
+      if (updatedStaff.store_id) {
+        const storeKey = STORAGE_KEYS.LOCAL_STAFF + '_' + updatedStaff.store_id;
+        const storeStaffList = getLocalData<StoreStaff[]>(storeKey, []);
+        saveLocalData(storeKey, [...storeStaffList.filter((s) => s.id !== updatedStaff!.id), updatedStaff!]);
+      }
     } else if (isSyntheticManager) {
       const store = await this.resolveStore(targetStoreId);
       finalStaff = {
@@ -3279,14 +3623,19 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
         can_manual_input_phone: updates.can_manual_input_phone !== undefined ? updates.can_manual_input_phone : true,
         created_at: new Date().toISOString(),
       };
-      staffList.push(finalStaff);
+      if (index !== -1) {
+        staffList[index] = { ...staffList[index], ...updates };
+        finalStaff = staffList[index];
+      } else {
+        staffList.push(finalStaff);
+      }
       saveLocalData(STORAGE_KEYS.LOCAL_STAFF, staffList);
     } else {
       throw new Error('الموظف غير موجود');
     }
 
-    // If this is an admin staff and pin_code was updated, sync to store.admin_pin
-    if (finalStaff.role === 'admin' && updates.pin_code) {
+    // If this is a legacy synthetic admin staff and pin_code was updated, sync to store.admin_pin
+    if (isSyntheticManager && finalStaff.role === 'admin' && updates.pin_code) {
       await this.updateStoreSettings(finalStaff.store_id, { admin_pin: updates.pin_code });
     }
 
@@ -3310,29 +3659,46 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     return finalStaff;
   },
 
-  async deleteStoreStaff(staffId: string): Promise<boolean> {
+  async deleteStoreStaff(staffId: string, storeId?: string): Promise<boolean> {
     const staffList = getLocalData<StoreStaff[]>(STORAGE_KEYS.LOCAL_STAFF, INITIAL_STAFF);
     const targetStaff = staffList.find((s) => s.id === staffId);
-    const storeId = targetStaff?.store_id || '';
+    const resolvedStoreId = storeId
+      ? await this.resolveStoreId(storeId)
+      : targetStaff?.store_id
+        ? await this.resolveStoreId(targetStaff.store_id)
+        : '';
 
     const supabase = getSupabaseClient();
-    if (supabase) {
-      try {
-        const { error } = await supabase.from('store_staff').delete().eq('id', staffId);
-        if (!error) {
-          // Success in Supabase
-        }
-      } catch (e) {
-        console.warn('Supabase deleteStoreStaff failed', e);
-      }
+    if (!supabase || !isUUID(staffId)) {
+      throw new Error('معرف الموظف غير صالح أو تعذر الاتصال بالسحابة');
     }
 
-    const filtered = staffList.filter((s) => s.id !== staffId);
-    saveLocalData(STORAGE_KEYS.LOCAL_STAFF, filtered);
+    const staffToken =
+      (resolvedStoreId
+        ? this.getStaffToken(resolvedStoreId, 'admin') || this.getStaffToken(resolvedStoreId, 'any')
+        : null) || getActiveStaffToken();
 
-    if (storeId) {
-      LoyaltyEvents.emit({ type: 'STAFF_UPDATED', storeId, staffId });
-      LoyaltyEvents.emit({ type: 'STORE_UPDATED', storeId });
+    const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc('delete_store_staff_secure', {
+      p_staff_id: staffId,
+      p_staff_token: staffToken || null,
+    });
+
+    if (rpcErr || !rpcRes || rpcRes.success === false) {
+      if (rpcRes?.error === 'UNAUTHORIZED_ADMIN' && resolvedStoreId) {
+        this.revokeStaffToken(resolvedStoreId, 'admin');
+      }
+      throw new Error(rpcRes?.message || rpcErr?.message || 'تعذر حذف الموظف من السحابة');
+    }
+
+    const finalStoreId = rpcRes.store_id || resolvedStoreId;
+    saveLocalData(STORAGE_KEYS.LOCAL_STAFF, staffList.filter((s) => s.id !== staffId));
+
+    if (finalStoreId) {
+      const storeKey = STORAGE_KEYS.LOCAL_STAFF + '_' + finalStoreId;
+      const storeStaffList = getLocalData<StoreStaff[]>(storeKey, []);
+      saveLocalData(storeKey, storeStaffList.filter((s) => s.id !== staffId));
+      LoyaltyEvents.emit({ type: 'STAFF_UPDATED', storeId: finalStoreId, staffId });
+      LoyaltyEvents.emit({ type: 'STORE_UPDATED', storeId: finalStoreId });
     }
 
     return true;
@@ -3922,14 +4288,9 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
             tier_name: p.tiers?.tier_name,
           })) as Privilege[];
 
-          // 2. دمج ذكي معزول: أصناف السيرفر لهذا المتجر + الأصناف المحلية لهذا المتجر حصراً
-          const remoteIds = new Set(mapped.map((p) => p.id));
-          const localOnly = localStorePrivs.filter((p) => !remoteIds.has(p.id));
-          const merged = [...mapped, ...localOnly];
-
-          saveLocalData(storeKey, merged);
-          if (slugKey) saveLocalData(slugKey, merged);
-          return merged;
+          saveLocalData(storeKey, mapped);
+          if (slugKey) saveLocalData(slugKey, mapped);
+          return mapped;
         }
       } catch (e) {
         console.warn('Supabase fetch privileges failed', e);
@@ -3942,83 +4303,86 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     return privs.filter((p) => p.store_id === resolvedStoreId || p.store_id === storeId);
   },
 
-  // 9.1 إنشاء امتياز/كوبون جديد من لوحة التاجر
+  // 9.1 إنشاء امتياز/كوبون جديد من لوحة التاجر (سيرفرياً عبر SECURITY DEFINER RPC)
   async createPrivilege(privilegeData: Omit<Privilege, 'id'>): Promise<Privilege> {
     const resolvedStoreId = await this.resolveStoreId(privilegeData.store_id);
     const resolvedStore = await this.resolveStore(privilegeData.store_id);
     const storeSlug = resolvedStore?.slug;
     const cleanPrivilegeData = { ...privilegeData, store_id: resolvedStoreId };
-    let createdPriv: Privilege | null = null;
     const supabase = getSupabaseClient();
 
-    if (supabase && isUUID(resolvedStoreId)) {
-      try {
-        const { data, error } = await supabase
-          .from('privileges')
-          .insert([stripDataUrls({ ...cleanPrivilegeData }) as any])
-          .select(`${await privilegeCols(supabase)}, tiers(tier_name)` as unknown as '*')
-          .single();
-        if (!error && data) {
-          createdPriv = { ...data, tier_name: (data as any).tiers?.tier_name } as unknown as Privilege;
-        } else if (error) {
-          console.warn('Supabase createPrivilege direct insert warning:', error);
-        }
-      } catch (e) {
-        console.warn('Supabase createPrivilege exception:', e);
-      }
+    if (!supabase || !isUUID(resolvedStoreId)) {
+      throw new Error('تعذر الاتصال بقاعدة البيانات السحابية لحفظ العرض');
     }
 
-    const finalPriv: Privilege = createdPriv || {
-      ...cleanPrivilegeData,
-      id: 'priv-' + Date.now(),
-      created_at: new Date().toISOString(),
-    };
+    const staffToken =
+      this.getStaffToken(resolvedStoreId, 'admin') ||
+      this.getStaffToken(resolvedStoreId, 'any') ||
+      getActiveStaffToken();
 
-    // حفظ في كاش المتجر المعزول
+    const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc('create_privilege_secure', {
+      p_store_id: resolvedStoreId,
+      p_payload: stripDataUrls({ ...cleanPrivilegeData }),
+      p_staff_token: staffToken || null,
+    });
+
+    if (rpcErr || !rpcRes || rpcRes.success === false || !rpcRes.privilege) {
+      if (rpcRes?.error === 'UNAUTHORIZED_ADMIN') {
+        this.revokeStaffToken(resolvedStoreId, 'admin');
+      }
+      throw new Error(rpcRes?.message || rpcErr?.message || 'تعذر حفظ العرض في السحابة');
+    }
+
+    const finalPriv = rpcRes.privilege as Privilege;
+
     const storeKey = STORAGE_KEYS.LOCAL_PRIVILEGES + '_' + resolvedStoreId;
     const storePrivs = getLocalData<Privilege[]>(storeKey, []);
-    storePrivs.unshift(finalPriv);
-    saveLocalData(storeKey, storePrivs);
+    saveLocalData(storeKey, [finalPriv, ...storePrivs.filter((p) => p.id !== finalPriv.id)]);
 
     if (storeSlug) {
       const slugKey = STORAGE_KEYS.LOCAL_PRIVILEGES + '_' + storeSlug;
       const slugPrivs = getLocalData<Privilege[]>(slugKey, []);
-      slugPrivs.unshift(finalPriv);
-      saveLocalData(slugKey, slugPrivs);
+      saveLocalData(slugKey, [finalPriv, ...slugPrivs.filter((p) => p.id !== finalPriv.id)]);
     }
 
     LoyaltyEvents.emit({ type: 'PRIVILEGES_UPDATED', storeId: resolvedStoreId });
     return finalPriv;
   },
 
-  // 9.2 تعديل امتياز/كوبون
+  // 9.2 تعديل امتياز/كوبون (سيرفرياً عبر SECURITY DEFINER RPC)
   async updatePrivilege(privilegeId: string, updates: Partial<Privilege>): Promise<Privilege> {
-    let updatedPriv: Privilege | null = null;
     const supabase = getSupabaseClient();
-
-    if (supabase) {
-      try {
-        const { data, error } = await supabase
-          .from('privileges')
-          .update(stripDataUrls({ ...updates }) as any)
-          .eq('id', privilegeId)
-          .select(`${await privilegeCols(supabase)}, tiers(tier_name)` as unknown as '*')
-          .single();
-        if (!error && data) {
-          updatedPriv = { ...data, tier_name: (data as any).tiers?.tier_name } as unknown as Privilege;
-        }
-      } catch (e) {
-        console.warn('Supabase updatePrivilege failed', e);
-      }
+    if (!supabase || !isUUID(privilegeId)) {
+      throw new Error('تعذر تعديل العرض: معرّف العرض غير صالح أو غير متزامن مع السحابة');
     }
 
-    const targetStoreId = updates.store_id || updatedPriv?.store_id;
+    const targetStoreId = updates.store_id;
     const resolvedStoreId = targetStoreId ? await this.resolveStoreId(targetStoreId) : '';
-    const resolvedStore = targetStoreId ? await this.resolveStore(targetStoreId) : null;
+    const staffToken =
+      (resolvedStoreId
+        ? this.getStaffToken(resolvedStoreId, 'admin') || this.getStaffToken(resolvedStoreId, 'any')
+        : null) || getActiveStaffToken();
+
+    const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc('update_privilege_secure', {
+      p_privilege_id: privilegeId,
+      p_updates: stripDataUrls({ ...updates }),
+      p_staff_token: staffToken || null,
+    });
+
+    if (rpcErr || !rpcRes || rpcRes.success === false || !rpcRes.privilege) {
+      if (rpcRes?.error === 'UNAUTHORIZED_ADMIN' && resolvedStoreId) {
+        this.revokeStaffToken(resolvedStoreId, 'admin');
+      }
+      throw new Error(rpcRes?.message || rpcErr?.message || 'تعذر حفظ تعديلات العرض في السحابة');
+    }
+
+    const updatedPriv = rpcRes.privilege as Privilege;
+    const finalStoreId = updatedPriv.store_id || resolvedStoreId;
+    const resolvedStore = finalStoreId ? await this.resolveStore(finalStoreId) : null;
     const storeSlug = resolvedStore?.slug;
 
     const keysToCheck = [
-      resolvedStoreId ? STORAGE_KEYS.LOCAL_PRIVILEGES + '_' + resolvedStoreId : null,
+      finalStoreId ? STORAGE_KEYS.LOCAL_PRIVILEGES + '_' + finalStoreId : null,
       storeSlug ? STORAGE_KEYS.LOCAL_PRIVILEGES + '_' + storeSlug : null,
     ].filter(Boolean) as string[];
 
@@ -4026,36 +4390,44 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       const list: Privilege[] = getLocalData(key, []);
       const idx = list.findIndex((p) => p.id === privilegeId);
       if (idx !== -1) {
-        list[idx] = { ...list[idx], ...(updatedPriv || updates) };
-        if (!updatedPriv) updatedPriv = list[idx];
-        saveLocalData(key, list);
+        list[idx] = updatedPriv;
+      } else {
+        list.unshift(updatedPriv);
       }
-    }
-
-    if (!updatedPriv) {
-      updatedPriv = {
-        id: privilegeId,
-        title: updates.title || 'امتياز',
-        cost_points: updates.cost_points || 0,
-        store_id: resolvedStoreId || 'unknown',
-        ...updates,
-      } as Privilege;
+      saveLocalData(key, list);
     }
 
     LoyaltyEvents.emit({ type: 'PRIVILEGES_UPDATED', storeId: updatedPriv.store_id });
     return updatedPriv;
   },
 
-  // 9.3 حذف امتياز
-  async deletePrivilege(privilegeId: string): Promise<boolean> {
-    let storeId: string | undefined;
+  // 9.3 حذف امتياز (سيرفرياً عبر SECURITY DEFINER RPC)
+  async deletePrivilege(privilegeId: string, storeIdHint?: string): Promise<boolean> {
+    let storeId: string | undefined = storeIdHint;
     const supabase = getSupabaseClient();
-    if (supabase) {
-      try {
-        await supabase.from('privileges').delete().eq('id', privilegeId);
-      } catch (e) {
-        console.warn('Supabase deletePrivilege failed', e);
+
+    if (isUUID(privilegeId)) {
+      if (!supabase) {
+        throw new Error('تعذر الاتصال بقاعدة البيانات السحابية لحذف العرض');
       }
+      const resolvedHintId = storeIdHint ? await this.resolveStoreId(storeIdHint) : '';
+      const staffToken =
+        (resolvedHintId
+          ? this.getStaffToken(resolvedHintId, 'admin') || this.getStaffToken(resolvedHintId, 'any')
+          : null) || getActiveStaffToken();
+
+      const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc('delete_privilege_secure', {
+        p_privilege_id: privilegeId,
+        p_staff_token: staffToken || null,
+      });
+
+      if (rpcErr || !rpcRes || rpcRes.success === false) {
+        if (rpcRes?.error === 'UNAUTHORIZED_ADMIN' && resolvedHintId) {
+          this.revokeStaffToken(resolvedHintId, 'admin');
+        }
+        throw new Error(rpcRes?.message || rpcErr?.message || 'تعذر حذف العرض من السحابة');
+      }
+      storeId = rpcRes.store_id || storeId;
     }
 
     if (typeof window !== 'undefined') {
@@ -4086,16 +4458,16 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
   },
 
   // 9.4 تجميد / تفعيل امتياز يدوي
-  async togglePrivilegeActive(privilegeId: string, currentStatus: boolean = true): Promise<boolean> {
+  async togglePrivilegeActive(privilegeId: string, currentStatus: boolean = true, storeId?: string): Promise<boolean> {
     const newStatus = !currentStatus;
-    await this.updatePrivilege(privilegeId, { is_active: newStatus });
+    await this.updatePrivilege(privilegeId, { is_active: newStatus, ...(storeId ? { store_id: storeId } : {}) });
     return newStatus;
   },
 
   // 9.5 إخفاء / إظهار امتياز
-  async togglePrivilegeHidden(privilegeId: string, currentHidden: boolean = false): Promise<boolean> {
+  async togglePrivilegeHidden(privilegeId: string, currentHidden: boolean = false, storeId?: string): Promise<boolean> {
     const newHidden = !currentHidden;
-    await this.updatePrivilege(privilegeId, { is_hidden: newHidden });
+    await this.updatePrivilege(privilegeId, { is_hidden: newHidden, ...(storeId ? { store_id: storeId } : {}) });
     return newHidden;
   },
 
@@ -4468,10 +4840,15 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       }
     }
 
-    // فحص رصيد النقاط
+    // فحص رصيد النقاط / الأختام
     const cost = privilege.cost_points || 0;
     if ((customer.wallet_balance || 0) < cost) {
-      throw new Error(`رصيد نقاطك غير كافٍ! تحتاج إلى ${cost} نقطة ورصيدك الحالي هو ${customer.wallet_balance} نقطة`);
+      const localStores = getLocalData<Store[]>(STORAGE_KEYS.LOCAL_STORES, []);
+      const storeMatch = localStores.find((s) => s.id === resolvedStoreId || s.slug === storeId);
+      const unit = resolveLoyaltyUnit(storeMatch?.fulfillment_settings?.wallet_pass_config?.loyalty_mode);
+      throw new Error(
+        `رصيد ${unit.isStamps ? 'أختامك' : unit.isCashback ? 'محفظتك' : 'نقاطك'} غير كافٍ! تحتاج إلى ${cost} ${unit.unitSingular} ورصيدك الحالي هو ${customer.wallet_balance} ${unit.unitSingular}`
+      );
     }
 
     // ─── 3. تجهيز بيانات الكوبون الجديد ───
@@ -4688,6 +5065,9 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
           if (rpcRes.updated_customer) {
             (createdCoupon as any).updatedCustomer = rpcRes.updated_customer;
           }
+          triggerWalletPassUpdates(resolvedStoreId, d.customer_id, d.customer_phone || cleanPhone, {
+            actionType: 'coupon',
+          });
         }
       } catch (e) {
         console.warn('issue_customer_coupon_secure RPC failed:', e);
@@ -5076,9 +5456,12 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     type: 'COUPON' | 'PASS' | 'REDEEM_POINTS';
     success: boolean;
     coupon?: CustomerCoupon;
+    customerId?: string;
     customerPhone?: string;
     customerName?: string;
     customerBalance?: number;
+    missingPhone?: boolean;
+    missingName?: boolean;
     message?: string;
     error?: string;
   }> {
@@ -5103,9 +5486,12 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       type: 'COUPON' | 'PASS' | 'REDEEM_POINTS';
       success: boolean;
       coupon?: CustomerCoupon;
+      customerId?: string;
       customerPhone?: string;
       customerName?: string;
       customerBalance?: number;
+      missingPhone?: boolean;
+      missingName?: boolean;
       message?: string;
       error?: string;
     }> = (async () => {
@@ -5118,6 +5504,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       const supabase = getSupabaseClient();
 
     let scannedPhone = trimmed;
+    let scannedCustomerId: string | undefined = undefined;
     let qrType: 'PASS' | 'REDEEM' | 'COUPON' | 'UNKNOWN' = 'UNKNOWN';
     let couponId: string | undefined = undefined;
     let couponCode: string | undefined = undefined;
@@ -5134,10 +5521,31 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
         if (parts[2] && isUUID(parts[2])) {
           qrTokenStoreId = parts[2];
         }
-        const extractedPhone = parts[4];
-        if (extractedPhone && extractedPhone !== 'GUEST') {
-          scannedPhone = extractedPhone;
+        if (parts[3] && isUUID(parts[3])) {
+          scannedCustomerId = parts[3];
         }
+        const extractedPhone = (parts[4] || '').trim();
+        if (extractedPhone && extractedPhone.toUpperCase() !== 'GUEST' && extractedPhone.toUpperCase() !== 'VIP') {
+          scannedPhone = extractedPhone;
+        } else {
+          scannedPhone = '';
+        }
+      }
+    } else if (trimmed.startsWith('RADAR:PASS:')) {
+      const parts = trimmed.split(':');
+      // Format: RADAR:PASS:[storeId]:[customerId|GUEST]:[phone|VIP]
+      qrType = 'PASS';
+      if (parts[2] && isUUID(parts[2])) {
+        qrTokenStoreId = parts[2];
+      }
+      if (parts[3] && isUUID(parts[3])) {
+        scannedCustomerId = parts[3];
+      }
+      const extractedPhone = (parts[4] || '').trim();
+      if (extractedPhone && extractedPhone.toUpperCase() !== 'GUEST' && extractedPhone.toUpperCase() !== 'VIP') {
+        scannedPhone = extractedPhone;
+      } else {
+        scannedPhone = '';
       }
     } else {
       try {
@@ -5429,18 +5837,49 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     // =========================================================================
     // 🛡️ المسار الثالث: باركود العميل (Customer Pass / User_ID / Phone)
     // =========================================================================
-    const normPhone = normalizePhone(scannedPhone);
-    let existingCustomerName = 'عميل المتجر';
+    const isGenericCustomerName = (name?: string | null): boolean => {
+      const normalized = (name || '').trim().toLowerCase();
+      if (!normalized) return true;
+      if (normalized.startsWith('ضيف ')) return true;
+      return [
+        'عميل المتجر',
+        'عميل مميز',
+        'عميل',
+        'عميل جديد',
+        'ضيف',
+        'guest',
+        'vip',
+        'عميل رادار',
+        'ضيف رادار',
+        'ضيف (guest)',
+      ].includes(normalized);
+    };
+
+    const rawScannedDigits = (scannedPhone || '').replace(/\D/g, '');
+    const normPhone = scannedPhone && rawScannedDigits.length >= 9 ? normalizePhone(scannedPhone) : '';
+    const hasValidScannedPhone = Boolean(
+      normPhone && normPhone.replace(/\D/g, '').length >= 9 && normPhone !== '0500000000'
+    );
+
+    let foundCustomerId: string | undefined = scannedCustomerId;
+    let foundCustomerPhone = hasValidScannedPhone ? normPhone : '';
+    let existingCustomerName = '';
     let existingCustomerBalance = 0;
 
     // Single Database Query - ONLY READ, NO INSERTS / WRITES AT SCAN TIME!
     if (supabase && isUUID(resolvedStoreId)) {
       try {
-        const custObj = await this.getCustomer(resolvedStoreId, scannedPhone).catch(() => null);
+        let custObj: Customer | null = null;
+        if (hasValidScannedPhone) {
+          custObj = await this.getCustomer(resolvedStoreId, scannedPhone).catch(() => null);
+        }
+
         if (custObj) {
-          if (custObj.name) existingCustomerName = custObj.name;
+          foundCustomerId = custObj.id;
+          foundCustomerPhone = custObj.phone || foundCustomerPhone;
+          existingCustomerName = (custObj.name || '').trim();
           existingCustomerBalance = Number(custObj.wallet_balance) || 0;
-        } else {
+        } else if (hasValidScannedPhone) {
           const cleanPhone = scannedPhone.trim();
           const { data: custData } = await supabase
             .from('store_customers')
@@ -5451,31 +5890,74 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
             .maybeSingle();
 
           if (custData) {
-            if (custData.name) existingCustomerName = custData.name;
+            foundCustomerId = custData.id;
+            foundCustomerPhone = custData.phone || foundCustomerPhone;
+            existingCustomerName = (custData.name || '').trim();
             existingCustomerBalance = Number(custData.wallet_balance) || 0;
+          }
+        } else if (scannedCustomerId && isUUID(scannedCustomerId)) {
+          const { data: custById } = await supabase
+            .from('store_customers')
+            .select('id, name, phone, wallet_balance, lifetime_xp')
+            .eq('store_id', resolvedStoreId)
+            .eq('id', scannedCustomerId)
+            .limit(1)
+            .maybeSingle();
+
+          if (custById) {
+            foundCustomerId = custById.id;
+            foundCustomerPhone = custById.phone || '';
+            existingCustomerName = (custById.name || '').trim();
+            existingCustomerBalance = Number(custById.wallet_balance) || 0;
+          } else {
+            const { data: rpcCustomers } = await (supabase as any).rpc('get_store_customers_secure', {
+              p_store_id: resolvedStoreId,
+            });
+            if (Array.isArray(rpcCustomers)) {
+              const matchedRpc = rpcCustomers.find((c: any) => c.id === scannedCustomerId);
+              if (matchedRpc) {
+                foundCustomerId = matchedRpc.id;
+                foundCustomerPhone = matchedRpc.phone || '';
+                existingCustomerName = (matchedRpc.name || '').trim();
+                existingCustomerBalance = Number(matchedRpc.wallet_balance) || 0;
+              }
+            }
           }
         }
       } catch (e) {
         console.warn('Customer lookup error', e);
       }
-    } else {
+    } else if (hasValidScannedPhone || scannedCustomerId) {
       const localCustomers = getLocalData<Customer[]>(STORAGE_KEYS.LOCAL_CUSTOMERS, []);
       const matched = localCustomers.find(
-        (c) => (c.store_id === resolvedStoreId || c.store_id === storeId) && normalizePhone(c.phone) === normPhone
+        (c) =>
+          (c.store_id === resolvedStoreId || c.store_id === storeId) &&
+          ((hasValidScannedPhone && normalizePhone(c.phone) === normPhone) ||
+            (scannedCustomerId && c.id === scannedCustomerId))
       );
       if (matched) {
-        if (matched.name) existingCustomerName = matched.name;
+        foundCustomerId = matched.id;
+        foundCustomerPhone = matched.phone || foundCustomerPhone;
+        existingCustomerName = (matched.name || '').trim();
         existingCustomerBalance = Number(matched.wallet_balance) || 0;
       }
     }
+
+    const foundPhoneDigits = (foundCustomerPhone || '').replace(/\D/g, '');
+    const missingPhone =
+      !foundCustomerPhone || foundPhoneDigits.length < 9 || foundCustomerPhone === '0500000000';
+    const missingName = isGenericCustomerName(existingCustomerName);
 
       // Return PASS for Cashier POS to open the Amount / Stamps Modal
       return {
         type: 'PASS',
         success: true,
-        customerPhone: normPhone,
-        customerName: existingCustomerName,
+        customerId: foundCustomerId,
+        customerPhone: missingPhone ? '' : foundCustomerPhone,
+        customerName: missingName ? '' : existingCustomerName,
         customerBalance: existingCustomerBalance,
+        missingPhone,
+        missingName,
       };
     })();
 
@@ -5551,6 +6033,10 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
               name: cust.name || 'عميل مميز',
               special_date: cust.special_date || null,
               special_date_type: cust.special_date_type || 'يوم ميلادي',
+              special_date_claimed_year: cust.special_date_claimed_year ?? null,
+              special_date_claimed_at: cust.special_date_claimed_at || null,
+              special_date_next_eligible_year: cust.special_date_next_eligible_year ?? null,
+              special_date_updated_by_admin_at: cust.special_date_updated_by_admin_at || null,
               wallet_balance: Number(cust.wallet_balance) || 0,
               lifetime_xp: Number(cust.lifetime_xp) || 0,
               last_visit_date: cust.last_visit_date ? cust.last_visit_date.split('T')[0] : new Date().toISOString().split('T')[0],
@@ -5575,6 +6061,12 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
               store_id: profRes.store_id,
               phone: profRes.phone,
               name: profRes.name || 'عميل مميز',
+              special_date: profRes.special_date || null,
+              special_date_type: profRes.special_date_type || null,
+              special_date_claimed_year: profRes.special_date_claimed_year ?? null,
+              special_date_claimed_at: profRes.special_date_claimed_at || null,
+              special_date_next_eligible_year: profRes.special_date_next_eligible_year ?? null,
+              special_date_updated_by_admin_at: profRes.special_date_updated_by_admin_at || null,
               wallet_balance: Number(profRes.wallet_balance) || 0,
               lifetime_xp: Number(profRes.lifetime_xp) || 0,
               last_visit_date: profRes.last_visit_date ? profRes.last_visit_date.split('T')[0] : new Date().toISOString().split('T')[0],
@@ -5636,6 +6128,10 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
             name: data.name || 'عميل مميز',
             special_date: localSpecialDate,
             special_date_type: localSpecialDateType,
+            special_date_claimed_year: (data as any).special_date_claimed_year ?? null,
+            special_date_claimed_at: (data as any).special_date_claimed_at || null,
+            special_date_next_eligible_year: (data as any).special_date_next_eligible_year ?? null,
+            special_date_updated_by_admin_at: (data as any).special_date_updated_by_admin_at || null,
             wallet_balance: Number(data.wallet_balance) || 0,
             lifetime_xp: Number(data.lifetime_xp) || 0,
             last_visit_date: data.last_visit_date ? data.last_visit_date.split('T')[0] : new Date().toISOString().split('T')[0],
@@ -5695,6 +6191,10 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
             name: c.name || 'عميل مميز',
             special_date: c.special_date || null,
             special_date_type: c.special_date_type || null,
+            special_date_claimed_year: c.special_date_claimed_year ?? null,
+            special_date_claimed_at: c.special_date_claimed_at || null,
+            special_date_next_eligible_year: c.special_date_next_eligible_year ?? null,
+            special_date_updated_by_admin_at: c.special_date_updated_by_admin_at || null,
             wallet_balance: Number(c.wallet_balance) || 0,
             lifetime_xp: Number(c.lifetime_xp) || 0,
             last_visit_date: c.last_visit_date ? String(c.last_visit_date).split('T')[0] : new Date().toISOString().split('T')[0],
@@ -5720,6 +6220,10 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
             name: c.name || 'عميل مميز',
             special_date: c.special_date || null,
             special_date_type: c.special_date_type || null,
+            special_date_claimed_year: c.special_date_claimed_year ?? null,
+            special_date_claimed_at: c.special_date_claimed_at || null,
+            special_date_next_eligible_year: c.special_date_next_eligible_year ?? null,
+            special_date_updated_by_admin_at: c.special_date_updated_by_admin_at || null,
             wallet_balance: Number(c.wallet_balance) || 0,
             lifetime_xp: Number(c.lifetime_xp) || 0,
             last_visit_date: c.last_visit_date ? String(c.last_visit_date).split('T')[0] : new Date().toISOString().split('T')[0],
@@ -5817,8 +6321,247 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     return this.updateCustomer(customerId, { name });
   },
 
-  async updateCustomerSpecialDate(customerId: string, date: string, type: string): Promise<Customer> {
+  async updateCustomerSpecialDate(
+    customerId: string,
+    date: string,
+    type: string,
+    storeId?: string,
+    phone?: string
+  ): Promise<Customer> {
+    const supabase = getSupabaseClient();
+    const localCustomers = getLocalData<Customer[]>(STORAGE_KEYS.LOCAL_CUSTOMERS, []);
+    const cachedCust = localCustomers.find((c) => c.id === customerId);
+    const effectiveStoreId = storeId || cachedCust?.store_id;
+    const effectivePhone = phone || cachedCust?.phone;
+
+    if (supabase && effectiveStoreId && effectivePhone && isUUID(effectiveStoreId)) {
+      const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc(
+        'update_customer_profile_public',
+        {
+          p_store_id: effectiveStoreId,
+          p_phone: effectivePhone,
+          p_name: null,
+          p_special_date: date,
+          p_special_date_type: type,
+        }
+      );
+
+      if (rpcErr) {
+        throw new Error(rpcErr.message || 'تعذر حفظ تاريخ المناسبة');
+      }
+      if (rpcRes && rpcRes.success === false) {
+        throw new Error(
+          rpcRes.message ||
+            'تم توثيق مناسبتك مسبقاً ولا يمكن تعديلها من التطبيق — يرجى مراجعة إدارة المتجر.'
+        );
+      }
+      if (rpcRes?.success && rpcRes.customer) {
+        const d = rpcRes.customer;
+        const mapped: Customer = {
+          id: d.id,
+          store_id: d.store_id,
+          phone: d.phone,
+          name: d.name || cachedCust?.name || 'عميل مميز',
+          special_date: d.special_date || date,
+          special_date_type: d.special_date_type || type,
+          special_date_claimed_year: d.special_date_claimed_year ?? null,
+          special_date_claimed_at: d.special_date_claimed_at || null,
+          special_date_next_eligible_year: d.special_date_next_eligible_year ?? null,
+          special_date_updated_by_admin_at: d.special_date_updated_by_admin_at || null,
+          wallet_balance: Number(d.wallet_balance) || 0,
+          lifetime_xp: Number(d.lifetime_xp) || 0,
+          last_visit_date: d.last_visit_date
+            ? String(d.last_visit_date).split('T')[0]
+            : new Date().toISOString().split('T')[0],
+          is_active: true,
+          visits_count: cachedCust?.visits_count || 1,
+          created_at: d.created_at,
+        };
+        const idx = localCustomers.findIndex((c) => c.id === mapped.id);
+        if (idx !== -1) {
+          localCustomers[idx] = { ...localCustomers[idx], ...mapped };
+        } else {
+          localCustomers.unshift(mapped);
+        }
+        saveLocalData(STORAGE_KEYS.LOCAL_CUSTOMERS, localCustomers);
+        return mapped;
+      }
+    }
+
     return this.updateCustomer(customerId, { special_date: date, special_date_type: type });
+  },
+
+  // 13.1.2 تحديث بيانات ومناسبة العميل من لوحة التاجر مع سياسة الاستحقاق والترحيل للعام المقبل
+  async adminUpdateCustomerSpecialDate(
+    storeId: string,
+    params: {
+      customerId: string;
+      name?: string | null;
+      phone?: string | null;
+      specialDate?: string | null;
+      specialDateType?: string | null;
+      giftPolicy?: 'auto' | 'allow_current_year' | 'defer_next_year' | 'mark_claimed';
+    }
+  ): Promise<Customer> {
+    const supabase = getSupabaseClient();
+    const currentStore = (await this.resolveStore(storeId)) || INITIAL_STORE;
+    const resolvedStoreId = currentStore.id;
+
+    if (!supabase || !isUUID(resolvedStoreId) || !isUUID(params.customerId)) {
+      throw new Error('تعذر الاتصال بقاعدة البيانات السحابية لتحديث بيانات العميل');
+    }
+
+    const staffToken =
+      this.getStaffToken(resolvedStoreId, 'admin') ||
+      this.getStaffToken(resolvedStoreId, 'any') ||
+      getActiveStaffToken();
+
+    const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc(
+      'admin_update_customer_special_date_secure',
+      {
+        p_store_id: resolvedStoreId,
+        p_customer_id: params.customerId,
+        p_name: params.name !== undefined ? params.name : null,
+        p_phone: params.phone !== undefined ? params.phone : null,
+        p_special_date: params.specialDate !== undefined ? params.specialDate : null,
+        p_special_date_type: params.specialDateType !== undefined ? params.specialDateType : null,
+        p_gift_policy: params.giftPolicy || 'auto',
+        p_staff_token: staffToken || null,
+      }
+    );
+
+    if (rpcErr || !rpcRes || rpcRes.success === false || !rpcRes.customer) {
+      if (rpcRes?.error === 'UNAUTHORIZED_STAFF') {
+        this.revokeStaffToken(resolvedStoreId, 'admin');
+      }
+      throw new Error(rpcRes?.message || rpcErr?.message || 'تعذر تحديث بيانات ومناسبة العميل');
+    }
+
+    const d = rpcRes.customer;
+    const updated: Customer = {
+      id: d.id,
+      store_id: d.store_id || resolvedStoreId,
+      phone: d.phone,
+      name: d.name || 'عميل مميز',
+      special_date: d.special_date || null,
+      special_date_type: d.special_date_type || null,
+      special_date_claimed_year: d.special_date_claimed_year ?? null,
+      special_date_claimed_at: d.special_date_claimed_at || null,
+      special_date_next_eligible_year: d.special_date_next_eligible_year ?? null,
+      special_date_updated_by_admin_at: d.special_date_updated_by_admin_at || null,
+      wallet_balance: Number(d.wallet_balance) || 0,
+      lifetime_xp: Number(d.lifetime_xp) || 0,
+      last_visit_date: d.last_visit_date
+        ? String(d.last_visit_date).split('T')[0]
+        : new Date().toISOString().split('T')[0],
+      is_active: d.is_active !== undefined ? d.is_active : true,
+      visits_count: d.visits_count || 1,
+      created_at: d.created_at,
+    };
+
+    const customers = getLocalData<Customer[]>(STORAGE_KEYS.LOCAL_CUSTOMERS, []);
+    const idx = customers.findIndex((c) => c.id === updated.id);
+    if (idx !== -1) {
+      customers[idx] = { ...customers[idx], ...updated };
+    } else {
+      customers.unshift(updated);
+    }
+    saveLocalData(STORAGE_KEYS.LOCAL_CUSTOMERS, customers);
+
+    LoyaltyEvents.emit({ type: 'WALLET_UPDATED', storeId: resolvedStoreId });
+    LoyaltyEvents.emit({
+      type: 'CUSTOMER_UPDATED',
+      storeId: resolvedStoreId,
+      phone: updated.phone,
+      newBalance: updated.wallet_balance,
+      newLifetimeXP: updated.lifetime_xp,
+    });
+    triggerWalletPassUpdates(resolvedStoreId, updated.id, updated.phone, { actionType: 'update' });
+
+    return updated;
+  },
+
+  // 13.1.5 تحديث أو ربط رقم الجوال والاسم للعميل من شاشة الكاشير بعد المسح
+  async cashierUpdateCustomerIdentity(
+    storeId: string,
+    params: {
+      customerId?: string;
+      currentPhone?: string;
+      newPhone?: string;
+      newName?: string;
+    }
+  ): Promise<Customer> {
+    const supabase = getSupabaseClient();
+    const currentStore = (await this.resolveStore(storeId)) || INITIAL_STORE;
+    const resolvedStoreId = currentStore.id;
+
+    if (!supabase || !isUUID(resolvedStoreId)) {
+      throw new Error('تعذر الاتصال بقاعدة البيانات السحابية لتحديث بيانات العميل');
+    }
+
+    const staffToken = this.getStaffToken(resolvedStoreId, 'any') || getActiveStaffToken();
+    const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc(
+      'cashier_update_customer_identity_secure',
+      {
+        p_store_id: resolvedStoreId,
+        p_customer_id: isUUID(params.customerId) ? params.customerId : null,
+        p_current_phone: params.currentPhone?.trim() || null,
+        p_new_phone: params.newPhone?.trim() || null,
+        p_new_name: params.newName?.trim() || null,
+        p_staff_token: staffToken || null,
+      }
+    );
+
+    if (rpcErr || !rpcRes || rpcRes.success === false || !rpcRes.customer) {
+      if (rpcRes?.error === 'UNAUTHORIZED_STAFF') {
+        this.revokeStaffToken(resolvedStoreId, 'cashier');
+        this.revokeStaffToken(resolvedStoreId, 'admin');
+      }
+      throw new Error(rpcRes?.message || rpcErr?.message || 'تعذر حفظ بيانات العميل في السحابة');
+    }
+
+    const data = rpcRes.customer;
+    const updated: Customer = {
+      id: data.id,
+      store_id: data.store_id || resolvedStoreId,
+      phone: data.phone,
+      name: data.name || 'عميل مميز',
+      special_date: data.special_date || undefined,
+      special_date_type: data.special_date_type || undefined,
+      wallet_balance: Number(data.wallet_balance) || 0,
+      lifetime_xp: Number(data.lifetime_xp) || 0,
+      last_visit_date: data.last_visit_date
+        ? String(data.last_visit_date).split('T')[0]
+        : new Date().toISOString().split('T')[0],
+      is_active: data.is_active !== undefined ? data.is_active : true,
+      visits_count: data.visits_count || 1,
+      created_at: data.created_at,
+    };
+
+    const customers = getLocalData<Customer[]>(STORAGE_KEYS.LOCAL_CUSTOMERS, []);
+    const idx = customers.findIndex(
+      (c) => c.id === updated.id || normalizePhone(c.phone) === normalizePhone(updated.phone)
+    );
+    if (idx !== -1) {
+      customers[idx] = { ...customers[idx], ...updated };
+    } else {
+      customers.unshift(updated);
+    }
+    saveLocalData(STORAGE_KEYS.LOCAL_CUSTOMERS, customers);
+
+    LoyaltyEvents.emit({ type: 'WALLET_UPDATED', storeId: resolvedStoreId });
+    LoyaltyEvents.emit({
+      type: 'CUSTOMER_UPDATED',
+      storeId: resolvedStoreId,
+      phone: updated.phone,
+      newBalance: updated.wallet_balance,
+      newLifetimeXP: updated.lifetime_xp,
+    });
+    triggerWalletPassUpdates(resolvedStoreId, updated.id, updated.phone, {
+      actionType: 'update',
+    });
+
+    return updated;
   },
 
   // 13.2 تفعيل / إيقاف حساب العميل (Kill Switch per Customer)
@@ -5846,7 +6589,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     const resolvedStoreId = currentStore.id;
 
     if (!supabase || !isUUID(customerId) || !isUUID(resolvedStoreId)) {
-      throw new Error('تعذر الاتصال بقاعدة البيانات السحابية لتعديل نقاط العميل');
+      throw new Error('تعذر الاتصال بقاعدة البيانات السحابية لتعديل رصيد العميل');
     }
 
     const staffToken = this.getStaffToken(resolvedStoreId, 'admin') || this.getStaffToken(resolvedStoreId, 'any') || getActiveStaffToken();
@@ -5863,24 +6606,29 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       if (rpcRes?.error === 'UNAUTHORIZED_ADMIN') {
         this.revokeStaffToken(resolvedStoreId, 'admin');
       }
-      throw new Error(rpcRes?.message || rpcErr?.message || 'تعذر تعديل نقاط العميل في السحابة');
+      throw new Error(rpcRes?.message || rpcErr?.message || 'تعذر تعديل رصيد العميل في السحابة');
     }
 
-    const updated: Customer = {
-      id: rpcRes.customer_id || customerId,
-      store_id: resolvedStoreId,
-      phone: rpcRes.phone || '',
-      name: rpcRes.name || 'عميل مميز',
-      wallet_balance: Number(rpcRes.new_balance) || 0,
-      lifetime_xp: Number(rpcRes.lifetime_xp) || 0,
-      last_visit_date: new Date().toISOString().split('T')[0],
-      is_active: true,
-      visits_count: 1,
-      created_at: new Date().toISOString(),
-    };
+    const rpcCustomer = rpcRes.customer || {};
+    const appliedDelta = Number(rpcRes.applied_delta ?? pointsDelta);
 
     const customers = getLocalData<Customer[]>(STORAGE_KEYS.LOCAL_CUSTOMERS, []);
     const idx = customers.findIndex((c) => c.id === customerId);
+    const existingCustomer = idx !== -1 ? customers[idx] : undefined;
+
+    const updated: Customer = {
+      id: rpcCustomer.id || rpcRes.customer_id || customerId,
+      store_id: rpcCustomer.store_id || resolvedStoreId,
+      phone: rpcCustomer.phone ?? rpcRes.phone ?? existingCustomer?.phone ?? '',
+      name: rpcCustomer.name ?? rpcRes.name ?? existingCustomer?.name ?? 'عميل مميز',
+      wallet_balance: Number(rpcCustomer.wallet_balance ?? rpcRes.new_balance ?? existingCustomer?.wallet_balance ?? 0),
+      lifetime_xp: Number(rpcCustomer.lifetime_xp ?? rpcRes.lifetime_xp ?? existingCustomer?.lifetime_xp ?? 0),
+      last_visit_date: rpcCustomer.last_visit_date ?? existingCustomer?.last_visit_date ?? new Date().toISOString(),
+      is_active: rpcCustomer.is_active ?? existingCustomer?.is_active ?? true,
+      visits_count: rpcCustomer.visits_count ?? existingCustomer?.visits_count ?? 0,
+      created_at: rpcCustomer.created_at ?? existingCustomer?.created_at ?? new Date().toISOString(),
+    };
+
     if (idx !== -1) {
       customers[idx] = { ...customers[idx], ...updated };
     } else {
@@ -5898,13 +6646,17 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       customer_name: updated.name || undefined,
       action: 'ADJUSTMENT',
       purchase_amount: 0,
-      points_changed: pointsDelta,
+      points_changed: appliedDelta,
       metadata: { reason, cashier_name: staffName || 'مدير المتجر', customer_name: updated.name || 'عميل' },
       created_at: new Date().toISOString(),
     });
     saveLocalData(STORAGE_KEYS.LOCAL_LOGS, logs);
 
     LoyaltyEvents.emit({ type: 'WALLET_UPDATED', storeId: resolvedStoreId });
+    triggerWalletPassUpdates(resolvedStoreId, updated.id, updated.phone, {
+      delta: appliedDelta,
+      actionType: pointsDelta >= 0 ? 'earn' : 'redeem',
+    });
     return updated;
   },
 
@@ -6238,6 +6990,10 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
         visits_count: 1,
         created_at: new Date().toISOString(),
       } as Customer;
+      triggerWalletPassUpdates(resolvedStoreId, rpcRes.customer_id, rpcRes.phone || normPhone, {
+        delta: pointsEarned,
+        actionType: 'earn',
+      });
     } else if (rpcRes && !rpcRes.success) {
       console.error('[processPurchase] RPC rejected:', rpcRes);
       throw new Error(rpcRes.message || rpcRes.error || 'فشلت عملية إضافة النقاط من السيرفر.');
@@ -6414,6 +7170,10 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
         visits_count: 1,
         created_at: new Date().toISOString(),
       } as Customer;
+      triggerWalletPassUpdates(resolvedStoreId, rpcRes.customer_id, rpcRes.phone || normPhone, {
+        delta: exactStamps,
+        actionType: 'earn',
+      });
     } else {
       throw new Error(rpcRes?.message || rpcRes?.error || rpcErr?.message || 'فشلت عملية إضافة الختم من السيرفر.');
     }
@@ -6546,6 +7306,10 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
         visits_count: 1,
         created_at: new Date().toISOString(),
       } as Customer;
+      triggerWalletPassUpdates(resolvedStoreId, rpcRes.customer_id, rpcRes.phone || normPhone, {
+        delta: -pointsToBurn,
+        actionType: 'redeem',
+      });
     } else {
       if (rpcRes?.error === 'UNAUTHORIZED_STAFF') {
         this.revokeStaffToken(resolvedStoreId, 'cashier');
@@ -6755,21 +7519,20 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     return updated;
   },
 
-  // 💳 جلب إعدادات بوابات دفع منصة رادار لتحصيل الاشتراكات (Platform Omnichannel Payment Gateways)
-  async getPlatformPaymentConfig(): Promise<PlatformPaymentConfig> {
-    const supabase = getSupabaseClient();
-    if (supabase) {
-      try {
-        const { data, error } = await (supabase.rpc as any)('get_platform_payment_gateway_config');
-        if (!error && data) {
-          saveLocalData('radar_platform_payment_config', data);
-          return data as unknown as PlatformPaymentConfig;
-        }
-      } catch (err) {
-        console.warn('[getPlatformPaymentConfig] RPC error, fallback to local:', err);
-      }
-    }
-    return getLocalData<PlatformPaymentConfig>('radar_platform_payment_config', {
+  // 💳 جلب إعدادات بوابات الدفع وظهور الباقات للوكيل النشط (Platform Omnichannel Payment Gateways)
+  async getPlatformPaymentConfig(tenantIdOverride?: string | null): Promise<PlatformPaymentConfig> {
+    const activeTenant = getActiveTenantConfig();
+    const tenantId = (tenantIdOverride || activeTenant.tenantId || 'radar').toLowerCase();
+    const targetHost = getTargetTenantHost();
+    const rpcHostParam = tenantIdOverride
+      ? tenantId
+      : targetHost && targetHost !== 'localhost' && targetHost !== '127.0.0.1'
+      ? targetHost
+      : tenantId;
+    const cacheKey = `radar_platform_payment_config_${tenantId}`;
+
+    const defaultCfg: PlatformPaymentConfig = {
+      tenant_id: tenantId,
       enabled: true,
       provider: 'sandbox',
       mode: 'sandbox',
@@ -6779,22 +7542,73 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       allow_bank_transfer: true,
       bank_details: {
         bank_name: 'مصرف الراجحي',
-        account_name: 'مؤسسة رادار لحلول الاتصالات وتقنية المعلومات',
-        iban: 'SA0380000000000000000000',
+        account_name: activeTenant.brandName,
+        iban: '',
       },
-    });
+      subscription_payment_mode: 'online',
+      subscription_whatsapp: activeTenant.supportWhatsapp || '966500000000',
+      show_plans_on_landing: true,
+      show_plans_in_store_admin: true,
+      default_trial_days: 7,
+      landing_showcase_mode: 'auto',
+      effective_landing_mode: activeTenant.operatingMode === 'loyalty_only' ? 'loyalty' : activeTenant.operatingMode === 'pos_only' ? 'pos' : 'full',
+      show_upcoming_phase_teaser: false,
+      tenant_operating_mode: activeTenant.operatingMode,
+      tenant_allowed_modules: activeTenant.allowedModules,
+    };
+
+    const supabase = getSupabaseClient();
+    if (supabase) {
+      try {
+        const { data, error } = await (supabase.rpc as any)('get_platform_payment_gateway_config', {
+          p_host: rpcHostParam,
+        });
+        if (!error && data) {
+          const rawShowcase = String((data as any).landing_showcase_mode || 'auto').toLowerCase();
+          const rawEffective = String((data as any).effective_landing_mode || '').toLowerCase();
+          const merged: PlatformPaymentConfig = {
+            ...defaultCfg,
+            ...(data as PlatformPaymentConfig),
+            subscription_payment_mode:
+              (data as any).subscription_payment_mode === 'whatsapp_transfer' ? 'whatsapp_transfer' : 'online',
+            subscription_whatsapp: (data as any).subscription_whatsapp || defaultCfg.subscription_whatsapp,
+            show_plans_on_landing: (data as any).show_plans_on_landing !== false,
+            show_plans_in_store_admin: (data as any).show_plans_in_store_admin !== false,
+            default_trial_days:
+              typeof (data as any).default_trial_days === 'number'
+                ? Math.min(30, Math.max(0, Number((data as any).default_trial_days)))
+                : 7,
+            landing_showcase_mode: (['auto', 'loyalty', 'pos', 'full'].includes(rawShowcase) ? rawShowcase : 'auto') as any,
+            effective_landing_mode: (['loyalty', 'pos', 'full'].includes(rawEffective) ? rawEffective : defaultCfg.effective_landing_mode) as any,
+            show_upcoming_phase_teaser: Boolean((data as any).show_upcoming_phase_teaser),
+            tenant_operating_mode: (data as any).tenant_operating_mode || defaultCfg.tenant_operating_mode,
+            tenant_allowed_modules: (data as any).tenant_allowed_modules || defaultCfg.tenant_allowed_modules,
+          };
+          saveLocalData(cacheKey, merged);
+          return merged;
+        }
+      } catch (err) {
+        console.warn('[getPlatformPaymentConfig] RPC error, fallback to local:', err);
+      }
+    }
+    return getLocalData<PlatformPaymentConfig>(cacheKey, defaultCfg);
   },
 
-  // 💾 تحديث وحفظ إعدادات بوابات دفع منصة رادار في قاعدة البيانات (بدون أي نجاح وهمي محلي)
+  // 💾 تحديث وحفظ إعدادات بوابات الدفع وظهور الباقات في قاعدة البيانات للوكيل النشط
   async updatePlatformPaymentConfig(config: PlatformPaymentConfig): Promise<{ success: boolean; config?: PlatformPaymentConfig; error?: string; message?: string }> {
     const supabase = getSupabaseClient();
     if (!supabase) {
       return { success: false, error: 'الاتصال بقاعدة البيانات السحابية غير متوفر' };
     }
 
+    const activeTenant = getActiveTenantConfig();
+    const tenantId = (activeTenant.tenantId || 'radar').toLowerCase();
+    const cacheKey = `radar_platform_payment_config_${tenantId}`;
+
     try {
       const { data, error } = await (supabase.rpc as any)('update_platform_payment_gateway_config', {
         p_config: config,
+        p_tenant_id: tenantId,
       });
       if (error) {
         return { success: false, error: error.message || 'فشل حفظ إعدادات الدفع في السيرفر' };
@@ -6802,14 +7616,20 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       if (data && data.success === false) {
         return { success: false, error: data.error || 'رفض السيرفر تحديث إعدادات بوابة الدفع' };
       }
+      const savedConfig: PlatformPaymentConfig = {
+        ...config,
+        ...(data?.config || {}),
+        tenant_id: tenantId,
+      };
+      saveLocalData(cacheKey, savedConfig);
       LoyaltyEvents.emit({ type: 'STORE_UPDATED', storeId: 'platform_payment_gateway' });
-      return { success: true, config, message: 'تم حفظ وتفعيل إعدادات الدفع في السيرفر بنجاح' };
+      return { success: true, config: savedConfig, message: data?.message || 'تم حفظ وتفعيل إعدادات الدفع في السيرفر بنجاح' };
     } catch (err: any) {
       return { success: false, error: err?.message || 'فشل حفظ الإعدادات في السيرفر' };
     }
   },
 
-  // 💵 التفعيل اليدوي لاشتراك المتجر (نقداً كاش / تحويل بنكي) من لوحة تحكم رادار
+  // 💵 التفعيل اليدوي لاشتراك المتجر (نقداً كاش / تحويل بنكي) مع ربط الشريك اختيارياً
   async manualActivateStoreSubscription(payload: {
     storeId: string;
     durationMonths: number;
@@ -6817,6 +7637,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     paymentMethod?: 'cash' | 'bank_transfer';
     planId?: string;
     notes?: string;
+    partnerId?: string | null;
   }): Promise<{ success: boolean; invoice?: any; store?: any; error?: string }> {
     const supabase = getSupabaseClient();
     const paymentMethod = payload.paymentMethod || 'cash';
@@ -6832,6 +7653,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
           p_payment_method: paymentMethod,
           p_plan_id: payload.planId || null,
           p_notes: payload.notes || null,
+          p_partner_id: payload.partnerId || null,
         });
 
         if (error) {
@@ -7822,7 +8644,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
             isSuspended: isSuspendedFinal,
             requiresSetup: !isPaidFinal,
             requiresRenewal: Boolean(data.requires_renewal),
-            renewalAmount: Number(data.renewal_amount || 195),
+            renewalAmount: Number(data.renewal_amount || 0),
             inGracePeriod: false,
             graceDaysLeft: 0,
           };
@@ -7923,7 +8745,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       isSuspended,
       requiresSetup,
       requiresRenewal,
-      renewalAmount: store.renewal_amount || 195,
+      renewalAmount: Number(store.renewal_amount || 0),
       inGracePeriod,
       graceDaysLeft,
       graceEndsAt: graceEndsAtIso,
@@ -8527,10 +9349,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
   // توليد رابط الواتساب الجاهز للإرسال الفوري
   generateWhatsAppOrderUrl(merchantPhone: string, payload: WhatsAppOrderPayload): string {
     const rawText = this.formatWhatsAppOrderMessage(payload);
-    const cleanPhone = (merchantPhone || '').replace(/\D/g, '');
-    const intlPhone = cleanPhone.startsWith('0') ? '966' + cleanPhone.substring(1) : cleanPhone;
-    const encoded = encodeURIComponent(rawText);
-    return `https://wa.me/${intlPhone}?text=${encoded}`;
+    return buildSafeWhatsAppUrl(merchantPhone || '', rawText);
   },
 
   // ==========================================
@@ -8803,6 +9622,10 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
             type: 'WALLET_UPDATED',
             storeId: resolvedStoreId,
             phone: rpcRes.phone || cleanPhone,
+          });
+          triggerWalletPassUpdates(resolvedStoreId, rpcRes.customer_id, rpcRes.phone || cleanPhone, {
+            delta: pointsEarned,
+            actionType: 'earn',
           });
           return true;
         } else if (rpcRes && !rpcRes.success) {
@@ -9565,10 +10388,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
 
   generateWhatsAppBookingUrl(merchantPhone: string, booking: ServiceBooking): string {
     const rawText = this.formatWhatsAppBookingMessage(booking);
-    const cleanPhone = (merchantPhone || '').replace(/\D/g, '');
-    const intlPhone = cleanPhone.startsWith('0') ? '966' + cleanPhone.substring(1) : cleanPhone;
-    const encoded = encodeURIComponent(rawText);
-    return `https://wa.me/${intlPhone}?text=${encoded}`;
+    return buildSafeWhatsAppUrl(merchantPhone || '', rawText);
   },
 
   // صياغة رسائل الواتساب الصادرة من التاجر للعميل بناءً على حالة الموعد (مؤكد / قيد التنفيذ / مكتمل / ملغي / لم يحضر)
@@ -9578,7 +10398,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     statusOverride?: 'pending' | 'confirmed' | 'in_progress' | 'completed' | 'cancelled' | 'no_show'
   ): string {
     const status = statusOverride || booking.status || 'confirmed';
-    const store = storeName || booking.store_name || 'متجر رادار';
+    const store = storeName || booking.store_name || 'المتجر';
     const lines: string[] = [];
 
     if (status === 'cancelled') {
@@ -9646,10 +10466,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     statusOverride?: 'pending' | 'confirmed' | 'in_progress' | 'completed' | 'cancelled' | 'no_show'
   ): string {
     const rawText = this.formatMerchantBookingStatusWhatsApp(booking, storeName, statusOverride);
-    const cleanPhone = (booking.customer_phone || '').replace(/\D/g, '');
-    const intlPhone = cleanPhone.startsWith('0') ? '966' + cleanPhone.substring(1) : cleanPhone;
-    const encoded = encodeURIComponent(rawText);
-    return `https://wa.me/${intlPhone}?text=${encoded}`;
+    return buildSafeWhatsAppUrl(booking.customer_phone || '', rawText);
   },
 
   async getAllPartners(forceFresh: boolean = true): Promise<any[]> {
@@ -10539,6 +11356,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     referral_code?: string;
     city?: string;
     business_type?: string;
+    requested_mode?: 'loyalty' | 'pos' | 'full';
     notes?: string;
   }): Promise<{ success: boolean; lead_id?: string; error?: string }> {
     const cleanStore = payload.store_name.trim();
@@ -10577,6 +11395,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       phone: cleanPhone,
       city: payload.city || null,
       business_type: payload.business_type || null,
+      requested_mode: payload.requested_mode || 'full',
       attribution_source: refCode ? 'REFERRAL' : 'DIRECT',
       referral_code: refCode,
       status: 'NEW',
@@ -10602,6 +11421,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
             phone: cleanPhone,
             city: payload.city || 'الرياض',
             business_type: payload.business_type || 'RETAIL',
+            requested_mode: payload.requested_mode || 'full',
             referral_code: refCode,
             notes: payload.notes || (refCode ? `إحالة شريك: ${refCode}` : 'طلب انضمام مباشر من صفحة الهبوط'),
           },
@@ -10616,6 +11436,9 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
           LoyaltyEvents.emit({ type: 'LEAD_UPDATED', storeId: 'global' });
           LoyaltyEvents.emit({ type: 'PARTNER_UPDATED', storeId: 'global' });
           return { success: true, lead_id: leadId };
+        }
+        if (!rpcLeadErr && rpcLead && (rpcLead as any).success === false && (rpcLead as any).code) {
+          return { success: false, error: (rpcLead as any).error || 'فشل تسجيل الطلب' };
         }
 
         const { data, error } = await (supabase.rpc as any)('submit_merchant_lead_internal', {
@@ -11558,9 +12381,16 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
   // ==============================================================================
   // 💳 إدارة خطط الاشتراك الديناميكية (Dynamic Subscription Plans)
   // ==============================================================================
+  _getPlansStorageKey(): string {
+    const tenantId = (getActiveTenantConfig().tenantId || 'radar').toLowerCase();
+    const host = typeof window !== 'undefined' ? window.location.hostname.toLowerCase().replace(/[^a-z0-9]/g, '_') : '';
+    return `radar_local_billing_plans_${tenantId}_${host || 'local'}`;
+  },
+
   getAllSubscriptionPlansSync(): BillingPlan[] {
     const host = typeof window !== 'undefined' ? window.location.hostname.toLowerCase() : '';
-    const isSadeem = host.includes('sdeem') || host.includes('sadim');
+    const tenantId = (getActiveTenantConfig().tenantId || '').toLowerCase();
+    const isSadeem = tenantId === 'sadeem' || host.includes('sdeem') || host.includes('sadim');
     const baseBasicMonthly = isSadeem ? 79 : 99;
     const baseBasicYearly = isSadeem ? 790 : 990;
 
@@ -11581,7 +12411,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
         currency: 'ر.س',
         duration_months: 1,
         billing_interval: 'MONTHLY',
-        trial_days: 14,
+        trial_days: 7,
         features: [
           'الكاشير',
           'الفاتورة الضريبية',
@@ -11610,7 +12440,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
         currency: 'ر.س',
         duration_months: 1,
         billing_interval: 'MONTHLY',
-        trial_days: 14,
+        trial_days: 7,
         features: [
           'شاشة المطبخ وطباعته',
           'شاشة العميل',
@@ -11641,7 +12471,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
         currency: 'ر.س',
         duration_months: 1,
         billing_interval: 'MONTHLY',
-        trial_days: 14,
+        trial_days: 7,
         features: [
           'متجر إلكتروني بدون عمولة',
           'صفحة حجز المواعيد',
@@ -11651,14 +12481,16 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
         active: true,
       },
     ];
-    const cleanHost = host.replace(/[^a-z0-9]/g, '_');
-    const storageKey = cleanHost ? `radar_local_billing_plans_${cleanHost}` : STORAGE_KEYS.LOCAL_BILLING_PLANS;
-    const local = getLocalData<BillingPlan[]>(storageKey, DEFAULT_PLANS);
-    return local && local.length > 0 ? local : DEFAULT_PLANS;
+    const storageKey = this._getPlansStorageKey();
+    const local = getLocalData<BillingPlan[] | null>(storageKey, null);
+    return Array.isArray(local) ? local : DEFAULT_PLANS;
   },
 
-  async getAllSubscriptionPlans(): Promise<BillingPlan[]> {
-    const host = typeof window !== 'undefined' ? window.location.hostname : '';
+  async getAllSubscriptionPlans(options?: { includeInactive?: boolean }): Promise<BillingPlan[]> {
+    const includeInactive = Boolean(options?.includeInactive);
+    const targetHost = getTargetTenantHost();
+    const activeTenantId = (getActiveTenantConfig().tenantId || 'radar').toLowerCase();
+
     // 1. استعلام Supabase المباشر كمصدر وحيد للحقيقة (Single Source of Truth)
     const supabase = getSupabaseClient();
     if (supabase) {
@@ -11666,24 +12498,37 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
         let data: any[] | null = null;
         let error: any = null;
 
-        // 🛡️ استدعاء دالة باقات الوكيل بحسب الدومين get_public_billing_plans (عزل تام لكل وكيل)
-        try {
-          const rpcRes = await (supabase as any).rpc('get_public_billing_plans', { p_host: host });
-          if (!rpcRes.error && Array.isArray(rpcRes.data) && rpcRes.data.length > 0) {
-            data = rpcRes.data;
-          }
-        } catch {}
-
-        if (!data) {
-          const directRes = await supabase
+        if (includeInactive) {
+          // لوحة المالك والوكيل: جلب كل الخطط (النشطة والمخفية) الخاصة بهذا الوكيل
+          const directRes = await (supabase as any)
             .from('billing_plans')
             .select(await planCols(supabase))
+            .eq('tenant_id', activeTenantId)
             .order('tier_level', { ascending: true });
           data = directRes.data;
           error = directRes.error;
+        } else {
+          // الواجهات العامة والتاجر: جلب الخطط النشطة فقط عبر RPC الوكيل
+          try {
+            const rpcRes = await (supabase as any).rpc('get_public_billing_plans', { p_host: targetHost });
+            if (!rpcRes.error && Array.isArray(rpcRes.data)) {
+              data = rpcRes.data;
+            }
+          } catch {}
+
+          if (data === null) {
+            const directRes = await (supabase as any)
+              .from('billing_plans')
+              .select(await planCols(supabase))
+              .eq('tenant_id', activeTenantId)
+              .eq('active', true)
+              .order('tier_level', { ascending: true });
+            data = directRes.data;
+            error = directRes.error;
+          }
         }
 
-        if (!error && data && data.length > 0) {
+        if (!error && Array.isArray(data)) {
           const formatted: BillingPlan[] = data.map((p: any) => {
             const meta = p.metadata && typeof p.metadata === 'object' ? p.metadata : {};
             const features = Array.isArray(p.features_list) && p.features_list.length > 0
@@ -11715,7 +12560,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
               currency: p.currency || 'ر.س',
               duration_months: durationMonths,
               billing_interval: p.billing_interval || (durationMonths === 12 ? 'YEARLY' : 'MONTHLY'),
-              trial_days: Number(p.trial_days) ?? 14,
+              trial_days: p.trial_days !== undefined && p.trial_days !== null ? Number(p.trial_days) : 7,
               features,
               features_list: features,
               active: p.active !== false,
@@ -11723,10 +12568,9 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
             };
           });
 
-          // تحديث الذاكرة المحلية لتطابق قاعدة البيانات بدقة ومنع أي تعارض
-          const cleanHost = host.replace(/[^a-z0-9]/g, '_');
-          const storageKey = cleanHost ? `radar_local_billing_plans_${cleanHost}` : STORAGE_KEYS.LOCAL_BILLING_PLANS;
-          saveLocalData(storageKey, formatted);
+          if (!includeInactive) {
+            saveLocalData(this._getPlansStorageKey(), formatted);
+          }
           return formatted;
         }
       } catch (e) {
@@ -11773,7 +12617,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       cumulative_note: planData.cumulative_note ? planData.cumulative_note.trim() : null,
       currency: planData.currency || 'SAR',
       billing_interval: durationMonths === 12 ? 'YEARLY' : 'MONTHLY',
-      trial_days: Number(planData.trial_days) ?? 14,
+      trial_days: planData.trial_days !== undefined ? Number(planData.trial_days) : 7,
       active: planData.active !== false,
       features_list: cleanFeatures,
       metadata: {
@@ -11882,7 +12726,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
         p_tier_level: tierLvl,
         p_badge_text: badgeTxt,
         p_cumulative_note: cumulativeNoteTxt,
-        p_trial_days: updates.trial_days !== undefined ? Number(updates.trial_days) : (existing?.trial_days || 14),
+        p_trial_days: updates.trial_days !== undefined ? Number(updates.trial_days) : (existing?.trial_days ?? 7),
         p_features: feats,
         p_features_list: feats,
         p_duration_months: durationMonths,
@@ -11967,7 +12811,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       currency: updatedDbPlan?.currency || updates.currency || existing?.currency || 'ر.س',
       duration_months: finalDurationMonths,
       billing_interval: updatedDbPlan?.billing_interval || (finalDurationMonths === 12 ? 'YEARLY' : 'MONTHLY'),
-      trial_days: updatedDbPlan?.trial_days !== undefined ? Number(updatedDbPlan.trial_days) : (updates.trial_days !== undefined ? Number(updates.trial_days) : 14),
+      trial_days: updatedDbPlan?.trial_days !== undefined ? Number(updatedDbPlan.trial_days) : (updates.trial_days !== undefined ? Number(updates.trial_days) : 7),
       features: (Array.isArray(updatedDbPlan?.features_list) && updatedDbPlan.features_list.length > 0)
         ? updatedDbPlan.features_list
         : (Array.isArray(meta.features) && meta.features.length > 0 ? meta.features : feats),
@@ -11981,23 +12825,34 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     // Only update local cache after confirmed DB write
     const currentList = this.getAllSubscriptionPlansSync();
     const nextList = currentList.map((p) => (p.id === returnPlan.id || p.code === returnPlan.code ? returnPlan : p));
-    saveLocalData(STORAGE_KEYS.LOCAL_BILLING_PLANS, nextList);
+    saveLocalData(this._getPlansStorageKey(), nextList);
 
     LoyaltyEvents.emit({ type: 'STORE_UPDATED', storeId: 'global' });
     return returnPlan;
   },
 
-  async toggleSubscriptionPlanActive(planId: string): Promise<boolean> {
-    const local = this.getAllSubscriptionPlansSync();
-    const existing = local.find((p) => p.id === planId || p.code === planId);
-    const nextActive = existing ? !existing.active : true;
-
+  async toggleSubscriptionPlanActive(planId: string, currentActive?: boolean): Promise<boolean> {
     const supabase = getSupabaseClient();
     if (!supabase) {
       throw new Error('تعذر الاتصال بقاعدة البيانات السحابية');
     }
 
     const isUuid = planId.includes('-') && planId.length > 30;
+    let resolvedCurrentActive = currentActive;
+
+    if (resolvedCurrentActive === undefined) {
+      let fetchQ = supabase.from('billing_plans').select('active');
+      if (isUuid) fetchQ = fetchQ.eq('id', planId);
+      else fetchQ = fetchQ.eq('code', planId);
+      const { data: rowData, error: fetchErr } = await fetchQ.maybeSingle();
+      if (fetchErr) {
+        throw new Error(fetchErr.message || 'تعذر قراءة حالة الخطة الحالية من قاعدة البيانات');
+      }
+      resolvedCurrentActive = rowData?.active !== false;
+    }
+
+    const nextActive = !resolvedCurrentActive;
+
     let query = supabase.from('billing_plans').update({ active: nextActive, updated_at: new Date().toISOString() });
     if (isUuid) query = query.eq('id', planId);
     else query = query.eq('code', planId);
@@ -12007,10 +12862,9 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       throw new Error(error.message || 'فشل تحديث حالة الخطة في قاعدة البيانات');
     }
 
-    if (existing) {
-      existing.active = nextActive;
-      saveLocalData(STORAGE_KEYS.LOCAL_BILLING_PLANS, local);
-    }
+    const local = this.getAllSubscriptionPlansSync();
+    const nextList = local.map((p) => (p.id === planId || p.code === planId ? { ...p, active: nextActive } : p));
+    saveLocalData(this._getPlansStorageKey(), nextList);
 
     LoyaltyEvents.emit({ type: 'STORE_UPDATED', storeId: 'global' });
     return nextActive;
@@ -12034,7 +12888,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
 
     const local = this.getAllSubscriptionPlansSync();
     const filtered = local.filter((p) => p.id !== planId && p.code !== planId);
-    saveLocalData(STORAGE_KEYS.LOCAL_BILLING_PLANS, filtered);
+    saveLocalData(this._getPlansStorageKey(), filtered);
 
     LoyaltyEvents.emit({ type: 'STORE_UPDATED', storeId: 'global' });
     return true;
@@ -12098,11 +12952,16 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       }
     }
     const cleanMainId = isUUID(resolvedStoreId) ? resolvedStoreId : toUUID(resolvedStoreId);
+    const cachedStore = storeResolutionCache.get(resolvedStoreId.toLowerCase())?.store ||
+      storeResolutionCache.get(String(storeId || '').toLowerCase())?.store;
+    const fallbackStoreCode =
+      cachedStore?.store_code ||
+      `${getTenantStoreCodePrefix((cachedStore as any)?.tenant_id)}-${cleanMainId.replace(/-/g, '').substring(0, 4).toUpperCase()}`;
     return [
       {
         id: cleanMainId,
         store_id: resolvedStoreId,
-        branch_code: 'BR-01',
+        branch_code: `${fallbackStoreCode}-B01`,
         name: 'الفرع الرئيسي',
         is_main: true,
         status: 'active',
@@ -12113,66 +12972,96 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
   async addStoreBranch(branchData: Omit<StoreBranch, 'id' | 'created_at' | 'updated_at'>): Promise<StoreBranch> {
     const resolvedStoreId = await this.resolveStoreId(branchData.store_id);
     const supabase = getSupabaseClient();
-    if (supabase && isUUID(resolvedStoreId)) {
-      const { data, error } = await (supabase as any)
-        .from('store_branches')
-        .insert({
-          ...branchData,
-          store_id: resolvedStoreId,
-        })
-        .select()
-        .single();
-      if (!error && data) {
-        return {
-          ...data,
-          id: cleanBranchUUID(data.id) || data.id,
-        } as StoreBranch;
-      }
-      if (error) {
-        throw new Error(error.message || 'تعذر إضافة الفرع');
-      }
+    if (!supabase || !isUUID(resolvedStoreId)) {
+      throw new Error('تعذر الاتصال بقاعدة البيانات السحابية لإضافة الفرع');
     }
+
+    const staffToken =
+      this.getStaffToken(resolvedStoreId, 'admin') ||
+      this.getStaffToken(resolvedStoreId, 'any') ||
+      getActiveStaffToken();
+
+    const { data, error } = await (supabase as any).rpc('create_store_branch_secure', {
+      p_store_id: resolvedStoreId,
+      p_payload: branchData,
+      ...(staffToken ? { p_staff_token: staffToken } : {}),
+    });
+
+    if (error) {
+      throw new Error(error.message || 'تعذر إضافة الفرع في السحابة');
+    }
+    if (!data || !data.success || !data.branch) {
+      throw new Error((data && data.error) || 'تعذر إضافة الفرع في السحابة');
+    }
+
     return {
-      id: toUUID(),
-      ...branchData,
-      store_id: resolvedStoreId,
-    };
+      ...data.branch,
+      id: cleanBranchUUID(data.branch.id) || data.branch.id,
+    } as StoreBranch;
   },
 
-  async updateStoreBranch(branchId: string, updates: Partial<StoreBranch>): Promise<StoreBranch | null> {
+  async updateStoreBranch(
+    branchId: string,
+    updates: Partial<StoreBranch>,
+    storeId?: string
+  ): Promise<StoreBranch> {
     const supabase = getSupabaseClient();
     const cleanId = cleanBranchUUID(branchId) || branchId;
-    if (supabase && isUUID(cleanId)) {
-      const { data, error } = await (supabase as any)
-        .from('store_branches')
-        .update({
-          ...updates,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', cleanId)
-        .select()
-        .single();
-      if (!error && data) {
-        return {
-          ...data,
-          id: cleanBranchUUID(data.id) || data.id,
-        } as StoreBranch;
-      }
+    if (!supabase || !isUUID(cleanId)) {
+      throw new Error('معرف الفرع غير صالح أو تعذر الاتصال بالسحابة');
     }
-    return null;
+
+    const resolvedStoreId = storeId ? await this.resolveStoreId(storeId) : undefined;
+    const staffToken =
+      (resolvedStoreId
+        ? this.getStaffToken(resolvedStoreId, 'admin') || this.getStaffToken(resolvedStoreId, 'any')
+        : null) || getActiveStaffToken();
+
+    const { data, error } = await (supabase as any).rpc('update_store_branch_secure', {
+      p_branch_id: cleanId,
+      p_updates: updates,
+      ...(staffToken ? { p_staff_token: staffToken } : {}),
+    });
+
+    if (error) {
+      throw new Error(error.message || 'تعذر حفظ تعديلات الفرع في السحابة');
+    }
+    if (!data || !data.success || !data.branch) {
+      throw new Error((data && data.error) || 'تعذر حفظ تعديلات الفرع في السحابة');
+    }
+
+    return {
+      ...data.branch,
+      id: cleanBranchUUID(data.branch.id) || data.branch.id,
+    } as StoreBranch;
   },
 
-  async deleteStoreBranch(branchId: string): Promise<boolean> {
+  async deleteStoreBranch(branchId: string, storeId?: string): Promise<boolean> {
     const supabase = getSupabaseClient();
     const cleanId = cleanBranchUUID(branchId) || branchId;
-    if (supabase && isUUID(cleanId)) {
-      const { error } = await (supabase as any)
-        .from('store_branches')
-        .delete()
-        .eq('id', cleanId);
-      return !error;
+    if (!supabase || !isUUID(cleanId)) {
+      throw new Error('معرف الفرع غير صالح أو تعذر الاتصال بالسحابة');
     }
-    return false;
+
+    const resolvedStoreId = storeId ? await this.resolveStoreId(storeId) : undefined;
+    const staffToken =
+      (resolvedStoreId
+        ? this.getStaffToken(resolvedStoreId, 'admin') || this.getStaffToken(resolvedStoreId, 'any')
+        : null) || getActiveStaffToken();
+
+    const { data, error } = await (supabase as any).rpc('delete_store_branch_secure', {
+      p_branch_id: cleanId,
+      ...(staffToken ? { p_staff_token: staffToken } : {}),
+    });
+
+    if (error) {
+      throw new Error(error.message || 'تعذر حذف الفرع في السحابة');
+    }
+    if (!data || !data.success) {
+      throw new Error((data && data.error) || 'تعذر حذف الفرع في السحابة');
+    }
+
+    return true;
   },
 
   async assignStaffBranch(staffId: string, branchId: string): Promise<boolean> {
@@ -12723,7 +13612,12 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     lines.push(`💳 *طريقة الدفع:* ${payMethod}`);
 
     if (order.loyalty_points_earned && Number(order.loyalty_points_earned) > 0) {
-      lines.push(`🎁 *نقاط الولاء المكتسبة:* +${order.loyalty_points_earned} نقطة ولاء 👑`);
+      const loyaltyUnit = resolveLoyaltyUnit(store.fulfillment_settings?.wallet_pass_config?.loyalty_mode);
+      lines.push(
+        loyaltyUnit.isStamps
+          ? `🎁 *الأختام المكتسبة:* +${order.loyalty_points_earned} ختم ولاء 👑`
+          : `🎁 *نقاط الولاء المكتسبة:* +${order.loyalty_points_earned} نقطة ولاء 👑`
+      );
     }
 
     if (store.tax_number) {
@@ -12732,7 +13626,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
 
     lines.push(`━━━━━━━━━━━━━━━━━━━━`);
     lines.push(`نسعد بخدمتكم ونتطلع لزيارتكم القادمة دائماً ✨`);
-    lines.push(`_فاتورة إلكترونية مبسطة صادرة من نظام Radar POS_`);
+    lines.push(`_فاتورة إلكترونية مبسطة صادرة من ${store.name}_`);
     return lines.join('\n');
   },
 
@@ -12743,10 +13637,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
   ): string {
     const rawText = this.formatCustomerOrderReceiptWhatsApp(store, order);
     const targetPhone = phoneOverride || order.customer_phone || '';
-    const cleanPhone = targetPhone.replace(/\D/g, '');
-    const intlPhone = cleanPhone.startsWith('0') ? '966' + cleanPhone.substring(1) : cleanPhone;
-    const encoded = encodeURIComponent(rawText);
-    return `https://wa.me/${intlPhone}?text=${encoded}`;
+    return buildSafeWhatsAppUrl(targetPhone, rawText);
   },
 
   // 🔍 البحث عن الفواتير السابقة لمعالجة الاسترجاع
@@ -12936,7 +13827,12 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     lines.push(`💳 *طريقة الرد:* ${refMethod}`);
 
     if (refund.loyalty_points_deducted && refund.loyalty_points_deducted > 0) {
-      lines.push(`🎁 *النقاط المسترجعة من الرصيد:* -${refund.loyalty_points_deducted} نقطة ولاء`);
+      const loyaltyUnit = resolveLoyaltyUnit(store.fulfillment_settings?.wallet_pass_config?.loyalty_mode);
+      lines.push(
+        loyaltyUnit.isStamps
+          ? `🎁 *الأختام المسترجعة من الرصيد:* -${refund.loyalty_points_deducted} ختم ولاء`
+          : `🎁 *النقاط المسترجعة من الرصيد:* -${refund.loyalty_points_deducted} نقطة ولاء`
+      );
     }
 
     if (store.tax_number) {
@@ -12951,10 +13847,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
   generateCreditNoteWhatsAppUrl(store: Store, refund: POSRefund, phoneOverride?: string): string {
     const rawText = this.formatCreditNoteWhatsApp(store, refund);
     const targetPhone = phoneOverride || refund.customer_phone || '';
-    const cleanPhone = targetPhone.replace(/\D/g, '');
-    const intlPhone = cleanPhone.startsWith('0') ? '966' + cleanPhone.substring(1) : cleanPhone;
-    const encoded = encodeURIComponent(rawText);
-    return `https://wa.me/${intlPhone}?text=${encoded}`;
+    return buildSafeWhatsAppUrl(targetPhone, rawText);
   },
 
   // 📜 جلب سجل المرتجعات للمتجر
@@ -13192,6 +14085,231 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     lines.push(`━━━━━━━━━━━━━━━━━━━━`);
     lines.push(`_تم تسجيل الحركة النقدية واعتمادها بنظام الصندوق في Radar POS_`);
     return lines.join('\n');
+  },
+
+  // ============================================================================
+  // 🔔 Unified Cross-Portal Cloud Notification Engine + Wallet Lock-Screen Push
+  // ============================================================================
+  async sendPortalNotificationCloud(params: {
+    targetType: 'customer' | 'all_customers' | 'store' | 'all_stores' | 'cashier' | 'partner' | 'all_partners' | 'super_admin' | 'broadcast';
+    title: string;
+    body: string;
+    storeId?: string | null;
+    targetId?: string | null;
+    targetPhone?: string | null;
+    senderPortal?: string;
+    senderName?: string | null;
+    soundType?: string;
+    tenantId?: string | null;
+    metadata?: Record<string, any>;
+  }): Promise<{ success: boolean; notification?: any; id?: string; error?: string }> {
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      return { success: false, error: 'NO_SUPABASE' };
+    }
+
+    const resolvedStoreId =
+      params.storeId && isUUID(params.storeId) ? params.storeId : null;
+    const staffToken = resolvedStoreId
+      ? this.getStaffToken(resolvedStoreId, 'admin') ||
+        this.getStaffToken(resolvedStoreId, 'any') ||
+        getActiveStaffToken()
+      : getActiveStaffToken();
+
+    try {
+      const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc(
+        'send_portal_notification_secure',
+        {
+          p_target_type: params.targetType,
+          p_title: params.title,
+          p_body: params.body,
+          p_store_id: resolvedStoreId,
+          p_target_id: params.targetId || null,
+          p_target_phone: params.targetPhone || null,
+          p_sender_portal: params.senderPortal || 'store',
+          p_sender_name: params.senderName || null,
+          p_sound_type: params.soundType || 'notification',
+          p_tenant_id: params.tenantId || null,
+          p_metadata: params.metadata || {},
+          p_staff_token: staffToken || null,
+        }
+      );
+
+      if (rpcErr || !rpcRes || rpcRes.success === false) {
+        return {
+          success: false,
+          error: rpcRes?.message || rpcRes?.error || rpcErr?.message || 'RPC_FAILED',
+        };
+      }
+
+      return {
+        success: true,
+        notification: rpcRes.notification,
+        id: rpcRes.notification?.id,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'SEND_EXCEPTION',
+      };
+    }
+  },
+
+  async getPortalNotificationsCloud(params: {
+    portal: string;
+    storeId?: string | null;
+    targetId?: string | null;
+    phone?: string | null;
+    tenantId?: string | null;
+    limit?: number;
+  }): Promise<Array<{
+    id: string;
+    title: string;
+    body: string;
+    soundType?: 'notification' | 'commission' | 'success' | 'redeem' | 'error';
+    targetType?: string;
+    targetId?: string;
+    storeId?: string;
+    userPhone?: string;
+    userId?: string;
+    portal?: string;
+    read: boolean;
+    timestamp: string;
+  }>> {
+    const supabase = getSupabaseClient();
+    if (!supabase || !params.portal) return [];
+
+    const resolvedStoreId =
+      params.storeId && isUUID(params.storeId) ? params.storeId : null;
+
+    try {
+      const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc(
+        'get_portal_notifications_secure',
+        {
+          p_portal: params.portal,
+          p_store_id: resolvedStoreId,
+          p_target_id: params.targetId || null,
+          p_phone: params.phone || null,
+          p_tenant_id: params.tenantId || null,
+          p_limit: params.limit || 50,
+        }
+      );
+
+      if (rpcErr || !rpcRes || rpcRes.success === false || !Array.isArray(rpcRes.notifications)) {
+        return [];
+      }
+
+      return rpcRes.notifications.map((row: any) => ({
+        id: String(row.id),
+        title: String(row.title || 'إشعار جديد 🔔'),
+        body: String(row.body || ''),
+        soundType: (row.sound_type || 'notification') as any,
+        targetType: row.target_type || undefined,
+        targetId: row.target_id || undefined,
+        storeId: row.store_id || undefined,
+        userPhone: row.target_phone || undefined,
+        portal: row.target_portal || params.portal,
+        read: Boolean(row.is_read),
+        timestamp: row.created_at || new Date().toISOString(),
+      }));
+    } catch {
+      return [];
+    }
+  },
+
+  async markPortalNotificationsReadCloud(params: {
+    ids?: string[];
+    portal?: string;
+    storeId?: string | null;
+    targetId?: string | null;
+    phone?: string | null;
+    delete?: boolean;
+  }): Promise<void> {
+    const supabase = getSupabaseClient();
+    if (!supabase) return;
+
+    const validIds = Array.isArray(params.ids)
+      ? params.ids.filter((id) => isUUID(id))
+      : null;
+
+    if (params.ids && (!validIds || validIds.length === 0)) {
+      // Purely local legacy ID (not a UUID in portal_notifications)
+      return;
+    }
+
+    const resolvedStoreId =
+      params.storeId && isUUID(params.storeId) ? params.storeId : null;
+
+    try {
+      await (supabase as any).rpc('mark_portal_notifications_read_secure', {
+        p_ids: validIds && validIds.length > 0 ? validIds : null,
+        p_portal: params.portal || null,
+        p_store_id: resolvedStoreId,
+        p_target_id: params.targetId || null,
+        p_phone: params.phone || null,
+        p_delete: Boolean(params.delete),
+      });
+    } catch {}
+  },
+
+  async sendWalletCustomNotificationPush(
+    storeId: string,
+    customerId?: string | null,
+    phone?: string | null,
+    title?: string,
+    body?: string,
+    broadcast?: boolean
+  ): Promise<{
+    apple: { ok: boolean; total: number; sent: number; failed: number };
+    google: { ok: boolean; skipped?: boolean; reason?: string; notifyStatus?: number | null };
+  }> {
+    if (typeof window === 'undefined' || !storeId || !isUUID(storeId)) {
+      return {
+        apple: { ok: false, total: 0, sent: 0, failed: 0 },
+        google: { ok: false, skipped: true, reason: 'INVALID_STORE' },
+      };
+    }
+
+    const payload = JSON.stringify({
+      store_id: storeId,
+      customer_id: customerId && isUUID(customerId) ? customerId : null,
+      phone: phone || null,
+      action_type: 'custom_message',
+      custom_header: title || '',
+      custom_body: body || '',
+      ...(broadcast ? { broadcast: true } : {}),
+    });
+
+    const [appleRes, googleRes] = await Promise.allSettled([
+      fetch('/api/wallet/apple-push', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+      }).then((r) => r.json()),
+      fetch('/api/wallet/google-push', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+      }).then((r) => r.json()),
+    ]);
+
+    const appleData = appleRes.status === 'fulfilled' ? appleRes.value : null;
+    const googleData = googleRes.status === 'fulfilled' ? googleRes.value : null;
+
+    return {
+      apple: {
+        ok: Boolean(appleData?.success),
+        total: Number(appleData?.total || 0),
+        sent: Number(appleData?.sent || 0),
+        failed: Number(appleData?.failed || 0),
+      },
+      google: {
+        ok: Boolean(googleData?.success),
+        skipped: Boolean(googleData?.skipped),
+        reason: googleData?.reason,
+        notifyStatus: googleData?.notifyStatus ?? null,
+      },
+    };
   },
 };
 

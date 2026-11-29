@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Store, StoreBranch, StoreStaff, BranchDaySchedule, DeliveryDistanceTier, getStoreActiveModules } from '../types';
-import { LoyaltyService } from '../lib/supabase';
+import { LoyaltyService, getTenantStoreCodePrefix } from '../lib/supabase';
 import { checkBranchOpenStatus, DEFAULT_BRANCH_SCHEDULE } from '../lib/branchUtils';
 import { DEFAULT_DELIVERY_TIERS, DEFAULT_MAX_DELIVERY_RADIUS_KM, extractCoordsFromMapUrl } from '../lib/deliveryPricing';
 import {
@@ -47,6 +47,20 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
   onStaffUpdated,
 }) => {
   const activeModules = useMemo(() => getStoreActiveModules(store), [store]);
+  const hasDeliveryFeature = activeModules.orders || activeModules.drivers;
+  const isLoyaltyOnlyStore =
+    activeModules.loyalty && !activeModules.pos && !activeModules.orders && !activeModules.bookings;
+  const branchCodePrefix = useMemo(
+    () =>
+      store.store_code ||
+      `${getTenantStoreCodePrefix((store as any).tenant_id)}-${(store.id || '')
+        .replace(/-/g, '')
+        .substring(0, 4)
+        .toUpperCase()}`,
+    [store]
+  );
+  const buildNextBranchCode = (index: number) =>
+    `${branchCodePrefix}-B${String(Math.max(1, index)).padStart(2, '0')}`;
   const hasExtraBranchSubTabs = activeModules.orders || activeModules.drivers;
   const [activeSubTab, setActiveSubTab] = useState<'hub' | 'branches' | 'tables' | 'drivers'>(() =>
     hasExtraBranchSubTabs ? 'hub' : 'branches'
@@ -64,6 +78,7 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
   const [branches, setBranches] = useState<StoreBranch[]>([]);
   const [loading, setLoading] = useState(true);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
   // Modal States
@@ -127,10 +142,11 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
 
   // Open Add Modal
   const handleOpenAddModal = () => {
+    setModalError(null);
     setEditingBranch(null);
     setBranchFormName('');
     const nextNum = branches.length + 1;
-    setBranchFormCode(`BR-0${nextNum}`);
+    setBranchFormCode(buildNextBranchCode(nextNum));
     setBranchFormCity('');
     setBranchFormAddress('');
     setBranchFormPhone('');
@@ -139,6 +155,7 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
 
   // Open Edit Modal
   const handleOpenEditModal = (branch: StoreBranch) => {
+    setModalError(null);
     setEditingBranch(branch);
     setBranchFormName(branch.name);
     setBranchFormCode(branch.branch_code);
@@ -154,27 +171,34 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
     if (!branchFormName.trim()) return;
     setIsSubmittingBranch(true);
     setActionError(null);
+    setModalError(null);
 
     try {
       if (editingBranch) {
-        // Update
-        const updated = await LoyaltyService.updateStoreBranch(editingBranch.id, {
-          name: branchFormName.trim(),
-          branch_code: branchFormCode.trim() || editingBranch.branch_code,
-          city: branchFormCity.trim() || null,
-          address: branchFormAddress.trim() || null,
-          phone: branchFormPhone.trim() || null,
-        });
+        // Update (branch_code is immutable and server-locked)
+        const updated = await LoyaltyService.updateStoreBranch(
+          editingBranch.id,
+          {
+            name: branchFormName.trim(),
+            city: branchFormCity.trim() || null,
+            address: branchFormAddress.trim() || null,
+            phone: branchFormPhone.trim() || null,
+          },
+          store.id
+        );
         if (updated) {
           setBranches((prev) => prev.map((b) => (b.id === updated.id ? { ...b, ...updated } : b)));
           notifySuccess('تم تحديث بيانات الفرع بنجاح!');
+          setIsAddEditModalOpen(false);
+        } else {
+          setModalError('تعذر تحديث بيانات الفرع، يرجى المحاولة مجدداً.');
         }
       } else {
         // Create
         const isFirst = branches.length === 0;
         const newBranch = await LoyaltyService.addStoreBranch({
           store_id: store.id,
-          branch_code: branchFormCode.trim() || `BR-0${branches.length + 1}`,
+          branch_code: branchFormCode.trim() || buildNextBranchCode(branches.length + 1),
           name: branchFormName.trim(),
           city: branchFormCity.trim() || null,
           address: branchFormAddress.trim() || null,
@@ -187,10 +211,15 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
         });
         setBranches((prev) => [...prev, newBranch]);
         notifySuccess('تمت إضافة الفرع الجديد بنجاح!');
+        setIsAddEditModalOpen(false);
       }
-      setIsAddEditModalOpen(false);
     } catch (err: any) {
-      setActionError(err.message || 'حدث خطأ أثناء حفظ الفرع.');
+      const msg = String(err?.message || 'حدث خطأ أثناء حفظ الفرع.').replace(
+        /^(UNAUTHORIZED|INVALID_PARAMETERS|INVALID_NAME|INVALID_CODE|STORE_NOT_FOUND|BRANCH_NOT_FOUND):\s*/i,
+        ''
+      );
+      setModalError(msg);
+      setActionError(msg);
     } finally {
       setIsSubmittingBranch(false);
     }
@@ -199,8 +228,9 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
   // Delete Branch
   const handleDeleteBranch = async (branchId: string, name: string) => {
     if (!confirm(`هل أنت متأكد من حذف فرع "${name}"؟`)) return;
+    setActionError(null);
     try {
-      const ok = await LoyaltyService.deleteStoreBranch(branchId);
+      const ok = await LoyaltyService.deleteStoreBranch(branchId, store.id);
       if (ok) {
         setBranches((prev) => prev.filter((b) => b.id !== branchId));
         notifySuccess('تم حذف الفرع بنجاح.');
@@ -208,28 +238,44 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
         setActionError('تعذر حذف الفرع.');
       }
     } catch (e: any) {
-      setActionError(e.message || 'فشل حذف الفرع.');
+      setActionError(
+        String(e?.message || 'فشل حذف الفرع.').replace(
+          /^(UNAUTHORIZED|CANNOT_DELETE_MAIN_BRANCH|BRANCH_NOT_FOUND):\s*/i,
+          ''
+        )
+      );
     }
   };
 
   // Change Operational Mode (Auto / Force Open / Force Closed)
   const handleChangeMode = async (branch: StoreBranch, newMode: 'auto' | 'forced_open' | 'forced_closed') => {
+    setActionError(null);
     try {
-      const updated = await LoyaltyService.updateStoreBranch(branch.id, {
-        manual_override: newMode,
-      });
+      const updated = await LoyaltyService.updateStoreBranch(
+        branch.id,
+        { manual_override: newMode },
+        store.id
+      );
       if (updated) {
         setBranches((prev) => prev.map((b) => (b.id === branch.id ? { ...b, manual_override: newMode } : b)));
         const label = newMode === 'auto' ? 'تلقائي حسب الجدول' : newMode === 'forced_open' ? 'مفتوح دائماً' : 'مغلق مؤقتاً';
         notifySuccess(`تم تغيير وضع تشغيل فرع (${branch.name}) إلى: ${label}`);
+      } else {
+        setActionError('تعذر تحديث وضع التشغيل.');
       }
-    } catch (e) {
-      setActionError('تعذر تحديث وضع التشغيل.');
+    } catch (e: any) {
+      setActionError(
+        String(e?.message || 'تعذر تحديث وضع التشغيل.').replace(
+          /^(UNAUTHORIZED|INVALID_OVERRIDE|BRANCH_NOT_FOUND):\s*/i,
+          ''
+        )
+      );
     }
   };
 
   // Open Working Hours Editor
   const handleOpenHoursModal = (branch: StoreBranch) => {
+    setModalError(null);
     setSelectedHoursBranch(branch);
     const currentSchedule = (Array.isArray(branch.working_hours) && branch.working_hours.length > 0)
       ? branch.working_hours
@@ -273,19 +319,30 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
     if (!selectedHoursBranch) return;
     setIsSavingHours(true);
     setActionError(null);
+    setModalError(null);
     try {
-      const updated = await LoyaltyService.updateStoreBranch(selectedHoursBranch.id, {
-        working_hours: editingSchedule,
-      });
+      const updated = await LoyaltyService.updateStoreBranch(
+        selectedHoursBranch.id,
+        { working_hours: editingSchedule },
+        store.id
+      );
       if (updated) {
         setBranches((prev) =>
           prev.map((b) => (b.id === selectedHoursBranch.id ? { ...b, working_hours: editingSchedule } : b))
         );
         notifySuccess('تم حفظ جدول أوقات العمل للفرع بنجاح!');
+        setModalError(null);
         setIsHoursModalOpen(false);
+      } else {
+        setModalError('تعذر حفظ جدول أوقات العمل.');
       }
     } catch (e: any) {
-      setActionError('فشل حفظ جدول أوقات العمل.');
+      const msg = String(e?.message || 'فشل حفظ جدول أوقات العمل.').replace(
+        /^(UNAUTHORIZED|BRANCH_NOT_FOUND|INVALID_PARAMETERS):\s*/i,
+        ''
+      );
+      setModalError(msg);
+      setActionError(msg);
     } finally {
       setIsSavingHours(false);
     }
@@ -319,8 +376,9 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
     }
   };
 
-  // 🛵 Open Delivery Settings Modal
+  // 🛵 Open Delivery / Geofence Settings Modal
   const handleOpenDeliveryModal = (branch: StoreBranch) => {
+    setModalError(null);
     setSelectedDeliveryBranch(branch);
     setDeliveryRadiusKm(branch.delivery_radius_km ?? DEFAULT_MAX_DELIVERY_RADIUS_KM);
     setDeliveryPricingType(branch.delivery_pricing_type ?? 'tiered');
@@ -409,16 +467,42 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
     notifySuccess('تمت استعادة شرائح التوصيل القياسية المقترحة! ⚡');
   };
 
-  // 💾 Save Delivery Settings
+  // 💾 Save Delivery / Geofence Location Settings
   const handleSaveDeliverySettings = async () => {
     if (!selectedDeliveryBranch) return;
     setIsSavingDeliverySettings(true);
     setActionError(null);
+    setModalError(null);
 
-    const latVal = branchLat.trim() ? parseFloat(branchLat) : null;
-    const lngVal = branchLng.trim() ? parseFloat(branchLng) : null;
+    const normalizeDigits = (val: string) =>
+      val
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+        .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+        .trim();
 
-    // Sort tiers by max_km ascending
+    const cleanLat = normalizeDigits(branchLat);
+    const cleanLng = normalizeDigits(branchLng);
+    const latVal = cleanLat ? parseFloat(cleanLat) : null;
+    const lngVal = cleanLng ? parseFloat(cleanLng) : null;
+
+    if (!hasDeliveryFeature && (latVal === null || lngVal === null || Number.isNaN(latVal) || Number.isNaN(lngVal))) {
+      setModalError('يرجى تحديد إحداثيات موقع الفرع أولاً (عبر زر GPS أو رابط خرائط جوجل).');
+      setIsSavingDeliverySettings(false);
+      return;
+    }
+
+    if (latVal !== null && (Number.isNaN(latVal) || latVal < -90 || latVal > 90)) {
+      setModalError('قيمة خط العرض (Latitude) غير صالحة.');
+      setIsSavingDeliverySettings(false);
+      return;
+    }
+    if (lngVal !== null && (Number.isNaN(lngVal) || lngVal < -180 || lngVal > 180)) {
+      setModalError('قيمة خط الطول (Longitude) غير صالحة.');
+      setIsSavingDeliverySettings(false);
+      return;
+    }
+
+    // Sort tiers by max_km ascending (only used when delivery is active)
     const sortedTiers = deliveryPricingType === 'tiered'
       ? [...deliveryTiers].sort((a, b) => Number(a.max_km) - Number(b.max_km))
       : [
@@ -431,13 +515,24 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
         ];
 
     try {
-      const updated = await LoyaltyService.updateStoreBranch(selectedDeliveryBranch.id, {
-        lat: latVal,
-        lng: lngVal,
-        delivery_radius_km: Number(deliveryRadiusKm) || 15,
-        delivery_pricing_type: deliveryPricingType,
-        delivery_tiers: sortedTiers,
-      });
+      const branchPatch: Partial<StoreBranch> = hasDeliveryFeature
+        ? {
+            lat: latVal,
+            lng: lngVal,
+            delivery_radius_km: Number(deliveryRadiusKm) || 15,
+            delivery_pricing_type: deliveryPricingType,
+            delivery_tiers: sortedTiers,
+          }
+        : {
+            lat: latVal,
+            lng: lngVal,
+          };
+
+      const updated = await LoyaltyService.updateStoreBranch(
+        selectedDeliveryBranch.id,
+        branchPatch,
+        store.id
+      );
 
       if (updated) {
         setBranches((prev) =>
@@ -446,20 +541,28 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
               ? {
                   ...b,
                   ...updated,
-                  lat: latVal,
-                  lng: lngVal,
-                  delivery_radius_km: Number(deliveryRadiusKm) || 15,
-                  delivery_pricing_type: deliveryPricingType,
-                  delivery_tiers: sortedTiers,
+                  ...branchPatch,
                 }
               : b
           )
         );
-        notifySuccess(`تم حفظ إعدادات نطاق وأسعار التوصيل لفرع (${selectedDeliveryBranch.name}) بنجاح! 🛵`);
+        notifySuccess(
+          hasDeliveryFeature
+            ? `تم حفظ إعدادات نطاق وأسعار التوصيل لفرع (${selectedDeliveryBranch.name}) بنجاح! 🛵`
+            : `تم حفظ موقع الفرع الجغرافي (${selectedDeliveryBranch.name}) بنجاح! 📍`
+        );
+        setModalError(null);
         setIsDeliveryModalOpen(false);
+      } else {
+        setModalError('تعذر حفظ الموقع الجغرافي، يرجى المحاولة مجدداً.');
       }
     } catch (e: any) {
-      setActionError(e.message || 'حدث خطأ أثناء حفظ إعدادات التوصيل.');
+      const msg = String(e?.message || 'حدث خطأ أثناء حفظ موقع الفرع.').replace(
+        /^(UNAUTHORIZED|INVALID_COORDINATES|INVALID_PARAMETERS|BRANCH_NOT_FOUND):\s*/i,
+        ''
+      );
+      setModalError(msg);
+      setActionError(msg);
     } finally {
       setIsSavingDeliverySettings(false);
     }
@@ -629,7 +732,9 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
               </span>
             </h3>
             <p className="text-xs text-slate-400 mt-0.5">
-              تحديد مواعيد العمل الأسبوعية، التحكم الفوري بالحالة (مفتوح/مغلق)، وتعيين موظفي الكاشير لكل فرع
+              {isLoyaltyOnlyStore
+                ? 'إدارة فروع المتجر، أوقات العمل، موقع الفرع الجغرافي لتنبيهات القرب، وتعيين موظفي مسح الولاء'
+                : 'تحديد مواعيد العمل الأسبوعية، التحكم الفوري بالحالة (مفتوح/مغلق)، وتعيين موظفي الكاشير لكل فرع'}
             </p>
           </div>
         </div>
@@ -644,27 +749,33 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
         </button>
       </div>
 
-      {/* Business Logic Explainer Banner */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 p-4 rounded-2xl bg-slate-950/90 border border-slate-800/80 text-xs">
-        <div className="flex items-start gap-2.5 text-slate-300">
-          <Clock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-          <div>
-            <strong className="text-white block font-sans">الطلبات الفورية (المنيو):</strong>
-            <span className="text-slate-400 text-[11px]">
-              مرتبطة بحالة الفرع الحالية. إذا كان مغلقاً (آلياً أو يدوياً)، تتوقف استقبال الطلبات الجديدة في واجهة العميل.
-            </span>
-          </div>
+      {/* Business Logic Explainer Banner (Only when Orders or Bookings are active) */}
+      {(activeModules.orders || activeModules.bookings) && (
+        <div className={`grid grid-cols-1 ${activeModules.orders && activeModules.bookings ? 'md:grid-cols-2' : ''} gap-3 p-4 rounded-2xl bg-slate-950/90 border border-slate-800/80 text-xs`}>
+          {activeModules.orders && (
+            <div className="flex items-start gap-2.5 text-slate-300">
+              <Clock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <strong className="text-white block font-sans">الطلبات الفورية (المنيو):</strong>
+                <span className="text-slate-400 text-[11px]">
+                  مرتبطة بحالة الفرع الحالية. إذا كان مغلقاً (آلياً أو يدوياً)، تتوقف استقبال الطلبات الجديدة في واجهة العميل.
+                </span>
+              </div>
+            </div>
+          )}
+          {activeModules.bookings && (
+            <div className="flex items-start gap-2.5 text-slate-300">
+              <Calendar className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              <div>
+                <strong className="text-white block font-sans">الحجوزات والمواعيد:</strong>
+                <span className="text-slate-400 text-[11px]">
+                  متاحة للعميل على مدار 24 ساعة لاختيار موعد مستقبلي ضمن أوقات الدوام الرسمية، حتى لو كان الفرع مغلقاً الآن.
+                </span>
+              </div>
+            </div>
+          )}
         </div>
-        <div className="flex items-start gap-2.5 text-slate-300">
-          <Calendar className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-          <div>
-            <strong className="text-white block font-sans">الحجوزات والمواعيد:</strong>
-            <span className="text-slate-400 text-[11px]">
-              متاحة للعميل على مدار 24 ساعة لاختيار موعد مستقبلي ضمن أوقات الدوام الرسمية، حتى لو كان الفرع مغلقاً الآن.
-            </span>
-          </div>
-        </div>
-      </div>
+      )}
 
       {/* Branches List */}
       {loading ? (
@@ -789,7 +900,7 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
                           <option value="">+ إضافة موظف للفرع</option>
                           {candidateStaff.map((st) => (
                             <option key={st.id} value={st.id}>
-                              + {st.name} ({st.role === 'admin' ? 'مدير' : 'كاشير'})
+                              + {st.name} ({st.role === 'admin' ? 'مدير' : activeModules.pos ? 'كاشير' : 'موظف مسح ولاء'})
                             </option>
                           ))}
                         </select>
@@ -811,7 +922,7 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
                             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
                             <span className="font-bold">{st.name}</span>
                             <span className="text-[10px] text-slate-400 font-mono">
-                              ({st.role === 'admin' ? 'مدير' : 'كاشير'})
+                              ({st.role === 'admin' ? 'مدير' : activeModules.pos ? 'كاشير' : 'موظف مسح ولاء'})
                             </span>
                             <button
                               type="button"
@@ -827,61 +938,96 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
                     </div>
                   </div>
 
-                  {/* 🛵 Delivery Settings Status & Quick Access */}
-                  <div className="mt-3 pt-3 border-t border-slate-800/80 p-3 rounded-2xl bg-slate-900/90 border border-slate-800/80 space-y-2">
-                    <div className="flex items-center justify-between text-xs">
-                      <div className="flex items-center gap-1.5 text-amber-400 font-bold">
-                        <Bike className="w-4 h-4" />
-                        <span>خدمة التوصيل والأسطول:</span>
+                  {/* 🛵 Delivery Settings (Orders/Drivers) OR 📍 Geofence Location (Loyalty-Only) */}
+                  {hasDeliveryFeature ? (
+                    <div className="mt-3 pt-3 border-t border-slate-800/80 p-3 rounded-2xl bg-slate-900/90 border border-slate-800/80 space-y-2">
+                      <div className="flex items-center justify-between text-xs">
+                        <div className="flex items-center gap-1.5 text-amber-400 font-bold">
+                          <Bike className="w-4 h-4" />
+                          <span>خدمة التوصيل والأسطول:</span>
+                        </div>
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 font-mono font-bold">
+                          أقصى نطاق: {branch.delivery_radius_km ?? 15} كم
+                        </span>
                       </div>
-                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 font-mono font-bold">
-                        أقصى نطاق: {branch.delivery_radius_km ?? 15} كم
-                      </span>
-                    </div>
 
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400 flex-wrap">
-                      <span>
-                        {branch.delivery_pricing_type === 'fixed'
-                          ? '💵 تسعير موحد ثابت'
-                          : `📏 تسعير شرائح مسافات (${branch.delivery_tiers?.length || 3} شرائح)`}
-                      </span>
-                      <span>
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400 flex-wrap">
+                        <span>
+                          {branch.delivery_pricing_type === 'fixed'
+                            ? '💵 تسعير موحد ثابت'
+                            : `📏 تسعير شرائح مسافات (${branch.delivery_tiers?.length || 3} شرائح)`}
+                        </span>
+                        <span>
+                          {branch.lat && branch.lng ? (
+                            <span className="text-emerald-400 flex items-center gap-1 font-bold">
+                              <LocateFixed className="w-3 h-3" />
+                              <span>موقع الفرع محدد بالخريطة ✅</span>
+                            </span>
+                          ) : (
+                            <span className="text-amber-400/80 flex items-center gap-1">
+                              <AlertCircle className="w-3 h-3" />
+                              <span>موقع الفرع غير محدد</span>
+                            </span>
+                          )}
+                        </span>
+                      </div>
+
+                      <div className={`grid ${activeModules.drivers ? 'grid-cols-2' : 'grid-cols-1'} gap-2 pt-1`}>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenDeliveryModal(branch)}
+                          className="py-1.5 px-2.5 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/30 text-xs font-bold transition flex items-center justify-center gap-1.5"
+                        >
+                          <Compass className="w-3.5 h-3.5" />
+                          <span>نطاق وأسعار التوصيل 🛵</span>
+                        </button>
+
+                        {activeModules.drivers && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveSubTab('drivers');
+                            }}
+                            className="py-1.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition flex items-center justify-center gap-1.5"
+                          >
+                            <Users className="w-3.5 h-3.5 text-sky-400" />
+                            <span>كباتن التوصيل 👥</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="mt-3 pt-3 border-t border-slate-800/80 p-3 rounded-2xl bg-slate-900/90 border border-slate-800/80 space-y-2">
+                      <div className="flex items-center justify-between gap-2 text-xs flex-wrap">
+                        <div className="flex items-center gap-1.5 text-amber-400 font-bold">
+                          <MapPin className="w-4 h-4" />
+                          <span>موقع الفرع الجغرافي (Geofencing):</span>
+                        </div>
                         {branch.lat && branch.lng ? (
-                          <span className="text-emerald-400 flex items-center gap-1 font-bold">
+                          <span className="text-[11px] text-emerald-400 flex items-center gap-1 font-bold">
                             <LocateFixed className="w-3 h-3" />
-                            <span>موقع الفرع محدد بالخريطة ✅</span>
+                            <span>محدد بالخريطة ✅</span>
                           </span>
                         ) : (
-                          <span className="text-amber-400/80 flex items-center gap-1">
+                          <span className="text-[11px] text-amber-400/80 flex items-center gap-1">
                             <AlertCircle className="w-3 h-3" />
-                            <span>موقع الفرع غير محدد</span>
+                            <span>غير محدد بعد</span>
                           </span>
                         )}
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      </div>
+                      <p className="text-[11px] text-slate-400 leading-relaxed">
+                        يُستخدم لإيقاظ بطاقة الولاء على شاشة قفل جوال العميل تلقائياً عند اقترابه من الفرع.
+                      </p>
                       <button
                         type="button"
                         onClick={() => handleOpenDeliveryModal(branch)}
-                        className="py-1.5 px-2.5 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/30 text-xs font-bold transition flex items-center justify-center gap-1.5"
+                        className="w-full py-1.5 px-2.5 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/30 text-xs font-bold transition flex items-center justify-center gap-1.5"
                       >
-                        <Compass className="w-3.5 h-3.5" />
-                        <span>نطاق وأسعار التوصيل 🛵</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveSubTab('drivers');
-                        }}
-                        className="py-1.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition flex items-center justify-center gap-1.5"
-                      >
-                        <Users className="w-3.5 h-3.5 text-sky-400" />
-                        <span>كباتن التوصيل 👥</span>
+                        <LocateFixed className="w-3.5 h-3.5" />
+                        <span>{branch.lat && branch.lng ? 'تحديث موقع الفرع على الخريطة 📍' : 'تحديد موقع الفرع على الخريطة 📍'}</span>
                       </button>
                     </div>
-                  </div>
+                  )}
                 </div>
 
                 {/* Bottom Actions */}
@@ -944,7 +1090,9 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
                     جدول أوقات العمل: {selectedHoursBranch.name}
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    حدد أوقات الدوام لكل يوم من أيام الأسبوع لاستقبال طلبات المنيو الفورية
+                    {activeModules.orders
+                      ? 'حدد أوقات الدوام لكل يوم من أيام الأسبوع لاستقبال طلبات المنيو الفورية'
+                      : 'حدد أوقات الدوام الرسمي لكل يوم من أيام الأسبوع لعملائك'}
                   </p>
                 </div>
               </div>
@@ -1040,6 +1188,13 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
               ))}
             </div>
 
+            {modalError && (
+              <div className="p-3 rounded-2xl bg-rose-950/90 border border-rose-500/50 flex items-center gap-2 text-rose-200 text-xs font-bold">
+                <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+                <span>{modalError}</span>
+              </div>
+            )}
+
             {/* Modal Actions */}
             <div className="pt-4 border-t border-slate-800 flex items-center justify-end gap-2.5">
               <button
@@ -1097,14 +1252,16 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-300 block">كود الفرع المختصر (Branch Code)</label>
-                <input
-                  type="text"
-                  value={branchFormCode}
-                  onChange={(e) => setBranchFormCode(e.target.value.toUpperCase())}
-                  placeholder="BR-02"
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono outline-none focus:border-amber-500/50"
-                />
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold text-slate-300 block">كود الفرع المختصر (Branch Code)</label>
+                  <span className="text-[10px] text-amber-400 font-bold flex items-center gap-1">
+                    🔒 يُصرف تلقائياً من النظام ولا يمكن تعديله
+                  </span>
+                </div>
+                <div className="w-full bg-slate-950/60 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-amber-300 font-mono font-bold flex items-center justify-between select-all">
+                  <span>{editingBranch ? editingBranch.branch_code : buildNextBranchCode(branches.length + 1)}</span>
+                  <span className="text-[10px] text-slate-500 font-sans">معرف نظامي ثابت</span>
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -1142,6 +1299,13 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
                 />
               </div>
 
+              {modalError && (
+                <div className="p-3 rounded-2xl bg-rose-950/90 border border-rose-500/50 flex items-center gap-2 text-rose-200 text-xs font-bold">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+                  <span>{modalError}</span>
+                </div>
+              )}
+
               <div className="pt-3 border-t border-slate-800 flex items-center justify-end gap-2.5">
                 <button
                   type="button"
@@ -1173,14 +1337,18 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
             <div className="flex items-center justify-between pb-4 border-b border-slate-800">
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 font-bold">
-                  <Compass className="w-5 h-5" />
+                  {hasDeliveryFeature ? <Compass className="w-5 h-5" /> : <MapPin className="w-5 h-5" />}
                 </div>
                 <div>
                   <h3 className="text-sm sm:text-base font-black text-white">
-                    نطاق وأسعار التوصيل: {selectedDeliveryBranch.name}
+                    {hasDeliveryFeature
+                      ? `نطاق وأسعار التوصيل: ${selectedDeliveryBranch.name}`
+                      : `موقع الفرع الجغرافي (Geofencing): ${selectedDeliveryBranch.name}`}
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    تحديد موقع الفرع الجغرافي، أقصى مسافة للتوصيل، وشرائح التسعير بالكيلومتر
+                    {hasDeliveryFeature
+                      ? 'تحديد موقع الفرع الجغرافي، أقصى مسافة للتوصيل، وشرائح التسعير بالكيلومتر'
+                      : 'تحديد إحداثيات الفرع لتفعيل مستشعر القرب الجغرافي على بطاقات آبل وقوقل والت'}
                   </p>
                 </div>
               </div>
@@ -1214,7 +1382,9 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
               </div>
 
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                يستخدم النظام موقع الفرع لحساب المسافة بدقة بالكيلومتر بين الفرع والعميل عند طلب التوصيل.
+                {hasDeliveryFeature
+                  ? 'يستخدم النظام موقع الفرع لحساب المسافة بدقة بالكيلومتر بين الفرع والعميل عند طلب التوصيل.'
+                  : 'يستخدم النظام إحداثيات الفرع لتشغيل تنبيهات شاشة القفل الجغرافية (Geofencing) لعملائك عند اقترابهم من الفرع.'}
               </p>
 
               {/* GPS Buttons & Input */}
@@ -1285,6 +1455,9 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
               </div>
             </div>
 
+            {/* 2. Max Delivery Radius & 3. Pricing Model Selection (Only when delivery is active) */}
+            {hasDeliveryFeature && (
+              <>
             {/* 2. Max Delivery Radius */}
             <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-2">
               <div className="flex items-center justify-between">
@@ -1445,6 +1618,15 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
                 </div>
               )}
             </div>
+              </>
+            )}
+
+            {modalError && (
+              <div className="p-3 rounded-2xl bg-rose-950/90 border border-rose-500/50 flex items-center gap-2 text-rose-200 text-xs font-bold">
+                <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+                <span>{modalError}</span>
+              </div>
+            )}
 
             {/* Modal Actions */}
             <div className="pt-4 border-t border-slate-800 flex items-center justify-end gap-2.5">
@@ -1462,7 +1644,13 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
                 className="px-5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs transition flex items-center gap-1.5 shadow-lg shadow-amber-500/20 disabled:opacity-50"
               >
                 <Save className="w-4 h-4" />
-                <span>{isSavingDeliverySettings ? 'جاري الحفظ...' : 'حفظ إعدادات التوصيل للفرع 💾'}</span>
+                <span>
+                  {isSavingDeliverySettings
+                    ? 'جاري الحفظ...'
+                    : hasDeliveryFeature
+                    ? 'حفظ إعدادات التوصيل للفرع 💾'
+                    : 'حفظ موقع الفرع الجغرافي 📍'}
+                </span>
               </button>
             </div>
           </div>

@@ -30,22 +30,35 @@ import {
   getStoreUnifiedStage,
   getStoreActiveModules,
   PublicPlatformIntegrations,
+  PlatformPaymentConfig,
   StoreWalletPassConfig,
   SpinWheelPrize,
 } from '../types';
-import { LoyaltyService, normalizeStore, getSupabaseClient } from '../lib/supabase';
-import { getActiveTenantConfig } from '../config/tenant';
+import { LoyaltyService, normalizeStore, getSupabaseClient, getTenantStoreCodePrefix } from '../lib/supabase';
+import { getActiveTenantConfig, normalizeWhatsappPhone } from '../config/tenant';
 import { LoyaltyEvents, CLIENT_INSTANCE_ID } from '../lib/events';
 import { saveActiveStoreBranding, BRAND_PRESETS, BrandThemePreset } from '../lib/storeBranding';
 import { debounce } from '../lib/debounce';
 import { INITIAL_STORE } from '../lib/demoData';
 import { compressImage, CompressionResult } from '../lib/imageCompressor';
 import { StaffLoginGate } from './StaffLoginGate';
+import { TimePicker12h, formatTimeRange12hAr } from './common/TimePicker12h';
 import { useAuth } from '../context/AuthContext';
 import { StoreAnalyticsView } from './merchant/StoreAnalyticsView';
 import { SandboxPaymentModal } from './SandboxPaymentModal';
 import { NotificationBell } from './NotificationBell';
 import { clearAllInboxNotifications, saveInboxNotification } from '../lib/notifications';
+import {
+  resolveLoyaltyUnit,
+  computeStampProgress,
+  formatCustomerBalanceText,
+  buildSafeWhatsAppUrl,
+  buildCustomerDirectWhatsAppMessage,
+} from '../lib/loyaltyCopy';
+import {
+  ensureReadablePassColors,
+  generateStampStripPng,
+} from '../lib/walletStampStripPng';
 import { playBeepSound } from '../lib/sound';
 import { MenuAutoBuilderModal } from './merchant/MenuAutoBuilderModal';
 import { POSOperationsTab } from './merchant/POSOperationsTab';
@@ -140,11 +153,18 @@ import {
   HelpCircle,
   Info,
   Wifi,
+  QrCode,
+  Printer,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { BranchesManagementTab } from './BranchesManagementTab';
 import { InventoryManagementTab } from './merchant/InventoryManagementTab';
-import { WalletPassService } from '../lib/walletPassService';
+import { LoyaltyQrPosterModal } from './merchant/LoyaltyQrPosterModal';
+import {
+  ReferralsAdminSection,
+  WarrantiesAdminSection,
+} from './merchant/ReferralAndWarrantyAdminPanel';
+import { WalletPassService, getDefaultSpinWheelPrizes } from '../lib/walletPassService';
 
 interface StoreAdminProps {
   store: Store;
@@ -173,8 +193,18 @@ type SettingsSection =
   | 'wallet_passes';
 
 export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) => {
-  const { role: authRole } = useAuth();
+  const { role: authRole, user: authUser } = useAuth();
   const isSuperAdminSession = authRole === 'super_admin';
+
+  const buildSuperAdminStaff = (targetStoreId: string): StoreStaff => ({
+    id: `sa_${targetStoreId}`,
+    store_id: targetStoreId,
+    name: authUser?.name || 'وكيل / مالك المنصة',
+    phone: authUser?.phone || '0500000000',
+    role: 'admin',
+    is_active: true,
+    can_manual_input_phone: true,
+  });
 
   const currentStore = initialStore || INITIAL_STORE;
   const [store, setStore] = useState<Store>(currentStore);
@@ -194,11 +224,12 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   // Active Admin Navigation Tab & Sub-Sections
   const [activeTab, setActiveTab] = useState<AdminTab>('hub');
   const [catalogSection, setCatalogSection] = useState<'hub' | 'products' | 'services' | 'modifiers' | 'fulfillment'>('hub');
-  const [loyaltySection, setLoyaltySection] = useState<'hub' | 'stamps_card' | 'perks' | 'tiers' | 'gamification' | 'coupons'>('hub');
+  const [loyaltySection, setLoyaltySection] = useState<'hub' | 'stamps_card' | 'perks' | 'tiers' | 'gamification' | 'coupons' | 'referrals' | 'warranties'>('hub');
   const [customersSection, setCustomersSection] = useState<'hub' | 'crm' | 'logs'>('hub');
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('hub');
   const [showQuickLinks, setShowQuickLinks] = useState(false);
   const [showQuickLinksModal, setShowQuickLinksModal] = useState(false);
+  const [showLoyaltyQrModal, setShowLoyaltyQrModal] = useState(false);
 
   // Authentication & Session State
   const [authenticatedAdmin, setAuthenticatedAdmin] = useState<StoreStaff | null>(() => {
@@ -206,15 +237,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     const existing = LoyaltyService.getStaffSession(currentStore.id, 'admin', currentStore.slug);
     if (existing) return existing;
     if (isSuperAdminSession) {
-      return {
-        id: `sa_${currentStore.id}`,
-        store_id: currentStore.id,
-        name: 'مالك المنصة (Super Admin)',
-        phone: '0500000000',
-        role: 'admin',
-        is_active: true,
-        can_manual_input_phone: true,
-      };
+      return buildSuperAdminStaff(currentStore.id);
     }
     return null;
   });
@@ -242,18 +265,12 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
         if (existing) {
           setAuthenticatedAdmin(existing);
         } else if (isSuperAdminSession) {
-          setAuthenticatedAdmin({
-            id: `sa_${initialStore.id}`,
-            store_id: initialStore.id,
-            name: 'مالك المنصة (Super Admin)',
-            phone: '0500000000',
-            role: 'admin',
-            is_active: true,
-            can_manual_input_phone: true,
-          });
+          setAuthenticatedAdmin(buildSuperAdminStaff(initialStore.id));
         } else {
           setAuthenticatedAdmin(null);
         }
+      } else if (!authenticatedAdmin && isSuperAdminSession) {
+        setAuthenticatedAdmin(buildSuperAdminStaff(initialStore.id));
       }
     }
   }, [initialStore, isSuperAdminSession]);
@@ -291,20 +308,130 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   const [walletPassConfig, setWalletPassConfig] = useState<StoreWalletPassConfig>(() =>
     WalletPassService.getWalletConfig(currentStore)
   );
+  const [loyaltyLockStatus, setLoyaltyLockStatus] = useState<{
+    is_locked: boolean;
+    active_balance_customers: number;
+    has_loyalty_events: boolean;
+  }>({ is_locked: false, active_balance_customers: 0, has_loyalty_events: false });
+  const [loyaltySwitchError, setLoyaltySwitchError] = useState<string | null>(null);
+  const [walletPreviewPlatform, setWalletPreviewPlatform] = useState<'apple' | 'google'>('apple');
+  const [isSyncingWalletStyles, setIsSyncingWalletStyles] = useState(false);
+  const [walletStyleSyncMsg, setWalletStyleSyncMsg] = useState<string | null>(null);
+  const walletStylePushTimerRef = useRef<any>(null);
   const currentWalletConfig = walletPassConfig;
+  const loyaltyCopy = useMemo(
+    () => resolveLoyaltyUnit(currentWalletConfig.loyalty_mode),
+    [currentWalletConfig.loyalty_mode]
+  );
+  const stampsTargetCount = Math.max(2, Number(currentWalletConfig.stamps_target || 6));
+
+  const previewReadableColors = useMemo(
+    () =>
+      ensureReadablePassColors(
+        currentWalletConfig.background_color || store.primary_color || '#110E05',
+        currentWalletConfig.foreground_color || '#FFFFFF',
+        currentWalletConfig.label_color || store.secondary_color || '#E3B94A'
+      ),
+    [
+      currentWalletConfig.background_color,
+      currentWalletConfig.foreground_color,
+      currentWalletConfig.label_color,
+      store.primary_color,
+      store.secondary_color,
+    ]
+  );
+
+  const previewSampleFilled = Math.min(3, Math.max(1, Math.min(12, stampsTargetCount) - 1));
+  const previewStripDataUrl = useMemo(() => {
+    if (!loyaltyCopy.isStamps || typeof btoa !== 'function') return null;
+    try {
+      const target = Math.min(12, Math.max(2, stampsTargetCount));
+      const pngBytes = generateStampStripPng({
+        width: 750,
+        height: 246,
+        filled: previewSampleFilled,
+        total: target,
+        icon: currentWalletConfig.stamps_icon || '☕',
+        bgHex: previewReadableColors.bgHex,
+        accentHex: previewReadableColors.accentHex,
+      });
+      let bin = '';
+      for (let i = 0; i < pngBytes.length; i++) {
+        bin += String.fromCharCode(pngBytes[i]);
+      }
+      return `data:image/png;base64,${btoa(bin)}`;
+    } catch {
+      return null;
+    }
+  }, [
+    loyaltyCopy.isStamps,
+    stampsTargetCount,
+    previewSampleFilled,
+    currentWalletConfig.stamps_icon,
+    previewReadableColors.bgHex,
+    previewReadableColors.accentHex,
+  ]);
+
+  const handleBroadcastWalletStyleUpdate = async (silent = false) => {
+    if (!store?.id) return;
+    if (!silent) setIsSyncingWalletStyles(true);
+    try {
+      const res = await fetch('/api/wallet/apple-push', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ store_id: store.id, broadcast: true }),
+      }).then((r) => r.json());
+      if (!silent) {
+        const sent = Number(res?.sent || 0);
+        setWalletStyleSyncMsg(
+          sent > 0
+            ? `تم تحديث التصميم والألوان لـ ${sent} بطاقة محمّلة بنجاح ✅`
+            : 'تم حفظ التصميم؛ لا توجد بطاقات Apple Wallet مسجلة بعد لهذا المتجر'
+        );
+        setTimeout(() => setWalletStyleSyncMsg(null), 5000);
+      }
+    } catch {
+      if (!silent) {
+        setWalletStyleSyncMsg('تم الحفظ السحابي، وستصل التغييرات مع أول تحديث للبطاقة');
+        setTimeout(() => setWalletStyleSyncMsg(null), 4000);
+      }
+    } finally {
+      if (!silent) setIsSyncingWalletStyles(false);
+    }
+  };
 
   // مزامنة حالة البطاقة فقط عند تبديل هوية المتجر لتفادي مسح نقرات التاجر اللحظية
   useEffect(() => {
     if (store?.id) {
       const cfg = WalletPassService.getWalletConfig(store);
       setWalletPassConfig(cfg);
+      LoyaltyService.getStoreLoyaltyLockStatus(store.id)
+        .then((res) =>
+          setLoyaltyLockStatus({
+            is_locked: res.is_locked,
+            active_balance_customers: res.active_balance_customers,
+            has_loyalty_events: res.has_loyalty_events,
+          })
+        )
+        .catch(() => {});
     }
   }, [store?.id]);
 
   const updateWalletSettings = (partial: Partial<StoreWalletPassConfig>) => {
+    const prevConfig = walletPassConfig;
+    const isModeSwitch =
+      partial.loyalty_mode !== undefined && partial.loyalty_mode !== prevConfig.loyalty_mode;
+    if (isModeSwitch && isLoyaltyModeLocked) {
+      setLoyaltySwitchError(
+        'نمط الولاء مثبّت تلقائياً لحماية أرصدة العملاء. لتغيير النمط يرجى التواصل مع إدارة الوكالة.'
+      );
+      return;
+    }
+
+    setLoyaltySwitchError(null);
     // 1. الاستجابة الفورية (Optimistic UI): تثبيت حالة الزر فوراً في الواجهة
     const updated: StoreWalletPassConfig = {
-      ...walletPassConfig,
+      ...prevConfig,
       ...partial,
       updated_at: new Date().toISOString(),
     };
@@ -317,21 +444,106 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       },
     }));
 
-    // 2. الحفظ المحلي والمزامنة السحابية المؤجلة مع عزل المتصفح الحالي
-    WalletPassService.saveWalletConfig(store, partial, updated);
+    // 2. الحفظ المحلي والمزامنة السحابية المؤجلة مع التراجع التلقائي عند الرفض السيرفري
+    WalletPassService.saveWalletConfig(store, partial, prevConfig, (errMsg, revertedCfg) => {
+      setWalletPassConfig(revertedCfg);
+      setStore((prev: any) => ({
+        ...prev,
+        fulfillment_settings: {
+          ...(prev?.fulfillment_settings || {}),
+          wallet_pass_config: revertedCfg,
+        },
+      }));
+      setLoyaltySwitchError(errMsg || 'تعذر تغيير نمط الولاء');
+      if (/LOYALTY_MODE_LOCKED|حماية أرصدة|بعد بدء/i.test(errMsg)) {
+        setLoyaltyLockStatus((prev) => ({ ...prev, is_locked: true }));
+      }
+    });
+
+    // 3. تحديث التصميم تلقائياً في بطاقات Apple Wallet المحمّلة بعد 3 ثوانٍ من آخر تعديل بصري
+    if (
+      partial.background_color !== undefined ||
+      partial.label_color !== undefined ||
+      partial.foreground_color !== undefined ||
+      partial.stamps_target !== undefined ||
+      partial.stamps_icon !== undefined ||
+      partial.stamps_reward_title !== undefined ||
+      partial.lockscreen_message_template !== undefined
+    ) {
+      if (walletStylePushTimerRef.current) clearTimeout(walletStylePushTimerRef.current);
+      walletStylePushTimerRef.current = setTimeout(() => {
+        handleBroadcastWalletStyleUpdate(true);
+      }, 3000);
+    }
   };
   
+  const isLoyaltyModeLocked = useMemo(() => {
+    if (loyaltyLockStatus.is_locked) return true;
+    return customers.some((c) => (c.wallet_balance || 0) > 0 || (c.lifetime_xp || 0) > 0);
+  }, [loyaltyLockStatus.is_locked, customers]);
+
+  const activeLoyaltyBalanceCustomersCount = Math.max(
+    loyaltyLockStatus.active_balance_customers,
+    customers.filter((c) => (c.wallet_balance || 0) > 0 || (c.lifetime_xp || 0) > 0).length
+  );
+
+  const normalizeWelcomeGiftForMode = (
+    loyaltyMode: string | undefined,
+    rawGiftType: string | undefined,
+    rawPoints: number | '' | null | undefined
+  ): { welcomeGiftType: 'POINTS' | 'STAMPS' | 'OFFER' | 'NONE'; welcomePoints: number | '' } => {
+    const mode = String(loyaltyMode || 'points').toLowerCase() === 'stamps' ? 'stamps' : 'points';
+    const upperType = String(rawGiftType || (mode === 'stamps' ? 'STAMPS' : 'POINTS')).toUpperCase();
+    let giftType: 'POINTS' | 'STAMPS' | 'OFFER' | 'NONE' =
+      upperType === 'POINTS' || upperType === 'STAMPS' || upperType === 'OFFER' || upperType === 'NONE'
+        ? upperType
+        : mode === 'stamps'
+        ? 'STAMPS'
+        : 'POINTS';
+
+    if (mode === 'stamps' && giftType === 'POINTS') giftType = 'STAMPS';
+    if (mode !== 'stamps' && giftType === 'STAMPS') giftType = 'POINTS';
+
+    if (giftType === 'STAMPS') {
+      const numericPts = rawPoints === '' || rawPoints === null || rawPoints === undefined ? 1 : Number(rawPoints);
+      const bounded = Number.isFinite(numericPts) && numericPts >= 1 && numericPts <= 3 ? Math.floor(numericPts) : 1;
+      return { welcomeGiftType: 'STAMPS', welcomePoints: bounded };
+    }
+    if (giftType === 'POINTS') {
+      if (rawPoints === '') return { welcomeGiftType: 'POINTS', welcomePoints: '' };
+      const numericPts = rawPoints === null || rawPoints === undefined ? 50 : Number(rawPoints);
+      const safePts =
+        upperType === 'STAMPS' && (!Number.isFinite(numericPts) || numericPts <= 3)
+          ? 50
+          : Math.max(0, Number.isFinite(numericPts) ? numericPts : 50);
+      return { welcomeGiftType: 'POINTS', welcomePoints: safePts };
+    }
+    return { welcomeGiftType: giftType, welcomePoints: 0 };
+  };
+
   // Welcome Gift Settings State
+  const initialWelcomeState = normalizeWelcomeGiftForMode(
+    currentWalletConfig.loyalty_mode,
+    currentStore?.welcome_gift_type,
+    currentStore?.welcome_points
+  );
   const [welcomeGiftType, setWelcomeGiftType] = useState<'POINTS' | 'STAMPS' | 'OFFER' | 'NONE'>(
-    currentStore?.welcome_gift_type || (currentWalletConfig.loyalty_mode === 'stamps' ? 'STAMPS' : 'POINTS')
+    initialWelcomeState.welcomeGiftType
   );
   const [welcomePoints, setWelcomePoints] = useState<number | ''>(
-    currentStore?.welcome_points ?? 50
+    initialWelcomeState.welcomePoints
   );
   const [welcomeOfferTitle, setWelcomeOfferTitle] = useState<string>(
     currentStore?.welcome_offer_title || ''
   );
   const [adminPinCode, setAdminPinCode] = useState<string>(currentStore?.admin_pin || '9999');
+  const [credPhone, setCredPhone] = useState<string>(currentStore?.manager_contact || '');
+  const [credCurrentPin, setCredCurrentPin] = useState<string>('');
+  const [credNewPin, setCredNewPin] = useState<string>('');
+  const [credConfirmPin, setCredConfirmPin] = useState<string>('');
+  const [isSavingCreds, setIsSavingCreds] = useState(false);
+  const [credError, setCredError] = useState<string | null>(null);
+  const [credSuccess, setCredSuccess] = useState<string | null>(null);
   const [maxCashierInvoiceAmount, setMaxCashierInvoiceAmount] = useState<number | ''>(
     currentStore?.max_cashier_invoice_amount ?? 500
   );
@@ -674,6 +886,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   const [updatingSettings, setUpdatingSettings] = useState(false);
   const [settingsSavedMessage, setSettingsSavedMessage] = useState<string | null>(null);
   const [allPlans, setAllPlans] = useState<BillingPlan[]>(() => LoyaltyService.getAllSubscriptionPlansSync());
+  const [platformPaymentConfig, setPlatformPaymentConfig] = useState<PlatformPaymentConfig | null>(null);
 
   // 🗓️ استنتاج دورة الفوترة الفعلية للمتجر (سنوي إذا كان متبقياً أكثر من 60 يوماً أو كان مدفوعاً سنوياً)
   const isStoreAnnual = useMemo(() => {
@@ -723,6 +936,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   const [privIsActive, setPrivIsActive] = useState(true);
   const [privIsHidden, setPrivIsHidden] = useState(false);
   const [privActionSuccess, setPrivActionSuccess] = useState<string | null>(null);
+  const [privFormError, setPrivFormError] = useState<string | null>(null);
+  const [isSavingPrivilege, setIsSavingPrivilege] = useState(false);
 
   // Customer CRM State
   const [customerSearchQuery, setCustomerSearchQuery] = useState('');
@@ -731,20 +946,26 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   const [selectedCustomerForAdjust, setSelectedCustomerForAdjust] = useState<Customer | null>(null);
   const [adjustPointsDelta, setAdjustPointsDelta] = useState<number | ''>(0);
   const [adjustPointsReason, setAdjustPointsReason] = useState('مكافأة ولاء خاصة');
+  const [adjustPointsError, setAdjustPointsError] = useState<string | null>(null);
+  const [isAdjustingPoints, setIsAdjustingPoints] = useState(false);
   const [isEditCustomerOpen, setIsEditCustomerOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const [editCustomerName, setEditCustomerName] = useState('');
   const [editCustomerPhone, setEditCustomerPhone] = useState('');
   const [editCustomerSpecialDate, setEditCustomerSpecialDate] = useState('');
   const [editCustomerSpecialDateType, setEditCustomerSpecialDateType] = useState('');
+  const [editSpecialDatePolicy, setEditSpecialDatePolicy] = useState<'auto' | 'defer_next_year' | 'allow_current_year'>('auto');
+  const [isMarkingSpecialGift, setIsMarkingSpecialGift] = useState(false);
   const [customerActionSuccess, setCustomerActionSuccess] = useState<string | null>(null);
 
-  // Customer In-App Notification Modal State
+  // Customer In-App & Lock-Screen Notification Modal State
   const [isCustomerNotificationOpen, setIsCustomerNotificationOpen] = useState(false);
   const [selectedCustomerForNotification, setSelectedCustomerForNotification] = useState<Customer | null>(null);
+  const [isCustomerBroadcastMode, setIsCustomerBroadcastMode] = useState(false);
   const [customerNotifTitle, setCustomerNotifTitle] = useState('');
   const [customerNotifBody, setCustomerNotifBody] = useState('');
   const [customerNotifSound, setCustomerNotifSound] = useState<'notification' | 'commission' | 'redeem' | 'success'>('notification');
+  const [markNotifAsSpecialClaimed, setMarkNotifAsSpecialClaimed] = useState(false);
   const [isSendingCustomerNotif, setIsSendingCustomerNotif] = useState(false);
 
   // Add Staff Modal State & Limits
@@ -928,6 +1149,16 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   // 🛡️ Strict Trial Detection: Any unpaid store (setup_fee_paid === false) is in trial unless explicitly suspended
   const isTrial = !isPaidActive && !isStoreSuspended;
 
+  const storeTrialDays = useMemo(() => {
+    if (store.trial_start_date && store.trial_end_date) {
+      const diff = Math.round(
+        (new Date(store.trial_end_date).getTime() - new Date(store.trial_start_date).getTime()) / 86400000
+      );
+      if (diff >= 0 && diff <= 30) return diff;
+    }
+    return Math.min(30, Math.max(0, Number(platformPaymentConfig?.default_trial_days ?? 7)));
+  }, [store.trial_start_date, store.trial_end_date, platformPaymentConfig?.default_trial_days]);
+
   // ⏱️ Live Precision Countdown Hook for Trial Banner (Days, Hours, Minutes, Seconds)
   const [trialCountdown, setTrialCountdown] = useState<{
     days: number;
@@ -946,7 +1177,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
         ? new Date(store.trial_end_date).getTime()
         : subscriptionInfo?.trialEndDate
         ? new Date(subscriptionInfo.trialEndDate).getTime()
-        : (store.trial_start_date ? new Date(store.trial_start_date).getTime() : now) + 14 * 86400000;
+        : (store.trial_start_date ? new Date(store.trial_start_date).getTime() : now) + storeTrialDays * 86400000;
 
       const diffMs = targetDate - now;
       if (diffMs <= 0) {
@@ -1071,9 +1302,15 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   useEffect(() => {
     if (currentStore?.id) {
       const session = LoyaltyService.getStaffSession(currentStore.id, 'admin', currentStore.slug);
-      setAuthenticatedAdmin(session);
+      if (session) {
+        setAuthenticatedAdmin(session);
+      } else if (isSuperAdminSession) {
+        setAuthenticatedAdmin(buildSuperAdminStaff(currentStore.id));
+      } else {
+        setAuthenticatedAdmin(null);
+      }
     }
-  }, [currentStore?.id, currentStore?.slug]);
+  }, [currentStore?.id, currentStore?.slug, isSuperAdminSession]);
 
   useEffect(() => {
     if (!currentStore?.id || !authenticatedAdmin) return;
@@ -1093,7 +1330,10 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
         if (event.type === 'SUBSCRIPTION_UPDATED' || event.type === 'PAYMENT_COMPLETED' || event.type === 'STORE_UPDATED') {
           debouncedSyncStoreAndSubscription(currentStore.id);
           LoyaltyService.getAllSubscriptionPlans().then((freshPlans) => {
-            if (freshPlans && freshPlans.length > 0) setAllPlans(freshPlans);
+            if (Array.isArray(freshPlans)) setAllPlans(freshPlans);
+          }).catch(() => {});
+          LoyaltyService.getPlatformPaymentConfig((currentStore as any)?.tenant_id).then((cfg) => {
+            if (cfg) setPlatformPaymentConfig(cfg);
           }).catch(() => {});
           return;
         }
@@ -1133,25 +1373,31 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     };
   }, [currentStore?.id, debouncedSyncStoreAndSubscription, debouncedSyncCoupons, debouncedSyncPointsAndCustomers]);
 
-  // 🔄 Live Plan Sync: Fetch latest billing plans directly from DB when visiting billing tab
+  // 🔄 Live Plan & Payment Policy Sync: Fetch latest billing plans & payment config from DB
   useEffect(() => {
     if (activeTab === 'settings' && settingsSection === 'billing') {
       LoyaltyService.getAllSubscriptionPlans().then((freshPlans) => {
-        if (freshPlans && freshPlans.length > 0) setAllPlans(freshPlans);
+        if (Array.isArray(freshPlans)) setAllPlans(freshPlans);
+      }).catch(() => {});
+      LoyaltyService.getPlatformPaymentConfig((store as any)?.tenant_id || (currentStore as any)?.tenant_id).then((cfg) => {
+        if (cfg) setPlatformPaymentConfig(cfg);
       }).catch(() => {});
     }
   }, [activeTab, settingsSection]);
 
-  // 🔗 Keep Browser URL cleanly in sync with ?store=...&portal=admin to preserve session on refresh
+  // 🔗 Keep Browser URL clean at /<slug>/admin (or /t/<tenant>/<slug>/admin) and strip stale ?store=&portal= params
   useEffect(() => {
     if (store?.slug && typeof window !== 'undefined') {
       try {
         const url = new URL(window.location.href);
-        const curStore = url.searchParams.get('store');
-        const curPortal = url.searchParams.get('portal');
-        if (curStore !== store.slug || curPortal !== 'admin') {
-          url.searchParams.set('store', store.slug);
-          url.searchParams.set('portal', 'admin');
+        const tenantMatch = url.pathname.match(/^(\/t\/[^/]+)/i);
+        const tenantPrefix = tenantMatch ? tenantMatch[1] : '';
+        const expectedPath = `${tenantPrefix}/${store.slug}/admin`;
+        const hasLegacyParams = url.searchParams.has('store') || url.searchParams.has('portal');
+        if (url.pathname !== expectedPath || hasLegacyParams) {
+          url.pathname = expectedPath;
+          url.searchParams.delete('store');
+          url.searchParams.delete('portal');
           window.history.replaceState({}, '', url.toString());
         }
       } catch {}
@@ -1345,7 +1591,10 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     if (!currentStore?.id) return;
     setLoading(true);
     LoyaltyService.getAllSubscriptionPlans().then((freshPlans) => {
-      if (freshPlans && freshPlans.length > 0) setAllPlans(freshPlans);
+      if (Array.isArray(freshPlans)) setAllPlans(freshPlans);
+    }).catch(() => {});
+    LoyaltyService.getPlatformPaymentConfig((store as any)?.tenant_id || (currentStore as any)?.tenant_id).then((cfg) => {
+      if (cfg) setPlatformPaymentConfig(cfg);
     }).catch(() => {});
 
     try {
@@ -1372,6 +1621,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       setCustomDomain(activeStore.custom_domain || '');
       setManagerName(activeStore.manager_name || '');
       setManagerContact(activeStore.manager_contact || '');
+      setCredPhone(activeStore.manager_contact || '');
       setPrimaryColor(activeStore.primary_color || '#0F172A');
       setSecondaryColor(activeStore.secondary_color || '#F59E0B');
       setThemeMode(activeStore.theme_mode || 'light');
@@ -1381,8 +1631,14 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       setPointsPerRiyal(activeStore.points_per_riyal || 1.0);
       setStoreLogoUrl(activeStore.logo_url || '');
       setSliderImages(activeStore.slider_images || []);
-      setWelcomeGiftType(activeStore.welcome_gift_type || 'POINTS');
-      setWelcomePoints(activeStore.welcome_points ?? 50);
+      const activeMode = activeStore.fulfillment_settings?.wallet_pass_config?.loyalty_mode;
+      const syncedWelcome = normalizeWelcomeGiftForMode(
+        activeMode,
+        activeStore.welcome_gift_type,
+        activeStore.welcome_points
+      );
+      setWelcomeGiftType(syncedWelcome.welcomeGiftType);
+      setWelcomePoints(syncedWelcome.welcomePoints);
       setWelcomeOfferTitle(activeStore.welcome_offer_title || '');
       setAdminPinCode(activeStore.admin_pin || '9999');
       setMaxCashierInvoiceAmount(activeStore.max_cashier_invoice_amount ?? 500);
@@ -1422,6 +1678,15 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
       // جلب إعدادات المنصة العامة (Zero-Trust لمعرف البوت وبوابات الواتساب)
       LoyaltyService.getPublicPlatformIntegrations().then(setPublicIntegrations).catch(() => {});
+      LoyaltyService.getStoreLoyaltyLockStatus(activeStore.id)
+        .then((res) =>
+          setLoyaltyLockStatus({
+            is_locked: res.is_locked,
+            active_balance_customers: res.active_balance_customers,
+            has_loyalty_events: res.has_loyalty_events,
+          })
+        )
+        .catch(() => {});
 
       // إيقاف شاشة التحميل فوراً ليتمكن التاجر من استخدام المنصة فوراً
       setLoading(false);
@@ -1454,23 +1719,130 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   // ==========================================
   // 💳 SaaS Subscription Payment Handlers (Sandbox & Live)
   // ==========================================
-  const handlePaySetupFee = (_paymentMethod: string = 'mada') => {
+  const isWhatsappTransferMode =
+    platformPaymentConfig?.subscription_payment_mode === 'whatsapp_transfer' ||
+    platformPaymentConfig?.enabled === false;
+  const isLiveOnlineGateway =
+    !isWhatsappTransferMode &&
+    platformPaymentConfig?.mode === 'live' &&
+    platformPaymentConfig?.provider !== 'sandbox';
+  const showPlansInStoreAdmin = platformPaymentConfig?.show_plans_in_store_admin !== false;
+  const agencyWhatsappNumber = normalizeWhatsappPhone(
+    platformPaymentConfig?.subscription_whatsapp || getActiveTenantConfig().supportWhatsapp
+  );
+
+  const resolveActivePlanForCheckout = (cycle: 'MONTHLY' | 'YEARLY' = merchantBillingCycle) => {
+    const activePlans = allPlans
+      .filter((p) => p.active !== false)
+      .sort((a, b) => (a.tier_level ?? 1) - (b.tier_level ?? 1));
+    const matched =
+      activePlans.find(
+        (p) =>
+          store.subscription_plan &&
+          (p.name === store.subscription_plan ||
+            store.subscription_plan.includes(p.name) ||
+            p.name.includes(store.subscription_plan))
+      ) || activePlans[0];
+
+    if (matched) {
+      const monthly = Number(matched.monthly_amount ?? matched.amount ?? 0);
+      const yearly = Number(matched.yearly_amount ?? monthly * 10);
+      return {
+        plan: matched,
+        planName: matched.name,
+        amount: cycle === 'YEARLY' ? yearly : monthly,
+      };
+    }
+
+    const fallbackAmt =
+      subscriptionInfo?.renewalAmount && subscriptionInfo.renewalAmount > 0
+        ? Number(subscriptionInfo.renewalAmount)
+        : Number((store as any).renewal_amount || 0);
+    return {
+      plan: undefined,
+      planName: store.subscription_plan || 'الباقة الأساسية',
+      amount: fallbackAmt,
+    };
+  };
+
+  const openSubscriptionWhatsapp = (
+    planName: string,
+    cycle: 'MONTHLY' | 'YEARLY',
+    amountValue: number,
+    unusedCreditAmount: number = 0
+  ) => {
+    const tenantCfg = getActiveTenantConfig();
+    const lines = [
+      `السلام عليكم، أرغب بالاشتراك في باقة «${planName}» لمتجر «${store.name}» في منصة ${tenantCfg.brandName}:`,
+      `- كود / رابط المتجر: ${store.store_code || store.slug} (/${store.slug})`,
+      `- الباقة المطلوبة: ${planName}`,
+      `- الدورة: ${cycle === 'YEARLY' ? 'سنوي (12 شهر)' : 'شهري'}`,
+      unusedCreditAmount > 0 ? `- رصيد الباقة السابقة المخصوم: ${unusedCreditAmount.toLocaleString()} ر.س` : null,
+      amountValue > 0 ? `- قيمة الاشتراك المطلوبة: ${amountValue.toLocaleString()} ر.س` : null,
+      store.referral_code ? `- كود الشريك / المسوق: ${store.referral_code}` : null,
+      'يرجى تزويدي بتفاصيل التفعيل.',
+    ].filter(Boolean);
+    const url = `https://wa.me/${agencyWhatsappNumber}?text=${encodeURIComponent(lines.join('\n'))}`;
+    window.open(url, '_blank', 'noopener,noreferrer');
+  };
+
+  const openSubscriptionCheckoutOrWhatsapp = (opts: {
+    planName: string;
+    cycle: 'MONTHLY' | 'YEARLY';
+    amount: number;
+    title: string;
+    itemDescription: string;
+    invoiceType: 'setup' | 'renewal' | 'upgrade';
+    planId?: string;
+    unusedCreditAmount?: number;
+  }) => {
+    if (isWhatsappTransferMode) {
+      openSubscriptionWhatsapp(opts.planName, opts.cycle, opts.amount, opts.unusedCreditAmount || 0);
+      return;
+    }
+    if (isLiveOnlineGateway && !platformPaymentConfig?.public_key?.trim()) {
+      alert('بوابة الدفع الإلكتروني الحية غير مكتملة المفاتيح بعد — يرجى التواصل مع إدارة الوكالة أو استخدام التحويل البنكي.');
+      return;
+    }
     setSandboxPaymentConfig({
       isOpen: true,
-      title: 'سداد رسوم التأسيس واشتراك المتجر',
-      itemDescription: 'رسوم تأسيس المتجر + اشتراك الشهر الأول مجاناً 🎁',
-      amount: 500,
+      title: opts.title,
+      itemDescription: opts.itemDescription,
+      amount: opts.amount,
+      invoiceType: opts.invoiceType,
+      planId: opts.planId,
+      billingCycle: opts.cycle,
+    });
+  };
+
+  const handlePaySetupFee = (_paymentMethod: string = 'mada') => {
+    const resolved = resolveActivePlanForCheckout(merchantBillingCycle);
+    openSubscriptionCheckoutOrWhatsapp({
+      planName: resolved.planName,
+      cycle: merchantBillingCycle,
+      amount: resolved.amount || 500,
+      title: `اشتراك متجر [${store.name}] في ${resolved.planName}`,
+      itemDescription: `تفعيل باقة ${resolved.planName} (${merchantBillingCycle === 'YEARLY' ? 'سنوي +365 يوماً' : 'شهري +30 يوماً'})`,
       invoiceType: 'setup',
+      planId: resolved.plan?.id || resolved.plan?.code,
     });
   };
 
   const handlePayRenewal = (_paymentMethod: string = 'mada') => {
-    setSandboxPaymentConfig({
-      isOpen: true,
-      title: 'تجديد اشتراك المتجر الشهري',
-      itemDescription: 'تجديد باقة المتجر (+30 يوماً إضافية)',
-      amount: subscriptionInfo?.renewalAmount || 195,
+    const activePlans = allPlans.filter((p) => p.active !== false);
+    if (!isStoreSuspended && showPlansInStoreAdmin && activePlans.length > 0) {
+      handleNavigateToBilling();
+      return;
+    }
+    const resolved = resolveActivePlanForCheckout(merchantBillingCycle);
+    openSubscriptionCheckoutOrWhatsapp({
+      planName: resolved.planName,
+      cycle: merchantBillingCycle,
+      amount: resolved.amount,
+      title: `اشتراك متجر [${store.name}] في ${resolved.planName}`,
+      itemDescription: `تفعيل باقة ${resolved.planName} (${merchantBillingCycle === 'YEARLY' ? '+365 يوماً' : '+30 يوماً إضافية'})`,
       invoiceType: 'renewal',
+      planId: resolved.plan?.id || resolved.plan?.code,
     });
   };
 
@@ -1518,19 +1890,21 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   const handleConfirmUpgradeCheckout = () => {
     if (!upgradeBreakdownModal) return;
     const { plan, targetCycle, netAmount, unusedCredit } = upgradeBreakdownModal;
+
+    setUpgradeBreakdownModal(null);
     const desc = unusedCredit > 0
       ? `ترقية إلى "${plan.name}" ودفع فرق الباقة (${netAmount.toLocaleString()} ر.س مع خصم ${unusedCredit.toLocaleString()} ر.س رصيد باقتك السابقة)`
       : `تفعيل باقة "${plan.name}" ومميزاتها المتقدمة (${targetCycle === 'YEARLY' ? 'سنوي - شامل شهرين مجاناً 🎁' : 'شهري'})`;
 
-    setUpgradeBreakdownModal(null);
-    setSandboxPaymentConfig({
-      isOpen: true,
-      title: `ترقية باقة المتجر إلى ${plan.name} (${targetCycle === 'YEARLY' ? 'سنوي' : 'شهري'})`,
-      itemDescription: desc,
+    openSubscriptionCheckoutOrWhatsapp({
+      planName: plan.name,
+      cycle: targetCycle,
       amount: netAmount,
+      unusedCreditAmount: unusedCredit,
+      title: `اشتراك / ترقية متجر [${store.name}] إلى ${plan.name} (${targetCycle === 'YEARLY' ? 'سنوي' : 'شهري'})`,
+      itemDescription: desc,
       invoiceType: 'upgrade',
       planId: plan.id || plan.code,
-      billingCycle: targetCycle,
     });
   };
 
@@ -1728,12 +2102,15 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     setSettingsSavedMessage(null);
 
     try {
+      const normalizedGift = normalizeWelcomeGiftForMode(
+        currentWalletConfig.loyalty_mode,
+        welcomeGiftType,
+        welcomePoints
+      );
       const updated = await LoyaltyService.updateStoreSettings(store.id, {
         name: storeName.trim(),
         slug: store.slug, // 🔒 المقفل أمنياً - يتم تغييره حصراً من لوحة المالك
         custom_domain: store.custom_domain, // 🔒 المقفل أمنياً - يتم ربطه حصراً من لوحة المالك
-        manager_name: managerName.trim() || store.manager_name,
-        manager_contact: store.manager_contact || (store as any).phone, // 🔒 المقفل أمنياً - يتم تحديثه حصراً من لوحة المالك
         primary_color: primaryColor,
         secondary_color: secondaryColor,
         theme_mode: themeMode,
@@ -1743,11 +2120,15 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
         points_per_riyal: Number(pointsPerRiyal),
         logo_url: storeLogoUrl,
         slider_images: sliderImages,
-        welcome_gift_type: welcomeGiftType,
-        welcome_points: welcomePoints === '' ? 0 : Number(welcomePoints),
+        welcome_gift_type: normalizedGift.welcomeGiftType,
+        welcome_points:
+          normalizedGift.welcomeGiftType === 'POINTS'
+            ? normalizedGift.welcomePoints === ''
+              ? 0
+              : Number(normalizedGift.welcomePoints)
+            : Number(normalizedGift.welcomePoints || 0),
         welcome_offer_title: welcomeOfferTitle.trim(),
         max_cashier_invoice_amount: maxCashierInvoiceAmount === '' ? 500 : Number(maxCashierInvoiceAmount),
-        admin_pin: adminPinCode.trim() || '9999',
         catalog_enabled: catalogEnabled,
         enable_orders: enableOrders,
         enable_bookings: enableBookings,
@@ -1766,15 +2147,6 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
           bookings_payment_policy: bookingsPaymentPolicy,
         },
       });
-
-      // Synchronize Admin staff record PIN if exists
-      const adminStaff = staffList.find((s) => s.role === 'admin');
-      if (adminStaff && adminPinCode.trim() && adminStaff.pin_code !== adminPinCode.trim()) {
-        await LoyaltyService.updateStoreStaff(adminStaff.id, { pin_code: adminPinCode.trim() });
-        setStaffList(
-          staffList.map((s) => (s.id === adminStaff.id ? { ...s, pin_code: adminPinCode.trim() } : s))
-        );
-      }
 
       setStore(updated);
       saveActiveStoreBranding(updated);
@@ -2688,6 +3060,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     setPrivLogoStats(null);
     setPrivIsActive(true);
     setPrivIsHidden(false);
+    setPrivFormError(null);
     setIsPrivilegeModalOpen(true);
   };
 
@@ -2696,7 +3069,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     setPrivTitleInput(p.title);
     setPrivDescInput(p.description || '');
     setPrivRequiredTierId(p.required_tier_id);
-    setPrivCostPoints(p.cost_points ?? 50);
+    setPrivCostPoints(p.cost_points ?? (currentWalletConfig.loyalty_mode === 'stamps' ? 0 : 50));
     setPrivQuantityLimit(p.quantity_limit ?? '');
     setPrivPerCustomerLimit(p.per_customer_limit ?? '');
     setPrivStartTime(p.valid_start_time || '');
@@ -2705,6 +3078,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     setPrivLogoStats(null);
     setPrivIsActive(p.is_active);
     setPrivIsHidden(p.is_hidden || false);
+    setPrivFormError(null);
     setIsPrivilegeModalOpen(true);
   };
 
@@ -2712,12 +3086,16 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     e.preventDefault();
     if (!privTitleInput.trim() || privCostPoints === '') return;
 
+    setIsSavingPrivilege(true);
+    setPrivFormError(null);
     try {
+      const resolvedTierId = loyaltyCopy.supportsTiers ? (privRequiredTierId || tiers[0]?.id || null) : null;
       if (editingPrivilege) {
         const updated = await LoyaltyService.updatePrivilege(editingPrivilege.id, {
+          store_id: store.id,
           title: privTitleInput.trim(),
           description: privDescInput.trim() || null,
-          required_tier_id: privRequiredTierId || tiers[0]?.id,
+          required_tier_id: resolvedTierId as any,
           cost_points: Number(privCostPoints),
           quantity_limit: privQuantityLimit === '' ? null : Number(privQuantityLimit),
           per_customer_limit: privPerCustomerLimit === '' ? null : Number(privPerCustomerLimit),
@@ -2727,14 +3105,14 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
           is_active: privIsActive,
           is_hidden: privIsHidden,
         });
-        setPrivileges(privileges.map((p) => (p.id === editingPrivilege.id ? updated : p)));
+        setPrivileges((prev) => prev.map((p) => (p.id === editingPrivilege.id ? updated : p)));
         setPrivActionSuccess(`تم تحديث الامتياز: "${updated.title}"`);
       } else {
         const created = await LoyaltyService.createPrivilege({
           store_id: store.id,
           title: privTitleInput.trim(),
           description: privDescInput.trim() || null,
-          required_tier_id: privRequiredTierId || tiers[0]?.id,
+          required_tier_id: resolvedTierId as any,
           cost_points: Number(privCostPoints),
           quantity_limit: privQuantityLimit === '' ? null : Number(privQuantityLimit),
           per_customer_limit: privPerCustomerLimit === '' ? null : Number(privPerCustomerLimit),
@@ -2745,7 +3123,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
           is_active: privIsActive,
           is_hidden: privIsHidden,
         });
-        setPrivileges([created, ...privileges]);
+        setPrivileges((prev) => [created, ...prev]);
         setPrivActionSuccess(`تم إضافة الامتياز الجديد: "${created.title}"`);
         // 🎯 ربط الكوبون الجديد تلقائياً بجائزة بطاقة الأختام إن لم تكن مربوطة
         if (currentWalletConfig.loyalty_mode === 'stamps' && !currentWalletConfig.stamps_reward_privilege_id) {
@@ -2759,41 +3137,49 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       setTimeout(() => setPrivActionSuccess(null), 4000);
     } catch (err: any) {
       console.error(err);
+      setPrivFormError(
+        err?.message || 'تعذر حفظ العرض في السحابة، يرجى التحقق من جلسة المدير والمحاولة مجدداً'
+      );
+    } finally {
+      setIsSavingPrivilege(false);
     }
   };
 
   const handleDeletePrivilege = async (id: string, title: string) => {
     if (confirm(`هل أنت متأكد من حذف الامتياز "${title}"؟`)) {
       try {
-        await LoyaltyService.deletePrivilege(id);
-        setPrivileges(privileges.filter((p) => p.id !== id));
+        await LoyaltyService.deletePrivilege(id, store.id);
+        setPrivileges((prev) => prev.filter((p) => p.id !== id));
         setPrivActionSuccess(`تم حذف الامتياز: "${title}"`);
         setTimeout(() => setPrivActionSuccess(null), 3500);
       } catch (err: any) {
         console.error(err);
+        alert(err?.message || 'تعذر حذف العرض من السحابة');
       }
     }
   };
 
   const handleTogglePrivilegeActive = async (p: Privilege) => {
     try {
-      const newStatus = await LoyaltyService.togglePrivilegeActive(p.id, p.is_active);
-      setPrivileges(privileges.map((item) => (item.id === p.id ? { ...item, is_active: newStatus } : item)));
+      const newStatus = await LoyaltyService.togglePrivilegeActive(p.id, p.is_active, store.id);
+      setPrivileges((prev) => prev.map((item) => (item.id === p.id ? { ...item, is_active: newStatus } : item)));
       setPrivActionSuccess(newStatus ? `تم تفعيل "${p.title}"` : `تم إيقاف "${p.title}"`);
       setTimeout(() => setPrivActionSuccess(null), 3500);
     } catch (err: any) {
       console.error(err);
+      alert(err?.message || 'تعذر تغيير حالة العرض في السحابة');
     }
   };
 
   const handleTogglePrivilegeHidden = async (p: Privilege) => {
     try {
-      const newHidden = await LoyaltyService.togglePrivilegeHidden(p.id, p.is_hidden);
-      setPrivileges(privileges.map((item) => (item.id === p.id ? { ...item, is_hidden: newHidden } : item)));
+      const newHidden = await LoyaltyService.togglePrivilegeHidden(p.id, p.is_hidden, store.id);
+      setPrivileges((prev) => prev.map((item) => (item.id === p.id ? { ...item, is_hidden: newHidden } : item)));
       setPrivActionSuccess(newHidden ? `تم إخفاء "${p.title}" عن العملاء` : `تم إظهار "${p.title}" للعملاء`);
       setTimeout(() => setPrivActionSuccess(null), 3500);
     } catch (err: any) {
       console.error(err);
+      alert(err?.message || 'تعذر تغيير ظهور العرض في السحابة');
     }
   };
 
@@ -2817,11 +3203,16 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   };
 
   const handleOpenEditCustomer = (cust: Customer) => {
+    const curYear = new Date().getFullYear();
+    const alreadyClaimedThisYear =
+      cust.special_date_claimed_year === curYear ||
+      (cust.special_date_next_eligible_year ?? 0) > curYear;
     setEditingCustomer(cust);
     setEditCustomerName(cust.name || '');
     setEditCustomerPhone(cust.phone || '');
     setEditCustomerSpecialDate(cust.special_date || '');
     setEditCustomerSpecialDateType(cust.special_date_type || 'يوم ميلادي');
+    setEditSpecialDatePolicy(alreadyClaimedThisYear ? 'defer_next_year' : 'auto');
     setIsEditCustomerOpen(true);
   };
 
@@ -2830,25 +3221,58 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     if (!editingCustomer) return;
 
     try {
-      const updated = await LoyaltyService.updateCustomer(editingCustomer.id, {
+      const updated = await LoyaltyService.adminUpdateCustomerSpecialDate(store.id, {
+        customerId: editingCustomer.id,
         name: editCustomerName.trim() || null,
         phone: editCustomerPhone.trim() || editingCustomer.phone,
-        special_date: editCustomerSpecialDate.trim() || null,
-        special_date_type: editCustomerSpecialDate.trim() ? editCustomerSpecialDateType.trim() || null : null,
+        specialDate: editCustomerSpecialDate.trim(),
+        specialDateType: editCustomerSpecialDate.trim()
+          ? editCustomerSpecialDateType.trim() || 'يوم ميلادي'
+          : null,
+        giftPolicy: editSpecialDatePolicy,
       });
       setCustomers(customers.map((c) => (c.id === editingCustomer.id ? { ...c, ...updated } : c)));
-      setCustomerActionSuccess(`تم تحديث بيانات العميل: ${updated.name || updated.phone}`);
+      const policyNote =
+        editSpecialDatePolicy === 'defer_next_year'
+          ? ` (مع ترحيل استحقاق الهدية لعام ${updated.special_date_next_eligible_year || new Date().getFullYear() + 1})`
+          : editSpecialDatePolicy === 'allow_current_year'
+          ? ` (مع إتاحة الهدية في العام الحالي ${new Date().getFullYear()})`
+          : '';
+      setCustomerActionSuccess(`تم تحديث بيانات العميل: ${updated.name || updated.phone}${policyNote}`);
       setIsEditCustomerOpen(false);
-      setTimeout(() => setCustomerActionSuccess(null), 3500);
-    } catch (e) {
-      console.error(e);
+      setTimeout(() => setCustomerActionSuccess(null), 4000);
+    } catch (err: any) {
+      alert(err?.message || 'تعذر تحديث بيانات العميل');
+    }
+  };
+
+  const handleMarkSpecialGiftClaimedNow = async () => {
+    if (!editingCustomer) return;
+    setIsMarkingSpecialGift(true);
+    try {
+      const updated = await LoyaltyService.adminUpdateCustomerSpecialDate(store.id, {
+        customerId: editingCustomer.id,
+        giftPolicy: 'mark_claimed',
+      });
+      setEditingCustomer({ ...editingCustomer, ...updated });
+      setCustomers((prev) => prev.map((c) => (c.id === editingCustomer.id ? { ...c, ...updated } : c)));
+      setEditSpecialDatePolicy('defer_next_year');
+      setCustomerActionSuccess(
+        `✅ تم توثيق صرف هدية المناسبة لعام ${new Date().getFullYear()} للعميل (${updated.name || updated.phone}) وترحيل الاستحقاق تلقائياً لعام ${updated.special_date_next_eligible_year || new Date().getFullYear() + 1}`
+      );
+      setTimeout(() => setCustomerActionSuccess(null), 4500);
+    } catch (err: any) {
+      alert(err?.message || 'تعذر توثيق صرف هدية المناسبة');
+    } finally {
+      setIsMarkingSpecialGift(false);
     }
   };
 
   const handleOpenAdjustPoints = (cust: Customer) => {
     setSelectedCustomerForAdjust(cust);
     setAdjustPointsDelta('');
-    setAdjustPointsReason('مكافأة ولاء خاصة');
+    setAdjustPointsReason(loyaltyCopy.defaultAdjustReason);
+    setAdjustPointsError(null);
     setIsAdjustPointsOpen(true);
   };
 
@@ -2856,8 +3280,15 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     e.preventDefault();
     if (!selectedCustomerForAdjust || adjustPointsDelta === '') return;
 
+    const delta = Number(adjustPointsDelta);
+    if (!Number.isFinite(delta) || delta === 0) {
+      setAdjustPointsError('يرجى إدخال قيمة صحيحة غير صفرية للتعديل');
+      return;
+    }
+
+    setIsAdjustingPoints(true);
+    setAdjustPointsError(null);
     try {
-      const delta = Number(adjustPointsDelta);
       const updated = await LoyaltyService.adjustCustomerPoints(
         store.id,
         selectedCustomerForAdjust.id,
@@ -2865,18 +3296,25 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
         adjustPointsReason,
         authenticatedAdmin?.name || 'مدير المتجر'
       );
-      setCustomers(customers.map((c) => (c.id === selectedCustomerForAdjust.id ? { ...c, ...updated } : c)));
+      setCustomers((prev) =>
+        prev.map((c) => (c.id === selectedCustomerForAdjust.id ? { ...c, ...updated } : c))
+      );
       const updatedLogs = await LoyaltyService.getAuditLogs(store.id);
       setAuditLogs(updatedLogs);
       setCustomerActionSuccess(
-        `تم ${delta >= 0 ? `إضافة +${delta}` : `خصم ${delta}`} نقطة لحساب ${
+        `تم ${delta >= 0 ? 'إضافة' : 'خصم'} ${loyaltyCopy.formatDelta(delta)} لحساب ${
           selectedCustomerForAdjust.name || selectedCustomerForAdjust.phone
         }`
       );
       setIsAdjustPointsOpen(false);
       setTimeout(() => setCustomerActionSuccess(null), 4000);
-    } catch (e) {
-      console.error(e);
+    } catch (err: any) {
+      console.error('Adjust customer balance error:', err);
+      setAdjustPointsError(
+        err?.message || 'تعذر تنفيذ التعديل في السيرفر، تأكد من صلاحية الجلسة وحاول مجدداً'
+      );
+    } finally {
+      setIsAdjustingPoints(false);
     }
   };
 
@@ -2884,25 +3322,38 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     const tierName =
       tiers
         .filter((t) => t.required_xp <= cust.lifetime_xp)
-        .sort((a, b) => b.required_xp - a.required_xp)[0]?.tier_name || 'ضيف';
+        .sort((a, b) => b.required_xp - a.required_xp)[0]?.tier_name || null;
 
-    const specialDateLine = cust.special_date
-      ? `\n🎉 نتمنى لك أجمل الأوقات بمناسبة (${cust.special_date_type || 'يومك المفضل'}) القادم في ${cust.special_date}!`
-      : '';
-
-    const text = encodeURIComponent(
-      `أهلاً بك يا ${cust.name || 'عميلنا العزيز'}! 🌟\nيسعدنا تواصلك مع ${store.name}.${specialDateLine}\nرصيدك الحالي هو: ${cust.wallet_balance} نقطة (مكانتك: ${tierName}).\nنسعد بزيارتك القادمة للاستمتاع بحصرياتك وامتيازاتك ✨`
-    );
-    const cleanPhone = cust.phone.replace(/\D/g, '');
-    const intlPhone = cleanPhone.startsWith('0') ? '966' + cleanPhone.substring(1) : cleanPhone;
-    window.open(`https://wa.me/${intlPhone}?text=${text}`, '_blank');
+    const msg = buildCustomerDirectWhatsAppMessage({
+      storeName: store.name,
+      storeSlug: store.slug,
+      origin: typeof window !== 'undefined' ? window.location.origin : 'https://myradar.sarl',
+      customerName: cust.name,
+      balance: cust.wallet_balance,
+      loyaltyMode: currentWalletConfig.loyalty_mode,
+      stampsTarget: stampsTargetCount,
+      stampsRewardTitle: currentWalletConfig.stamps_reward_title,
+      tierName: tierName && !/ضيف|guest/i.test(tierName) ? tierName : null,
+      specialDate: cust.special_date,
+      specialDateType: cust.special_date_type,
+      isRescue: false,
+    });
+    window.open(buildSafeWhatsAppUrl(cust.phone, msg), '_blank');
   };
 
   const handleOpenCustomerNotification = (cust: Customer) => {
+    setIsCustomerBroadcastMode(false);
     setSelectedCustomerForNotification(cust);
+    setMarkNotifAsSpecialClaimed(false);
     if (cust.special_date) {
       setCustomerNotifTitle(`تهنئة بمناسبة ${cust.special_date_type || 'يومك المميز'} 🎉`);
       setCustomerNotifBody(`أهلاً بك يا ${cust.name || 'عميلنا العزيز'}! 🌸 يسعدنا في ${store.name} مشاركتك فرحتك بيومك المفضل، تنتظرك مفاجأة وضيافة خاصة في زيارتك القادمة ✨`);
+    } else if (loyaltyCopy.isStamps) {
+      setCustomerNotifTitle(`هدية أختام وعرض حصري لك من ${store.name} 🎁`);
+      setCustomerNotifBody(`أهلاً بك يا ${cust.name || 'عميلنا العزيز'}! يسعدنا منحك أختام ولاء إضافية ومكافآت مميزة في بطاقتك.`);
+    } else if (loyaltyCopy.isCashback) {
+      setCustomerNotifTitle(`هدية رصيد وعرض حصري لك من ${store.name} 🎁`);
+      setCustomerNotifBody(`أهلاً بك يا ${cust.name || 'عميلنا العزيز'}! يسعدنا إضافة رصيد ولاء ومكافآت مميزة في محفظتك.`);
     } else {
       setCustomerNotifTitle(`هدية وعرض حصري لك من ${store.name} 🎁`);
       setCustomerNotifBody(`أهلاً بك يا ${cust.name || 'عميلنا العزيز'}! يسعدنا إهداؤك نقاط ولاء ومكافآت مميزة في محفظتك.`);
@@ -2911,51 +3362,125 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     setIsCustomerNotificationOpen(true);
   };
 
+  const handleOpenBroadcastCustomerNotification = () => {
+    setIsCustomerBroadcastMode(true);
+    setSelectedCustomerForNotification(null);
+    setMarkNotifAsSpecialClaimed(false);
+    setCustomerNotifTitle(`عرض خاص لك من ${store.name} 🎁`);
+    setCustomerNotifBody(`عميلنا العزيز! يسرنا في ${store.name} تقديم عرض خاص لك. زرنا اليوم واستمتع بمكافآتك!`);
+    setCustomerNotifSound('notification');
+    setIsCustomerNotificationOpen(true);
+  };
+
   const handleSendCustomerNotification = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedCustomerForNotification || !customerNotifTitle.trim() || !customerNotifBody.trim()) return;
+    if (!isCustomerBroadcastMode && !selectedCustomerForNotification) return;
+    if (!customerNotifTitle.trim() || !customerNotifBody.trim()) return;
 
     setIsSendingCustomerNotif(true);
     try {
       const cust = selectedCustomerForNotification;
-      const eventId = `notif_cust_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+      const cleanTitle = customerNotifTitle.trim();
+      const cleanBody = customerNotifBody.trim();
+      const targetType = isCustomerBroadcastMode ? 'all_customers' : 'customer';
 
-      // 1. Emit realtime event targeted specifically to this customer
+      // 1. Persist in PostgreSQL (also updates store_customers.latest_notification_* & bumps Apple PassKit pass_updated_at)
+      const cloudRes = await LoyaltyService.sendPortalNotificationCloud({
+        targetType,
+        title: cleanTitle,
+        body: cleanBody,
+        storeId: store.id,
+        targetId: isCustomerBroadcastMode ? null : cust?.id || null,
+        targetPhone: isCustomerBroadcastMode ? null : cust?.phone || null,
+        senderPortal: 'store',
+        senderName: store.name,
+        soundType: customerNotifSound,
+        tenantId: (store as any).tenant_id || getActiveTenantConfig().tenantId || null,
+      });
+
+      const eventId = cloudRes.id || `notif_cust_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+
+      // 2. Emit realtime event to connected Web/PWA clients
       LoyaltyEvents.emit({
         eventId,
         type: 'CUSTOM_NOTIFICATION',
         storeId: store.id,
-        targetType: 'customer',
-        targetId: cust.id,
-        phone: cust.phone,
-        title: customerNotifTitle.trim(),
-        message: customerNotifBody.trim(),
+        targetType,
+        targetId: isCustomerBroadcastMode ? undefined : cust?.id,
+        phone: isCustomerBroadcastMode ? undefined : cust?.phone,
+        title: cleanTitle,
+        message: cleanBody,
         soundType: customerNotifSound,
       });
 
-      // 2. Persist in scoped customer inbox storage
-      saveInboxNotification(
-        {
-          id: eventId,
-          title: customerNotifTitle.trim(),
-          body: customerNotifBody.trim(),
-          soundType: customerNotifSound,
-          targetType: 'customer',
-          targetId: cust.id,
-          storeId: store.id,
-          userPhone: cust.phone,
-          portal: 'customer',
-        },
-        {
-          portal: 'customer',
-          storeId: store.id,
-          userPhone: cust.phone,
-        }
+      // 3. Mirror in local inbox fallback for single customer preview/same-device
+      if (!isCustomerBroadcastMode && cust?.phone) {
+        saveInboxNotification(
+          {
+            id: eventId,
+            title: cleanTitle,
+            body: cleanBody,
+            soundType: customerNotifSound,
+            targetType: 'customer',
+            targetId: cust.id,
+            storeId: store.id,
+            userPhone: cust.phone,
+            userId: cust.id,
+            portal: 'customer',
+          },
+          {
+            portal: 'customer',
+            storeId: store.id,
+            userPhone: cust.phone,
+            userId: cust.id,
+          }
+        );
+      }
+
+      // 4. Fire real Lock-Screen Pushes to Apple Wallet (APNs mTLS) & Google Wallet (TEXT_AND_NOTIFY)
+      const walletPush = await LoyaltyService.sendWalletCustomNotificationPush(
+        store.id,
+        isCustomerBroadcastMode ? null : cust?.id || null,
+        isCustomerBroadcastMode ? null : cust?.phone || null,
+        cleanTitle,
+        cleanBody,
+        isCustomerBroadcastMode
       );
 
-      setCustomerActionSuccess(`تم إرسال الإشعار الفوري بنجاح إلى محفظة: ${cust.name || cust.phone} 🔔`);
+      if (!isCustomerBroadcastMode && cust && markNotifAsSpecialClaimed && cust.special_date) {
+        try {
+          const updated = await LoyaltyService.adminUpdateCustomerSpecialDate(store.id, {
+            customerId: cust.id,
+            giftPolicy: 'mark_claimed',
+          });
+          setCustomers((prev) => prev.map((c) => (c.id === cust.id ? { ...c, ...updated } : c)));
+        } catch {}
+      }
+
+      const appleNote =
+        walletPush.apple.sent > 0
+          ? ` + Apple Wallet (${walletPush.apple.sent} جهاز )`
+          : walletPush.apple.total === 0
+          ? ''
+          : ' (Apple Wallet: تعذر التسليم)';
+      const googleNote =
+        walletPush.google.notifyStatus === 200
+          ? ' + Google Wallet 🤖'
+          : '';
+
+      setCustomerActionSuccess(
+        isCustomerBroadcastMode
+          ? `تم إرسال الإشعار الجماعي لجميع عملاء ${store.name} (${customers.length} عميل) داخل التطبيق${appleNote}${googleNote} 🔔`
+          : `تم إرسال الإشعار الفوري إلى: ${cust?.name || cust?.phone}${appleNote}${googleNote} 🔔${
+              cust && markNotifAsSpecialClaimed && cust.special_date
+                ? ` (وتوثيق صرف هدية ${new Date().getFullYear()} مع الترحيل للعام المقبل)`
+                : ''
+            }`
+      );
       setIsCustomerNotificationOpen(false);
-      setTimeout(() => setCustomerActionSuccess(null), 4000);
+      setIsCustomerBroadcastMode(false);
+      setMarkNotifAsSpecialClaimed(false);
+      setTimeout(() => setCustomerActionSuccess(null), 5000);
     } catch (err: any) {
       console.error('Error sending customer notification:', err);
     } finally {
@@ -2964,39 +3489,45 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   };
 
   const handleExportCustomersCSV = () => {
+    const columns: any[] = [
+      { header: 'اسم العميل', key: 'name', width: 22, formatter: (val: any) => val || 'غير مسجل' },
+      { header: 'رقم الجوال', key: 'phone', width: 18, formatter: (val: any) => (val ? String(val) : '') },
+    ];
+    if (loyaltyCopy.supportsTiers) {
+      columns.push({
+        header: 'الرتبة الحالية',
+        key: 'lifetime_xp',
+        width: 16,
+        formatter: (xp: any) => {
+          return (
+            tiers
+              .filter((t) => t.required_xp <= (xp || 0))
+              .sort((a, b) => b.required_xp - a.required_xp)[0]?.tier_name || 'ضيف'
+          );
+        },
+      });
+    }
+    columns.push(
+      { header: loyaltyCopy.balanceLabel, key: 'wallet_balance', width: 18, formatter: (val: any) => Number(val || 0) },
+      { header: loyaltyCopy.totalMetricLabel, key: 'lifetime_xp', width: 20, formatter: (val: any) => Number(val || 0) },
+      {
+        header: 'تاريخ آخر زيارة',
+        key: 'last_visit_date',
+        width: 20,
+        formatter: (val: any) => (val ? new Date(val).toLocaleDateString('ar-SA') : 'عميل جديد'),
+      },
+      {
+        header: 'حالة الحساب',
+        key: 'is_active',
+        width: 14,
+        formatter: (val: any) => (val !== false ? 'نشط' : 'موقوف'),
+      }
+    );
+
     exportToExcel({
       fileName: `${store.slug}_customers_${new Date().toISOString().slice(0, 10)}`,
       sheetName: 'قائمة العملاء',
-      columns: [
-        { header: 'اسم العميل', key: 'name', width: 22, formatter: (val) => val || 'غير مسجل' },
-        { header: 'رقم الجوال', key: 'phone', width: 18, formatter: (val) => val ? String(val) : '' },
-        {
-          header: 'الرتبة الحالية',
-          key: 'lifetime_xp',
-          width: 16,
-          formatter: (xp) => {
-            return (
-              tiers
-                .filter((t) => t.required_xp <= (xp || 0))
-                .sort((a, b) => b.required_xp - a.required_xp)[0]?.tier_name || 'ضيف'
-            );
-          },
-        },
-        { header: 'رصيد المحفظة (XP)', key: 'wallet_balance', width: 18, formatter: (val) => Number(val || 0) },
-        { header: 'النقاط التراكمية (XP)', key: 'lifetime_xp', width: 20, formatter: (val) => Number(val || 0) },
-        {
-          header: 'تاريخ آخر زيارة',
-          key: 'last_visit_date',
-          width: 20,
-          formatter: (val) => (val ? new Date(val).toLocaleDateString('ar-SA') : 'عميل جديد'),
-        },
-        {
-          header: 'حالة الحساب',
-          key: 'is_active',
-          width: 14,
-          formatter: (val) => (val !== false ? 'نشط' : 'موقوف'),
-        },
-      ],
+      columns,
       data: customers,
     });
   };
@@ -3024,9 +3555,15 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
           width: 22,
           formatter: (val) =>
             val === 'PURCHASE'
-              ? 'منح نقاط مشتريات'
+              ? loyaltyCopy.isStamps
+                ? 'منح ختم زيارة'
+                : loyaltyCopy.isCashback
+                ? 'إضافة رصيد كاش باك'
+                : 'منح نقاط مشتريات'
               : val === 'PURCHASE_COUPON'
-              ? 'شراء كوبون بالمحفظة'
+              ? loyaltyCopy.isStamps
+                ? 'استبدال مكافأة بالأختام'
+                : 'شراء كوبون بالمحفظة'
               : val === 'REDEEM_COUPON' || val === 'REDEEM_REWARD'
               ? 'صرف وتسليم مكافأة'
               : val === 'ADJUSTMENT'
@@ -3057,9 +3594,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
           formatter: (val) => Number(val ?? 0),
         },
         {
-          header: 'النقاط المعدلة (XP)',
+          header: `${loyaltyCopy.earnedMetricLabel} (${loyaltyCopy.unitPlural})`,
           key: 'points_changed',
-          width: 18,
+          width: 20,
           formatter: (val) => Number(val ?? 0),
         },
         {
@@ -3112,6 +3649,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       setTimeout(() => setStaffActionSuccess(null), 4000);
     } catch (err: any) {
       console.error(err);
+      alert(err?.message || 'تعذر إضافة الموظف — يرجى إعادة تسجيل الدخول والمحاولة مرة أخرى');
     }
   };
 
@@ -3150,12 +3688,13 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     } else {
       // إلغاء الاستثناء والعودة للمسح الإجباري بالكاميرا
       try {
-        await LoyaltyService.updateStoreStaff(staff.id, { can_manual_input_phone: false });
+        await LoyaltyService.updateStoreStaff(staff.id, { can_manual_input_phone: false }, store.id);
         setStaffList(staffList.map((s) => (s.id === staff.id ? { ...s, can_manual_input_phone: false } : s)));
         setStaffActionSuccess(`تم تفعيل المسح الإجباري بالكاميرا 🔒 للموظف: ${staff.name}`);
         setTimeout(() => setStaffActionSuccess(null), 3500);
-      } catch (e) {
+      } catch (e: any) {
         console.error(e);
+        alert(e?.message || 'تعذر حفظ الصلاحية — يرجى إعادة تسجيل الدخول');
       }
     }
   };
@@ -3164,7 +3703,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   const handleConfirmGrantManualPermission = async () => {
     if (!securityWarningStaff) return;
     try {
-      await LoyaltyService.updateStoreStaff(securityWarningStaff.id, { can_manual_input_phone: true });
+      await LoyaltyService.updateStoreStaff(securityWarningStaff.id, { can_manual_input_phone: true }, store.id);
       setStaffList(
         staffList.map((s) =>
           s.id === securityWarningStaff.id ? { ...s, can_manual_input_phone: true } : s
@@ -3173,20 +3712,22 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       setStaffActionSuccess(`تم منح استثناء الإدخال اليدوي للموظف: ${securityWarningStaff.name}`);
       setSecurityWarningStaff(null);
       setTimeout(() => setStaffActionSuccess(null), 4000);
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      alert(e?.message || 'تعذر منح الصلاحية — يرجى إعادة تسجيل الدخول');
     }
   };
 
   const handleToggleStaffStatus = async (staff: StoreStaff) => {
     try {
       const newStatus = !staff.is_active;
-      await LoyaltyService.updateStoreStaff(staff.id, { is_active: newStatus });
+      await LoyaltyService.updateStoreStaff(staff.id, { is_active: newStatus }, store.id);
       setStaffList(staffList.map((s) => (s.id === staff.id ? { ...s, is_active: newStatus } : s)));
       setStaffActionSuccess(newStatus ? `تم تنشيط حساب ${staff.name}` : `تم إيقاف حساب ${staff.name}`);
       setTimeout(() => setStaffActionSuccess(null), 3500);
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      alert(e?.message || 'تعذر تغيير حالة الموظف — يرجى إعادة تسجيل الدخول');
     }
   };
 
@@ -3205,7 +3746,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       const cleanPin = editStaffPinValue.trim();
       await LoyaltyService.updateStoreStaff(editingStaffForPin.id, {
         pin_code: cleanPin,
-      });
+      }, store.id);
       if (editingStaffForPin.role === 'admin') {
         setAdminPinCode(cleanPin);
         setStore((prev) => ({ ...prev, admin_pin: cleanPin }));
@@ -3221,16 +3762,18 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       setTimeout(() => setStaffActionSuccess(null), 3500);
     } catch (err: any) {
       console.error('Failed to update staff PIN:', err);
+      alert(err?.message || 'تعذر تحديث الرقم السري — يرجى إعادة تسجيل الدخول');
     }
   };
 
   const handleDeleteStaff = async (staffId: string, name: string) => {
     if (confirm(`هل أنت متأكد من حذف الموظف "${name}"؟`)) {
       try {
-        await LoyaltyService.deleteStoreStaff(staffId);
+        await LoyaltyService.deleteStoreStaff(staffId, store.id);
         setStaffList(staffList.filter((s) => s.id !== staffId));
-      } catch (e) {
+      } catch (e: any) {
         console.error(e);
+        alert(e?.message || 'تعذر حذف الموظف — يرجى إعادة تسجيل الدخول');
       }
     }
   };
@@ -3300,12 +3843,20 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       console.warn('Quota deduction error', e);
     }
 
-    const text = encodeURIComponent(
-      `أهلاً ${cust.name || 'يا غالي'}! 🌟\nاشتقنا لك في ${store.name}.\nعندك في رصيدك ${cust.wallet_balance} نقطة ولاء تنتظرك!\nحياك الله اليوم وعليك مشروبك المفضل مع خصم خاص بمناسبة رجعتك ☕⚡`
-    );
-    const cleanPhone = cust.phone.replace(/\D/g, '');
-    const intlPhone = cleanPhone.startsWith('0') ? '966' + cleanPhone.substring(1) : cleanPhone;
-    window.open(`https://wa.me/${intlPhone}?text=${text}`, '_blank');
+    const msg = buildCustomerDirectWhatsAppMessage({
+      storeName: store.name,
+      storeSlug: store.slug,
+      origin: typeof window !== 'undefined' ? window.location.origin : 'https://myradar.sarl',
+      customerName: cust.name,
+      balance: cust.wallet_balance,
+      loyaltyMode: currentWalletConfig.loyalty_mode,
+      stampsTarget: stampsTargetCount,
+      stampsRewardTitle: currentWalletConfig.stamps_reward_title,
+      specialDate: cust.special_date,
+      specialDateType: cust.special_date_type,
+      isRescue: true,
+    });
+    window.open(buildSafeWhatsAppUrl(cust.phone, msg), '_blank');
   };
 
   const handleSaveMetaWhatsAppSettings = async (e: React.FormEvent) => {
@@ -3378,15 +3929,11 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
   const baseDomain = store.custom_domain
     ? `https://${store.custom_domain.replace(/^https?:\/\//, '').replace(/\/$/, '')}`
-    : `${window.location.origin}/?store=${store.slug}`;
-  const custUrl = store.custom_domain ? `${baseDomain}/?portal=customer` : `${baseDomain}&portal=customer`;
-  const scannerUrl = store.custom_domain ? `${baseDomain}/?portal=scanner` : `${baseDomain}&portal=scanner`;
-  const posUrl = !activeStoreModules.pos
-    ? scannerUrl
-    : store.custom_domain
-    ? `${baseDomain}/?portal=cashier`
-    : `${baseDomain}&portal=cashier`;
-  const adminUrl = store.custom_domain ? `${baseDomain}/?portal=admin` : `${baseDomain}&portal=admin`;
+    : `${window.location.origin}/${store.slug}`;
+  const custUrl = store.custom_domain ? `${baseDomain}/` : baseDomain;
+  const scannerUrl = `${baseDomain}/scan`;
+  const posUrl = !activeStoreModules.pos ? scannerUrl : `${baseDomain}/cashier`;
+  const adminUrl = `${baseDomain}/admin`;
 
   const productItemsCount = catalogItems.filter((i) => i.item_type !== 'service').length;
   const serviceItemsCount = catalogItems.filter((i) => i.item_type === 'service').length;
@@ -3799,7 +4346,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                     title="كود المتجر التعريفي السريع"
                     className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-amber-500 font-extrabold tracking-wider"
                   >
-                    كود المتجر: {store.store_code || `RD-${store.id.replace(/-/g, '').substring(0, 4).toUpperCase()}`}
+                    كود المتجر: {store.store_code || `${getTenantStoreCodePrefix((store as any).tenant_id)}-${store.id.replace(/-/g, '').substring(0, 4).toUpperCase()}`}
                   </span>
                 )}
               </p>
@@ -3813,6 +4360,19 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
               portalFilter="store"
               storeId={store.id}
             />
+
+            <button
+              type="button"
+              onClick={() => setShowLoyaltyQrModal(true)}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition flex items-center space-x-1.5 rtl:space-x-reverse shadow-md active:scale-95 ${
+                isDarkTheme
+                  ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/40 shadow-emerald-500/5'
+                  : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border-emerald-200'
+              }`}
+            >
+              <QrCode className="w-3.5 h-3.5 text-emerald-400" />
+              <span>باركود بطاقة الولاء</span>
+            </button>
 
             <button
               type="button"
@@ -3858,9 +4418,10 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
             </button>
           </div>
         </div>
+      </div>
 
-        {/* 🔗 Luxury Quick Shareable Links Modal Dialog */}
-        {showQuickLinksModal && (
+      {/* 🔗 Luxury Quick Shareable Links Modal Dialog (Rendered outside header stacking context) */}
+      {showQuickLinksModal && (
           <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 animate-fade-in">
             <div className="w-full max-w-xl bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl space-y-5 animate-scale-up">
               <div className="flex items-center justify-between pb-3 border-b border-slate-800">
@@ -3890,7 +4451,18 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                       <Smartphone className="w-4 h-4 text-emerald-400" />
                       <span>رابط بطاقة وتطبيق الزبائن (PWA)</span>
                     </span>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowQuickLinksModal(false);
+                          setShowLoyaltyQrModal(true);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25 text-[11px] font-bold flex items-center gap-1 transition"
+                      >
+                        <QrCode className="w-3 h-3" />
+                        <span>باركود وطباعة</span>
+                      </button>
                       <a
                         href={custUrl}
                         target="_blank"
@@ -3995,7 +4567,14 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
             </div>
           </div>
         )}
-      </div>
+
+        <LoyaltyQrPosterModal
+          isOpen={showLoyaltyQrModal}
+          onClose={() => setShowLoyaltyQrModal(false)}
+          store={store}
+          walletConfig={currentWalletConfig}
+          customerUrl={custUrl}
+        />
 
       {/* 🧪 Simulation Notice Toast */}
       {simulationNotice && (
@@ -4010,7 +4589,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
         </div>
       )}
 
-      {/* ⚠️ Urgent Renewal Alert Banner (3 Days or less before subscription expiry) */}
+      {/* ⚠️ Urgent Renewal Alert Banner */}
       {!isStoreSuspended && subscriptionInfo?.requiresRenewal && (
         <div className="p-4 rounded-3xl bg-gradient-to-r from-amber-500/20 via-slate-900 to-amber-500/10 border border-amber-500/40 shadow-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4 animate-fade-in">
           <div className="flex items-center space-x-3.5 rtl:space-x-reverse">
@@ -4019,10 +4598,16 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
             </div>
             <div>
               <h4 className="text-sm font-black text-amber-300">
-                تنبيه تجديد الاشتراك: ينتهي اشتراك متجرك خلال {subscriptionInfo?.daysLeft ?? 3} أيام!
+                {(subscriptionInfo?.daysLeft ?? 0) <= 0
+                  ? 'تنبيه الاشتراك: انتهت فترة اشتراك متجرك — بادر بالاشتراك الآن!'
+                  : (() => {
+                      const d = Math.max(1, Math.ceil(subscriptionInfo?.daysLeft ?? 1));
+                      const label = d === 1 ? 'يوم واحد' : d === 2 ? 'يومان' : `${d} أيام`;
+                      return `تنبيه تجديد الاشتراك: متبقي ${label} على انتهاء اشتراك متجرك!`;
+                    })()}
               </h4>
               <p className="text-xs text-slate-300 mt-0.5">
-                بادر بتجديد اشتراك المتجر لضمان استمرار عمل شاشات الكاشير ونقاط البيع دون توقف.
+                بادر بالاشتراك وتجديد باقة المتجر لضمان استمرار عمل الخدمة دون توقف.
               </p>
             </div>
           </div>
@@ -4034,7 +4619,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
             className="px-5 py-2.5 rounded-2xl bg-amber-500 hover:bg-amber-400 text-black font-black text-xs transition flex items-center justify-center space-x-2 rtl:space-x-reverse shadow-lg shadow-amber-500/20 shrink-0 disabled:opacity-50"
           >
             <CreditCard className="w-4 h-4" />
-            <span>{isPayingRenewal ? 'جاري الدفع...' : `تجديد الاشتراك الآن (${subscriptionInfo?.renewalAmount || (store as any).renewal_amount || 690} ر.س) 💳`}</span>
+            <span>{isPayingRenewal ? 'جاري التنفيذ...' : 'اشترك الآن'}</span>
           </button>
         </div>
       )}
@@ -4293,7 +4878,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
             <span className="px-3.5 py-1 rounded-full bg-rose-500/15 border border-rose-500/30 text-rose-400 text-xs font-black uppercase tracking-wider">
               {subscriptionInfo?.requiresSetup || !store.setup_fee_paid
-                ? 'انتهت فترة التجربة المجانية (14 يوم)'
+                ? storeTrialDays > 0
+                  ? `انتهت فترة التجربة المجانية (${storeTrialDays} يوم)`
+                  : 'الحساب بانتظار تفعيل الاشتراك'
                 : 'انتهت فترة اشتراك المتجر'}
             </span>
 
@@ -4310,8 +4897,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
           </div>
 
           {/* Dynamic Billing Plans Grid */}
+          {showPlansInStoreAdmin ? (
           <div className="max-w-5xl mx-auto space-y-6">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3 flex-wrap gap-2">
               <div className="flex items-center gap-2">
                 <Sparkles className="w-5 h-5 text-amber-400" />
                 <h3 className="text-base font-black text-white">باقات وخطط الاشتراك المعتمدة</h3>
@@ -4320,6 +4908,19 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 {allPlans.filter((p) => p.active !== false).length} باقات متاحة
               </span>
             </div>
+
+            {isWhatsappTransferMode && platformPaymentConfig?.bank_details?.iban && (
+              <div className="p-4 rounded-2xl bg-slate-950/90 border border-emerald-500/30 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1 text-right">
+                  <span className="text-emerald-400 font-black block">🏦 بيانات التحويل البنكي الرسمية:</span>
+                  <div className="text-slate-300 flex flex-wrap gap-x-4 gap-y-1">
+                    <span>البنك: <strong>{platformPaymentConfig.bank_details.bank_name}</strong></span>
+                    <span>الحساب: <strong>{platformPaymentConfig.bank_details.account_name}</strong></span>
+                    <span className="font-mono text-amber-300" dir="ltr">IBAN: {platformPaymentConfig.bank_details.iban}</span>
+                  </div>
+                </div>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
               {allPlans
@@ -4375,19 +4976,27 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                         </div>
 
                         {/* Price Tag */}
-                        <div className="p-4 rounded-2xl bg-slate-900/90 border border-slate-800/90 flex items-baseline justify-between">
-                          <div>
-                            <span className="text-3xl font-black text-amber-400 font-mono">
-                              {plan.amount.toLocaleString()}
-                            </span>
-                            <span className="text-xs text-slate-400 font-bold mr-1.5">
-                              {plan.currency || 'ر.س'}
-                            </span>
-                          </div>
-                          <span className="text-xs text-slate-400 font-medium">
-                            / {getPlanPriceSuffix(plan)}
-                          </span>
-                        </div>
+                        {(() => {
+                          const isYr = merchantBillingCycle === 'YEARLY';
+                          const planPrice = isYr
+                            ? (plan.yearly_amount ?? (plan.monthly_amount || plan.amount) * 10)
+                            : (plan.monthly_amount ?? plan.amount);
+                          return (
+                            <div className="p-4 rounded-2xl bg-slate-900/90 border border-slate-800/90 flex items-baseline justify-between">
+                              <div>
+                                <span className="text-3xl font-black text-amber-400 font-mono">
+                                  {planPrice.toLocaleString()}
+                                </span>
+                                <span className="text-xs text-slate-400 font-bold mr-1.5">
+                                  {plan.currency || 'ر.س'}
+                                </span>
+                              </div>
+                              <span className="text-xs text-slate-400 font-medium">
+                                / {isYr ? 'سنوياً' : getPlanPriceSuffix(plan)}
+                              </span>
+                            </div>
+                          );
+                        })()}
 
                         {/* Features List */}
                         <div className="space-y-2 pt-2 border-t border-slate-800/60">
@@ -4405,35 +5014,39 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
                       {/* Action Button */}
                       <div className="pt-4 mt-2 border-t border-slate-800/80">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const isYr = merchantBillingCycle === 'YEARLY';
-                            const planPrice = isYr
-                              ? (plan.yearly_amount ?? plan.amount * 10)
-                              : (plan.monthly_amount ?? plan.amount);
-                            setSandboxPaymentConfig({
-                              isOpen: true,
-                              title: `سداد واشتراك متجر [${store.name}] في ${plan.name}`,
-                              itemDescription: `تفعيل باقة ${plan.name} (${isYr ? '+365 يوماً (12 شهر)' : '+30 يوماً'}) لكافة بوابات النظام`,
-                              amount: planPrice,
-                              invoiceType: 'renewal',
-                              planId: plan.id || plan.code,
-                              billingCycle: merchantBillingCycle,
-                            });
-                          }}
-                          className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 via-amber-400 to-amber-500 hover:from-amber-400 hover:to-amber-300 text-slate-950 font-black text-xs shadow-xl shadow-amber-500/20 transition flex items-center justify-center gap-2 hover:scale-[1.01] active:scale-[0.99]"
-                        >
-                          <CreditCard className="w-4 h-4" />
-                          <span>سداد وتفعيل الباقة ({plan.amount.toLocaleString()} ر.س) 💳</span>
-                        </button>
+                        {(() => {
+                          const isYr = merchantBillingCycle === 'YEARLY';
+                          const planPrice = isYr
+                            ? (plan.yearly_amount ?? (plan.monthly_amount || plan.amount) * 10)
+                            : (plan.monthly_amount ?? plan.amount);
+                          return (
+                              <button
+                              type="button"
+                              onClick={() => {
+                                openSubscriptionCheckoutOrWhatsapp({
+                                  planName: plan.name,
+                                  cycle: merchantBillingCycle,
+                                  amount: planPrice,
+                                  title: `سداد واشتراك متجر [${store.name}] في ${plan.name}`,
+                                  itemDescription: `تفعيل باقة ${plan.name} (${isYr ? '+365 يوماً (12 شهر)' : '+30 يوماً'}) لكافة بوابات النظام`,
+                                  invoiceType: 'renewal',
+                                  planId: plan.id || plan.code,
+                                });
+                              }}
+                              className="w-full py-3.5 rounded-2xl font-black text-xs shadow-xl transition flex items-center justify-center gap-2 hover:scale-[1.01] active:scale-[0.99] bg-gradient-to-r from-amber-500 via-amber-400 to-amber-500 hover:from-amber-400 hover:to-amber-300 text-slate-950 shadow-amber-500/20"
+                            >
+                              <span>اشترك الآن</span>
+                            </button>
+                          );
+                        })()}
                       </div>
                     </div>
                   );
                 })}
             </div>
 
-            {/* Approved Payment Methods Bar */}
+            {/* Approved Payment Methods Bar (online mode only) */}
+            {!isWhatsappTransferMode && (
             <div className="rounded-2xl p-4 bg-slate-950/80 border border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-400">
               <div className="flex items-center gap-2">
                 <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
@@ -4445,7 +5058,23 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 <span className="px-3 py-1 rounded-xl bg-slate-900 border border-slate-800 text-white font-bold font-mono">Visa / MasterCard</span>
               </div>
             </div>
+            )}
           </div>
+          ) : (
+            <div className="max-w-xl mx-auto p-6 rounded-3xl bg-slate-950/90 border border-slate-800 text-center space-y-4">
+              <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                لتفعيل أو تجديد اشتراك متجرك، يرجى التواصل مباشرة مع فريق {getActiveTenantConfig().brandName} عبر الواتساب.
+              </p>
+              <button
+                type="button"
+                onClick={() => openSubscriptionWhatsapp(store.subscription_plan || 'تفعيل المتجر', merchantBillingCycle, subscriptionInfo?.renewalAmount || 0)}
+                className="px-6 py-3.5 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs sm:text-sm inline-flex items-center gap-2 shadow-lg shadow-emerald-500/20 transition"
+              >
+                <MessageSquare className="w-4 h-4" />
+                <span>التواصل لتفعيل الاشتراك عبر الواتساب 💬</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -4469,6 +5098,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
         const currentMode = currentWalletConfig.loyalty_mode || 'points';
         const isStamps = currentMode === 'stamps';
         const registeredDevices = WalletPassService.getStoreRegistrations(store.id);
+        const normalizedWelcome = normalizeWelcomeGiftForMode(currentMode, welcomeGiftType, welcomePoints);
+        const effectiveWelcomeGiftType = normalizedWelcome.welcomeGiftType;
+        const effectiveWelcomeStamps = Number(normalizedWelcome.welcomePoints || 1);
 
         return (
           <div className="space-y-6 animate-fade-in">
@@ -4481,23 +5113,65 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                     اختر نمط الولاء المعتمد (مسار موحد وواضح لتفادي أي تشتيت)
                   </h3>
                 </div>
-                <div className="flex items-center gap-2 bg-slate-950 px-3.5 py-1.5 rounded-xl border border-slate-800 self-start sm:self-auto">
-                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
-                  <span className="text-xs font-bold text-slate-300">
-                    النمط المعتمد:{' '}
-                    <strong className={isStamps ? 'text-amber-400' : 'text-purple-400'}>
-                      {isStamps ? '☕ بطاقة الأختام التراكمية' : currentMode === 'cashback' ? '💳 الرصيد المسترد (Cashback)' : '⭐ نظام النقاط ومستويات VIP المدمجة'}
-                    </strong>
-                  </span>
+                <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-auto">
+                  <div className="flex items-center gap-2 bg-slate-950 px-3.5 py-1.5 rounded-xl border border-slate-800">
+                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
+                    <span className="text-xs font-bold text-slate-300">
+                      النمط المعتمد:{' '}
+                      <strong className={isStamps ? 'text-amber-400' : 'text-purple-400'}>
+                        {isStamps ? '☕ بطاقة الأختام التراكمية' : currentMode === 'cashback' ? '💳 الرصيد المسترد (Cashback)' : '⭐ نظام النقاط ومستويات VIP المدمجة'}
+                      </strong>
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowLoyaltyQrModal(true)}
+                    className="px-3.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/40 font-bold text-xs flex items-center gap-1.5 transition active:scale-95 shadow-sm"
+                  >
+                    <QrCode className="w-4 h-4" />
+                    <span>باركود وستاند تحميل البطاقة</span>
+                  </button>
                 </div>
               </div>
+
+              {/* 🔒 Smart Loyalty Mode Lock Status Banner */}
+              {isLoyaltyModeLocked ? (
+                <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-start gap-2.5 text-xs text-amber-200">
+                  <Lock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <div>
+                    <strong className="text-amber-300 block">
+                      نمط الولاء مثبّت تلقائياً على ({isStamps ? 'بطاقة الأختام' : 'نظام النقاط'})
+                    </strong>
+                    <span className="text-[11px] text-slate-300 leading-relaxed">
+                      تم تفعيل القفل الذكي لحماية أرصدة {activeLoyaltyBalanceCustomersCount > 0 ? `${activeLoyaltyBalanceCustomersCount} عميل` : 'عملائك'} من التداخل. لتغيير النظام يرجى التواصل مع إدارة الوكالة، بينما يمكنك تعديل الألوان والمكافآت والهدايا الترحيبية بحرية.
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center gap-2 text-[11px] text-emerald-300 font-bold">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>التبديل بين الأختام والنقاط متاح بحرية حالياً — سيتم تثبيت النمط تلقائياً بمجرد منح أول نقطة أو ختم لأول عميل.</span>
+                </div>
+              )}
+
+              {loyaltySwitchError && (
+                <div className="p-3 rounded-2xl bg-rose-950/90 border border-rose-500/50 flex items-center gap-2 text-xs text-rose-200 font-bold">
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>{loyaltySwitchError}</span>
+                </div>
+              )}
 
               {/* 2 Main Distinct Executive Modes */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 {/* Mode 1: Stamps */}
                 <button
                   type="button"
+                  disabled={isLoyaltyModeLocked && !isStamps}
                   onClick={() => {
+                    if (isLoyaltyModeLocked && !isStamps) return;
+                    const synced = normalizeWelcomeGiftForMode('stamps', welcomeGiftType, welcomePoints);
+                    setWelcomeGiftType(synced.welcomeGiftType);
+                    setWelcomePoints(synced.welcomePoints);
                     updateWalletSettings({
                       loyalty_mode: 'stamps',
                       lockscreen_message_template: 'أهلاً بك بالقرب من {store}! تفضل بزيارتنا ولديك {stamps} أختام ومكافأة بانتظارك ☕🎁',
@@ -4507,6 +5181,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                   className={`p-4 rounded-2xl border text-right transition-all duration-200 flex items-start gap-3.5 ${
                     isStamps
                       ? 'bg-amber-500/10 border-amber-500/60 shadow-lg shadow-amber-500/10 ring-2 ring-amber-500/30'
+                      : isLoyaltyModeLocked
+                      ? 'bg-slate-950/40 border-slate-800/70 opacity-50 cursor-not-allowed'
                       : 'bg-slate-950/70 border-slate-800 hover:border-slate-700 opacity-80 hover:opacity-100'
                   }`}
                 >
@@ -4516,13 +5192,18 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                     ☕
                   </div>
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-black text-sm text-white">بطاقة الأختام التراكمية (Buy X Get 1 Free)</span>
-                      {isStamps && (
+                      {isStamps ? (
                         <span className="px-2 py-0.5 rounded-full bg-amber-500 text-slate-950 font-black text-[10px]">
                           النمط النشط ✓
                         </span>
-                      )}
+                      ) : isLoyaltyModeLocked ? (
+                        <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700 font-bold text-[10px] flex items-center gap-1">
+                          <Lock className="w-2.5 h-2.5" />
+                          <span>مقفل</span>
+                        </span>
+                      ) : null}
                     </div>
                     <p className="text-xs text-slate-400 mt-1 leading-relaxed">
                       الخيار المفضل للكافيهات والمغاسل والصالونات والوجبات السريعة. يجمع العميل أختاماً ليصل إلى هديته المجانية فوراً دون رتب معقدة.
@@ -4533,7 +5214,12 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 {/* Mode 2: Points & VIP Tiers */}
                 <button
                   type="button"
+                  disabled={isLoyaltyModeLocked && isStamps}
                   onClick={() => {
+                    if (isLoyaltyModeLocked && isStamps) return;
+                    const synced = normalizeWelcomeGiftForMode('points', welcomeGiftType, welcomePoints);
+                    setWelcomeGiftType(synced.welcomeGiftType);
+                    setWelcomePoints(synced.welcomePoints);
                     updateWalletSettings({
                       loyalty_mode: 'points',
                       lockscreen_message_template: 'أهلاً بك بالقرب من {store}! لديك {points} نقطة ومكافآت بانتظارك 🎁',
@@ -4543,6 +5229,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                   className={`p-4 rounded-2xl border text-right transition-all duration-200 flex items-start gap-3.5 ${
                     !isStamps && currentMode !== 'cashback'
                       ? 'bg-purple-500/10 border-purple-500/60 shadow-lg shadow-purple-500/10 ring-2 ring-purple-500/30'
+                      : isLoyaltyModeLocked
+                      ? 'bg-slate-950/40 border-slate-800/70 opacity-50 cursor-not-allowed'
                       : 'bg-slate-950/70 border-slate-800 hover:border-slate-700 opacity-80 hover:opacity-100'
                   }`}
                 >
@@ -4552,13 +5240,18 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                     👑
                   </div>
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-black text-sm text-white">نظام النقاط ومستويات VIP المدمجة</span>
-                      {!isStamps && currentMode !== 'cashback' && (
+                      {!isStamps && currentMode !== 'cashback' ? (
                         <span className="px-2 py-0.5 rounded-full bg-purple-500 text-white font-black text-[10px]">
                           النمط النشط ✓
                         </span>
-                      )}
+                      ) : isLoyaltyModeLocked ? (
+                        <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700 font-bold text-[10px] flex items-center gap-1">
+                          <Lock className="w-2.5 h-2.5" />
+                          <span>مقفل</span>
+                        </span>
+                      ) : null}
                     </div>
                     <p className="text-xs text-slate-400 mt-1 leading-relaxed">
                       الخيار المفضل للمطاعم ومتاجر التجزئة والبراندات. كل ريال = نقاط، مع ترقية تلقائية لفئات VIP (برونزي، فضي، ذهبي، Elite) وتغير فوري للون البطاقة.
@@ -4612,15 +5305,24 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                       <span>نوع الهدية الترحيبية للزبون الجديد:</span>
                     </label>
                     <select
-                      value={welcomeGiftType}
+                      value={effectiveWelcomeGiftType}
                       onChange={(e) => {
                         const nextType = e.target.value as 'POINTS' | 'STAMPS' | 'OFFER' | 'NONE';
-                        setWelcomeGiftType(nextType);
-                        if (nextType === 'STAMPS' && (!welcomePoints || welcomePoints > 5)) {
-                          setWelcomePoints(1);
-                        } else if (nextType === 'POINTS' && (!welcomePoints || welcomePoints < 10)) {
-                          setWelcomePoints(50);
-                        }
+                        const synced = normalizeWelcomeGiftForMode(
+                          currentMode,
+                          nextType,
+                          nextType === 'STAMPS'
+                            ? welcomePoints && Number(welcomePoints) >= 1 && Number(welcomePoints) <= 3
+                              ? welcomePoints
+                              : 1
+                            : nextType === 'POINTS'
+                            ? welcomePoints && Number(welcomePoints) >= 10
+                              ? welcomePoints
+                              : 50
+                            : 0
+                        );
+                        setWelcomeGiftType(synced.welcomeGiftType);
+                        setWelcomePoints(synced.welcomePoints);
                       }}
                       className="w-full bg-slate-900 border border-slate-800 focus:border-rose-400 rounded-2xl px-4 py-2.5 text-xs font-bold text-white outline-none transition cursor-pointer"
                     >
@@ -4647,7 +5349,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
                   {/* تفاصيل الهدية: عدد الأختام أو النقاط أو عنوان العرض */}
                   <div className={`${isStamps ? 'md:col-span-6' : 'md:col-span-3'} space-y-1.5`}>
-                    {welcomeGiftType === 'STAMPS' && (
+                    {isStamps && effectiveWelcomeGiftType === 'STAMPS' && (
                       <div className="space-y-1.5 animate-fade-in">
                         <label className="text-xs font-bold text-amber-400 block">
                           عدد الأختام الترحيبية الممنوحة فوراً:
@@ -4657,9 +5359,12 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                             <button
                               key={num}
                               type="button"
-                              onClick={() => setWelcomePoints(num)}
+                              onClick={() => {
+                                setWelcomeGiftType('STAMPS');
+                                setWelcomePoints(num);
+                              }}
                               className={`flex-1 py-2 rounded-xl text-xs font-bold border transition ${
-                                Number(welcomePoints || 1) === num
+                                effectiveWelcomeStamps === num
                                   ? 'bg-amber-500 text-slate-950 border-amber-400 font-black shadow-md'
                                   : 'bg-slate-900 text-slate-300 border-slate-800 hover:border-slate-700'
                               }`}
@@ -4671,7 +5376,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                       </div>
                     )}
 
-                    {welcomeGiftType === 'POINTS' && (
+                    {!isStamps && effectiveWelcomeGiftType === 'POINTS' && (
                       <div className="space-y-1.5 animate-fade-in">
                         <label className="text-xs font-bold text-amber-400 block">
                           عدد النقاط الترحيبية المجانية:
@@ -4687,7 +5392,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                       </div>
                     )}
 
-                    {welcomeGiftType === 'OFFER' && (
+                    {effectiveWelcomeGiftType === 'OFFER' && (
                       <div className="space-y-1.5 animate-fade-in">
                         <label className="text-xs font-bold text-rose-400 block">
                           عنوان الهدية أو العرض الترحيبي:
@@ -4702,7 +5407,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                       </div>
                     )}
 
-                    {welcomeGiftType === 'NONE' && (
+                    {effectiveWelcomeGiftType === 'NONE' && (
                       <div className="p-2.5 rounded-2xl bg-slate-900/60 border border-slate-800 text-[11px] text-slate-400 text-center">
                         يبدأ العميل الجديد برصيد 0 دون هدية
                       </div>
@@ -4717,18 +5422,35 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                       onClick={async () => {
                         setUpdatingSettings(true);
                         try {
-                          await LoyaltyService.updateStoreSettings(store.id, {
-                            points_per_riyal: Number(pointsPerRiyal),
-                            welcome_gift_type: welcomeGiftType,
-                            welcome_points: welcomePoints === '' ? (welcomeGiftType === 'STAMPS' ? 1 : 0) : Number(welcomePoints),
-                            welcome_offer_title: welcomeOfferTitle.trim(),
+                          const toSave = normalizeWelcomeGiftForMode(
+                            currentMode,
+                            effectiveWelcomeGiftType,
+                            welcomePoints
+                          );
+                          const payloadPointsPerRiyal = Math.max(1, Number(pointsPerRiyal || 1));
+                          const payloadWelcomePoints =
+                            toSave.welcomeGiftType === 'POINTS'
+                              ? toSave.welcomePoints === ''
+                                ? 0
+                                : Number(toSave.welcomePoints)
+                              : Number(toSave.welcomePoints || 0);
+                          const payloadOfferTitle = welcomeOfferTitle.trim();
+
+                          const updated = await LoyaltyService.updateStoreSettings(store.id, {
+                            points_per_riyal: payloadPointsPerRiyal,
+                            welcome_gift_type: toSave.welcomeGiftType,
+                            welcome_points: payloadWelcomePoints,
+                            welcome_offer_title: payloadOfferTitle,
                           });
+                          setWelcomeGiftType(toSave.welcomeGiftType);
+                          setWelcomePoints(toSave.welcomePoints);
                           setStore((prev: any) => ({
                             ...prev,
-                            points_per_riyal: Number(pointsPerRiyal),
-                            welcome_gift_type: welcomeGiftType,
-                            welcome_points: welcomePoints === '' ? (welcomeGiftType === 'STAMPS' ? 1 : 0) : Number(welcomePoints),
-                            welcome_offer_title: welcomeOfferTitle.trim(),
+                            ...updated,
+                            points_per_riyal: updated.points_per_riyal ?? payloadPointsPerRiyal,
+                            welcome_gift_type: updated.welcome_gift_type ?? toSave.welcomeGiftType,
+                            welcome_points: updated.welcome_points ?? payloadWelcomePoints,
+                            welcome_offer_title: updated.welcome_offer_title ?? payloadOfferTitle,
                           }));
                           setSettingsSavedMessage('تم بنجاح حفظ إعدادات الهدية ومعدل الولاء في السحابة ✅');
                           setTimeout(() => setSettingsSavedMessage(null), 3000);
@@ -4752,13 +5474,13 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
               /* 🔲 Executive Subtabs Grid Navigation */
               isStamps ? (
                 /* Stamps Mode Hub Grid (Zero Confusion) */
-                <SubTabsHubGrid<'stamps_card' | 'perks' | 'gamification' | 'coupons'>
+                <SubTabsHubGrid<'stamps_card' | 'perks' | 'gamification' | 'coupons' | 'referrals' | 'warranties'>
                   activeTab={'' as any}
                   onSelectTab={(sec) => {
                     setLoyaltySection(sec);
                     window.scrollTo({ top: 150, behavior: 'smooth' });
                   }}
-                  columns="4"
+                  columns="3"
                   tabs={[
                     {
                       id: 'stamps_card',
@@ -4797,6 +5519,30 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                       statHighlight: `شرط الفاتورة: ${currentWalletConfig.spin_wheel_trigger_min_spend || 30} ر.س`,
                     },
                     {
+                      id: 'referrals',
+                      label: 'عميل من طرفي (الإحالات) 🤝',
+                      description: 'كسب ختم/مكافأة عند دعوة عميل جديد + هدية ترحيبية اختيارية للصديق المدعو',
+                      icon: UserPlus,
+                      badge: currentWalletConfig.enable_customer_referrals ? 'مفعّل' : 'اختياري',
+                      glowColor: 'bg-amber-500/20',
+                      iconBg: 'bg-amber-500/15',
+                      iconBorder: 'border-amber-500/30',
+                      iconColor: 'text-amber-400',
+                      statHighlight: currentWalletConfig.enable_customer_referrals ? 'نظام الدعوات نشط' : 'جاهز للتفعيل',
+                    },
+                    {
+                      id: 'warranties',
+                      label: 'بطاقات الضمان الرقمية 🛡️',
+                      description: 'توثيق ضمان التظليل والنانو والحماية وإرسالها بالواتساب مع تذكيرات الصيانة الدورية',
+                      icon: ShieldCheck,
+                      badge: currentWalletConfig.enable_warranty_cards ? 'مفعّل بالكاشير' : 'اختياري',
+                      glowColor: 'bg-emerald-500/20',
+                      iconBg: 'bg-emerald-500/15',
+                      iconBorder: 'border-emerald-500/30',
+                      iconColor: 'text-emerald-400',
+                      statHighlight: currentWalletConfig.enable_warranty_cards ? 'ظاهر في الكاشير' : 'للتلميع والتظليل',
+                    },
+                    {
                       id: 'coupons',
                       label: 'سجل الجوائز والكوبونات المصروفة',
                       description: 'الهدايا والكوبونات التي ربحها العملاء، حالة الاستخدام، وفروع الصرف المعتمدة',
@@ -4812,13 +5558,13 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 />
               ) : (
                 /* Points & VIP Mode Hub Grid */
-                <SubTabsHubGrid<'tiers' | 'perks' | 'gamification' | 'coupons'>
+                <SubTabsHubGrid<'tiers' | 'perks' | 'gamification' | 'coupons' | 'referrals' | 'warranties'>
                   activeTab={'' as any}
                   onSelectTab={(sec) => {
                     setLoyaltySection(sec);
                     window.scrollTo({ top: 150, behavior: 'smooth' });
                   }}
-                  columns="4"
+                  columns="3"
                   tabs={[
                     {
                       id: 'tiers',
@@ -4857,6 +5603,30 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                       statHighlight: `شرط الفاتورة: ${currentWalletConfig.spin_wheel_trigger_min_spend || 30} ر.س`,
                     },
                     {
+                      id: 'referrals',
+                      label: 'عميل من طرفي (الإحالات) 🤝',
+                      description: 'كسب مكافأة عند دعوة عميل جديد + هدية ترحيبية اختيارية للصديق المدعو',
+                      icon: UserPlus,
+                      badge: currentWalletConfig.enable_customer_referrals ? 'مفعّل' : 'اختياري',
+                      glowColor: 'bg-amber-500/20',
+                      iconBg: 'bg-amber-500/15',
+                      iconBorder: 'border-amber-500/30',
+                      iconColor: 'text-amber-400',
+                      statHighlight: currentWalletConfig.enable_customer_referrals ? 'نظام الدعوات نشط' : 'جاهز للتفعيل',
+                    },
+                    {
+                      id: 'warranties',
+                      label: 'بطاقات الضمان الرقمية 🛡️',
+                      description: 'توثيق ضمان التظليل والنانو والحماية وإرسالها بالواتساب مع تذكيرات الصيانة الدورية',
+                      icon: ShieldCheck,
+                      badge: currentWalletConfig.enable_warranty_cards ? 'مفعّل بالكاشير' : 'اختياري',
+                      glowColor: 'bg-emerald-500/20',
+                      iconBg: 'bg-emerald-500/15',
+                      iconBorder: 'border-emerald-500/30',
+                      iconColor: 'text-emerald-400',
+                      statHighlight: currentWalletConfig.enable_warranty_cards ? 'ظاهر في الكاشير' : 'للتلميع والتظليل',
+                    },
+                    {
                       id: 'coupons',
                       label: 'سجل الكوبونات والعروض',
                       description: 'الكوبونات المصروفة للزبائن، حالة الاستخدام، وفروع الصرف المعتمدة',
@@ -4883,6 +5653,10 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                     ? 'سلم فئات ورتب VIP وألوان البطاقات'
                     : loyaltySection === 'perks'
                     ? 'الامتيازات وكتالوج المكافآت'
+                    : loyaltySection === 'referrals'
+                    ? 'نظام «عميل من طرفي» وإحالات العملاء'
+                    : loyaltySection === 'warranties'
+                    ? 'بطاقات الضمان الرقمية'
                     : 'سجل الكوبونات والعروض'
                 }
                 badge={
@@ -4894,6 +5668,10 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                     ? `${tiers.length} رتب`
                     : loyaltySection === 'perks'
                     ? `${privileges.length} عرض`
+                    : loyaltySection === 'referrals'
+                    ? (currentWalletConfig.enable_customer_referrals ? 'مفعّل' : 'اختياري')
+                    : loyaltySection === 'warranties'
+                    ? (currentWalletConfig.enable_warranty_cards ? 'مفعّل' : 'اختياري')
                     : `${coupons.length} كوبون`
                 }
                 icon={
@@ -4905,12 +5683,16 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                     ? Award
                     : loyaltySection === 'perks'
                     ? Gift
+                    : loyaltySection === 'referrals'
+                    ? UserPlus
+                    : loyaltySection === 'warranties'
+                    ? ShieldCheck
                     : Ticket
                 }
                 iconBg={
-                  loyaltySection === 'stamps_card'
+                  loyaltySection === 'stamps_card' || loyaltySection === 'referrals'
                     ? 'bg-amber-500/15'
-                    : loyaltySection === 'gamification'
+                    : loyaltySection === 'gamification' || loyaltySection === 'warranties'
                     ? 'bg-emerald-500/15'
                     : loyaltySection === 'tiers'
                     ? 'bg-amber-500/15'
@@ -4919,9 +5701,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                     : 'bg-blue-500/15'
                 }
                 iconBorder={
-                  loyaltySection === 'stamps_card'
+                  loyaltySection === 'stamps_card' || loyaltySection === 'referrals'
                     ? 'border-amber-500/30'
-                    : loyaltySection === 'gamification'
+                    : loyaltySection === 'gamification' || loyaltySection === 'warranties'
                     ? 'border-emerald-500/30'
                     : loyaltySection === 'tiers'
                     ? 'border-amber-500/30'
@@ -4930,9 +5712,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                     : 'border-blue-500/30'
                 }
                 iconColor={
-                  loyaltySection === 'stamps_card'
+                  loyaltySection === 'stamps_card' || loyaltySection === 'referrals'
                     ? 'text-amber-400'
-                    : loyaltySection === 'gamification'
+                    : loyaltySection === 'gamification' || loyaltySection === 'warranties'
                     ? 'text-emerald-400'
                     : loyaltySection === 'tiers'
                     ? 'text-amber-400'
@@ -4950,12 +5732,16 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                         { id: 'stamps_card', label: 'كرت الأختام والمحفظة' },
                         { id: 'perks', label: 'كتالوج الكوبونات والعروض' },
                         { id: 'gamification', label: 'محرك الألعاب' },
+                        { id: 'referrals', label: 'عميل من طرفي 🤝' },
+                        { id: 'warranties', label: 'بطاقات الضمان 🛡️' },
                         { id: 'coupons', label: 'سجل الكوبونات' },
                       ]
                     : [
                         { id: 'tiers', label: 'سلم فئات ورتب VIP' },
                         { id: 'perks', label: 'الامتيازات والمكافآت' },
                         { id: 'gamification', label: 'محرك الألعاب' },
+                        { id: 'referrals', label: 'عميل من طرفي 🤝' },
+                        { id: 'warranties', label: 'بطاقات الضمان 🛡️' },
                         { id: 'coupons', label: 'سجل الكوبونات' },
                       ]
                 }
@@ -5266,11 +6052,95 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                     </div>
                   </div>
 
+                  {/* 🛡️ 2. Anti-Fraud & 24h Stamps Cap */}
+                  <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-3.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <label className="text-xs font-black text-white flex items-center gap-1.5">
+                        <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                        <span>2. حماية الأختام ومنع التلاعب (سقف 24 ساعة) 🛡️</span>
+                      </label>
+                      <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-300 border border-emerald-500/30 self-start sm:self-auto">
+                        {(currentWalletConfig.max_stamps_per_24h || 0) === 0
+                          ? 'مفتوح بدون سقف'
+                          : `الحد: ${currentWalletConfig.max_stamps_per_24h} ${
+                              currentWalletConfig.max_stamps_per_24h === 1
+                                ? 'ختم'
+                                : currentWalletConfig.max_stamps_per_24h === 2
+                                ? 'ختمان'
+                                : 'أختام'
+                            } / 24 ساعة`}
+                      </span>
+                    </div>
+
+                    <div>
+                      <span className="text-[10px] text-slate-300 block mb-1.5 font-bold">
+                        الحد الأقصى للأختام لكل عميل خلال 24 ساعة:
+                      </span>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                        {[
+                          { value: 0, label: 'غير محدود', sub: 'مناسب للكافيهات' },
+                          { value: 1, label: '1 ختم / 24 ساعة', sub: 'الأمثل للمغاسل والصالونات' },
+                          { value: 2, label: 'ختمان / 24 ساعة', sub: 'مرونة متوازنة' },
+                          { value: 3, label: '3 أختام / 24 ساعة', sub: 'للأنشطة السريعة' },
+                        ].map((opt) => {
+                          const isSelected = Number(currentWalletConfig.max_stamps_per_24h || 0) === opt.value;
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              onClick={() => updateWalletSettings({ max_stamps_per_24h: opt.value })}
+                              className={`p-2.5 rounded-xl border text-center transition ${
+                                isSelected
+                                  ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200 font-black shadow-md'
+                                  : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                              }`}
+                            >
+                              <div className="text-xs font-bold">{opt.label}</div>
+                              <div className="text-[9px] text-slate-400 mt-0.5">{opt.sub}</div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Layer 3: Cashier Self-Stamping Guard */}
+                    <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 flex items-center justify-between gap-3">
+                      <div>
+                        <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                          <Lock className="w-3.5 h-3.5 text-amber-400" />
+                          <span>منع الختم الذاتي للموظفين (الكاشير)</span>
+                        </div>
+                        <p className="text-[10px] text-slate-400 mt-0.5 leading-relaxed">
+                          يمنع السيرفر تلقائياً أي كاشير من إضافة أختام أو نقاط لرقم جواله المسجل (بينما يظل المدير قادراً على التجربة).
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateWalletSettings({
+                            block_staff_self_stamping: !(currentWalletConfig.block_staff_self_stamping !== false),
+                          })
+                        }
+                        className={`px-3.5 py-1.5 rounded-xl text-[11px] font-black border shrink-0 transition ${
+                          currentWalletConfig.block_staff_self_stamping !== false
+                            ? 'bg-emerald-500 text-slate-950 border-emerald-400 shadow'
+                            : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-white'
+                        }`}
+                      >
+                        {currentWalletConfig.block_staff_self_stamping !== false ? 'مفعّل ✓' : 'معطّل'}
+                      </button>
+                    </div>
+
+                    <p className="text-[10px] text-amber-300/90 leading-relaxed">
+                      💡 ملاحظة: الختم الترحيبي عند أول تسجيل للعميل لا يُحتسب ضمن سقف الـ 24 ساعة، ليتمكن العميل الجديد من أخذ ختم زيارته الأولى فوراً.
+                    </p>
+                  </div>
+
                   {/* Pass Colors */}
                   <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-3">
                     <div className="flex items-center justify-between">
                       <label className="text-xs font-black text-white block">
-                        2. ألوان وهوية بطاقة المحفظة (Apple & Google Pass) 🎨
+                        3. ألوان وهوية بطاقة المحفظة (Apple & Google Pass) 🎨
                       </label>
                       <div className="flex items-center gap-1 text-[10px]">
                         <span className="text-slate-400">قوالب سريعة:</span>
@@ -5336,7 +6206,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                   {/* Lockscreen Template & Proximity Radius */}
                   <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-3">
                     <label className="text-xs font-black text-white block">
-                      3. نص شاشة القفل التلقائي ومستشعر القرب 🔔
+                      4. نص شاشة القفل التلقائي ومستشعر القرب 🔔
                     </label>
 
                     <textarea
@@ -5371,111 +6241,212 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                   </div>
                 </div>
 
-                {/* Right Column: Live Mockup & Download Button */}
+                {/* Right Column: Live Faithful Apple & Google Wallet Mockup + Sync */}
                 <div className="lg:col-span-5 space-y-4">
                   <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 text-center space-y-3 sticky top-6">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
                       <span className="text-xs font-black text-slate-300 flex items-center gap-1.5">
-                        <span></span>
-                        <span>معاينة حية لبطاقة محفظة الآيفون</span>
+                        <span>{walletPreviewPlatform === 'apple' ? '' : '🤖'}</span>
+                        <span>معاينة حية مطابقة للمحفظة</span>
                       </span>
-                      <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
-                        مباشر ومحدث
-                      </span>
-                    </div>
 
-                    {/* Pass Mockup */}
-                    <div
-                      className="rounded-3xl p-5 shadow-2xl space-y-4 text-right transition-all border relative overflow-hidden"
-                      style={{
-                        backgroundColor: currentWalletConfig.background_color || '#110E05',
-                        borderColor: `${currentWalletConfig.label_color || '#E3B94A'}40`,
-                        color: currentWalletConfig.foreground_color || '#FFFFFF',
-                      }}
-                    >
-                      <div className="flex items-center justify-between">
-                        <div className="text-right">
-                          <span
-                            className="text-[10px] font-bold block"
-                            style={{ color: currentWalletConfig.label_color || '#E3B94A' }}
-                          >
-                            بطاقة الأختام والمكافآت •
-                          </span>
-                          <span className="text-sm font-black">{store.name}</span>
-                        </div>
-                        <div
-                          className="w-8 h-8 rounded-full border flex items-center justify-center text-xs font-black"
-                          style={{
-                            borderColor: currentWalletConfig.label_color || '#E3B94A',
-                            color: currentWalletConfig.label_color || '#E3B94A',
-                          }}
+                      <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-xl border border-slate-800">
+                        <button
+                          type="button"
+                          onClick={() => setWalletPreviewPlatform('apple')}
+                          className={`px-2.5 py-1 rounded-lg text-[10px] font-black transition ${
+                            walletPreviewPlatform === 'apple'
+                              ? 'bg-white text-slate-950 shadow'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
                         >
-                          {currentWalletConfig.stamps_icon || '☕'}
-                        </div>
-                      </div>
-
-                      {/* Counter */}
-                      <div className="bg-white/5 rounded-2xl p-3 border border-white/10 text-center">
-                        <span className="text-[10px] text-slate-400 block font-bold">الأختام المجمعة</span>
-                        <div className="flex items-center justify-center gap-2 my-1">
-                          <span className="text-2xl font-black font-mono">
-                            4 من {currentWalletConfig.stamps_target || 6}
-                          </span>
-                          <span className="text-xl">{currentWalletConfig.stamps_icon || '☕'}</span>
-                        </div>
-                        {/* Stamp dots */}
-                        <div className="flex items-center justify-center gap-1.5 mt-2">
-                          {Array.from({ length: currentWalletConfig.stamps_target || 6 }).map((_, idx) => (
-                            <span
-                              key={idx}
-                              className={`w-5 h-5 rounded-md text-[11px] flex items-center justify-center font-bold ${
-                                idx < 4
-                                  ? 'bg-amber-400 text-slate-950 font-black'
-                                  : 'bg-white/10 text-white/30 border border-white/20'
-                              }`}
-                            >
-                              {idx < 4 ? currentWalletConfig.stamps_icon || '☕' : idx + 1}
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-
-                      <div className="pt-2 border-t border-white/10 flex items-center justify-between text-[11px]">
-                        <div>
-                          <span className="text-[10px] text-slate-400 block">الهدية القادمة:</span>
-                          <span className="font-bold">{currentWalletConfig.stamps_reward_title || 'قهوة مجانية'}</span>
-                        </div>
-                        <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">
-                          باقي 2 للهدية!
-                        </span>
+                          Apple 
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setWalletPreviewPlatform('google')}
+                          className={`px-2.5 py-1 rounded-lg text-[10px] font-black transition ${
+                            walletPreviewPlatform === 'google'
+                              ? 'bg-emerald-500 text-slate-950 shadow'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          Google 🤖
+                        </button>
                       </div>
                     </div>
 
-                    {/* Download pkpass Button */}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const demoCustomer: Customer = {
-                          id: 'demo-cust-001',
-                          store_id: store.id,
-                          phone: '0501234567',
-                          name: 'عميل تجريبي',
-                          wallet_balance: 4,
-                          lifetime_xp: 4,
-                          last_visit_date: new Date().toISOString(),
-                        };
-                        WalletPassService.downloadPassFile(store, demoCustomer, null, branches);
-                        confetti({
-                          particleCount: 80,
-                          spread: 60,
-                          origin: { y: 0.7 },
-                        });
+                    {previewReadableColors.labelAutoAdjusted && (
+                      <div className="px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-[10px] font-bold text-right">
+                        ✨ تم تحسين تباين لون العناوين تلقائياً في البطاقة لضمان وضوح القراءة فوق الخلفية المختارة.
+                      </div>
+                    )}
+
+                    {/* Faithful Apple / Google Pass Mockup */}
+                    <div
+                      className="rounded-3xl p-4 shadow-2xl space-y-3 text-right transition-all border relative overflow-hidden"
+                      style={{
+                        backgroundColor: previewReadableColors.bgHex,
+                        borderColor: `${previewReadableColors.labelHex}45`,
+                        color: previewReadableColors.fgHex,
                       }}
-                      className="w-full py-3 rounded-2xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-black text-xs shadow-lg shadow-amber-500/10 flex items-center justify-center gap-2 transition active:scale-95"
                     >
-                      <Download className="w-4 h-4" />
-                      <span>تحميل واختبار ملف البطاقة الرقمية (.pkpass) 📲</span>
-                    </button>
+                      {/* Pass Top Header Row */}
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="w-9 h-9 rounded-full bg-white border border-white/40 overflow-hidden flex items-center justify-center shrink-0 shadow-sm">
+                            {storeLogoUrl || store.logo_url ? (
+                              <img
+                                src={storeLogoUrl || store.logo_url || undefined}
+                                alt={store.name}
+                                className="w-full h-full object-contain p-0.5 rounded-full"
+                              />
+                            ) : (
+                              <span className="text-xs font-black text-slate-900">{store.name.slice(0, 1)}</span>
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <span
+                              className="text-[10px] font-bold block truncate"
+                              style={{ color: previewReadableColors.labelHex }}
+                            >
+                              {loyaltyCopy.isStamps ? 'بطاقة الأختام' : store.name}
+                            </span>
+                            <span className="text-sm font-black block truncate" style={{ color: previewReadableColors.fgHex }}>
+                              {store.name}
+                            </span>
+                          </div>
+                        </div>
+
+                        {loyaltyCopy.isStamps ? (
+                          <div className="text-left shrink-0">
+                            <span className="text-[9px] font-bold block" style={{ color: previewReadableColors.labelHex }}>
+                              الهدية القادمة
+                            </span>
+                            <span className="text-[11px] font-black block" style={{ color: previewReadableColors.fgHex }}>
+                              {currentWalletConfig.stamps_reward_title || 'غسلة مجانية'}
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="text-left shrink-0">
+                            <span className="text-[9px] font-bold block" style={{ color: previewReadableColors.labelHex }}>
+                              {loyaltyCopy.isCashback ? 'نوع البطاقة' : 'الفئة'}
+                            </span>
+                            <span className="text-[11px] font-black block" style={{ color: previewReadableColors.fgHex }}>
+                              {loyaltyCopy.isCashback ? 'الرصيد المشحون' : 'عضوية VIP'}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Middle Hero/Strip PNG Artwork OR Points Primary */}
+                      {loyaltyCopy.isStamps ? (
+                        <div className="space-y-2.5">
+                          {previewStripDataUrl && (
+                            <div className="rounded-2xl overflow-hidden border border-white/15 shadow-md">
+                              <img
+                                src={previewStripDataUrl}
+                                alt="معاينة شريط الأختام"
+                                className="w-full h-auto block"
+                              />
+                            </div>
+                          )}
+
+                          {/* 3-Column Clean Secondary Row matching Apple & Google Wallet */}
+                          <div className="grid grid-cols-3 gap-2 pt-1 text-right">
+                            <div>
+                              <span className="text-[9px] font-bold block" style={{ color: previewReadableColors.labelHex }}>
+                                الأختام المجمعة
+                              </span>
+                              <span className="text-xs font-black" style={{ color: previewReadableColors.fgHex }}>
+                                {previewSampleFilled} من {Math.min(12, stampsTargetCount)} أختام
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-[9px] font-bold block" style={{ color: previewReadableColors.labelHex }}>
+                                المتبقي للهدية
+                              </span>
+                              <span className="text-xs font-black" style={{ color: previewReadableColors.fgHex }}>
+                                {Math.max(1, Math.min(12, stampsTargetCount) - previewSampleFilled) === 1
+                                  ? 'ختم واحد فقط'
+                                  : Math.max(1, Math.min(12, stampsTargetCount) - previewSampleFilled) === 2
+                                  ? 'ختمان فقط'
+                                  : `${Math.min(12, stampsTargetCount) - previewSampleFilled} أختام`}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-[9px] font-bold block" style={{ color: previewReadableColors.labelHex }}>
+                                اسم العضو
+                              </span>
+                              <span className="text-xs font-black truncate block" style={{ color: previewReadableColors.fgHex }}>
+                                عميل مميز
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="bg-white/10 rounded-2xl p-3 border border-white/15 text-center space-y-1">
+                          <span className="text-[10px] font-bold block" style={{ color: previewReadableColors.labelHex }}>
+                            {loyaltyCopy.balanceLabel}
+                          </span>
+                          <div className="text-2xl font-black font-mono" style={{ color: previewReadableColors.fgHex }}>
+                            {loyaltyCopy.isCashback ? '150.00 ر.س' : '250 نقطة'}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Bottom QR Pill */}
+                      <div className="pt-2 flex flex-col items-center justify-center">
+                        <div className="bg-white rounded-xl p-2 shadow-md flex flex-col items-center">
+                          <QrCode className="w-12 h-12 text-slate-950" />
+                          <span className="text-[9px] font-mono font-bold text-slate-700 mt-0.5">VIP-371780</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {walletStyleSyncMsg && (
+                      <div className="p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-bold">
+                        {walletStyleSyncMsg}
+                      </div>
+                    )}
+
+                    {/* Sync Updated Colors/Design to Downloaded Passes + Download Test Pass */}
+                    <div className="grid grid-cols-1 gap-2">
+                      <button
+                        type="button"
+                        disabled={isSyncingWalletStyles}
+                        onClick={() => handleBroadcastWalletStyleUpdate(false)}
+                        className="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-amber-300 font-bold text-xs flex items-center justify-center gap-2 transition active:scale-95 disabled:opacity-60"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isSyncingWalletStyles ? 'animate-spin' : ''}`} />
+                        <span>{isSyncingWalletStyles ? 'جاري دفع التحديث للبطاقات...' : 'تحديث الشكل والألوان في البطاقات المحمّلة 🔄'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const demoCustomer: Customer = {
+                            id: 'demo-cust-001',
+                            store_id: store.id,
+                            phone: '0501234567',
+                            name: 'عميل تجريبي',
+                            wallet_balance: previewSampleFilled,
+                            lifetime_xp: previewSampleFilled,
+                            last_visit_date: new Date().toISOString(),
+                          };
+                          WalletPassService.downloadPassFile(store, demoCustomer, null, branches);
+                          confetti({
+                            particleCount: 80,
+                            spread: 60,
+                            origin: { y: 0.7 },
+                          });
+                        }}
+                        className="w-full py-3 rounded-2xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-black text-xs shadow-lg shadow-amber-500/10 flex items-center justify-center gap-2 transition active:scale-95"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>تحميل واختبار ملف البطاقة الرقمية (.pkpass) 📲</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -5502,10 +6473,25 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2 bg-slate-950 px-4 py-2 rounded-2xl border border-slate-800 self-start sm:self-auto">
-                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
-                  <span className="text-xs font-bold text-white">جاهز ومفعل ✓</span>
-                </div>
+                {(() => {
+                  const activeGamesCount = [
+                    currentWalletConfig.enable_spin_wheel,
+                    currentWalletConfig.enable_scratch_card,
+                    currentWalletConfig.enable_streaks,
+                  ].filter(Boolean).length;
+                  return (
+                    <div className="flex items-center gap-2 bg-slate-950 px-4 py-2 rounded-2xl border border-slate-800 self-start sm:self-auto">
+                      <span
+                        className={`w-2.5 h-2.5 rounded-full ${
+                          activeGamesCount > 0 ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'
+                        }`}
+                      />
+                      <span className={`text-xs font-bold ${activeGamesCount > 0 ? 'text-white' : 'text-slate-400'}`}>
+                        {activeGamesCount > 0 ? `مفعل (${activeGamesCount} من 3 ألعاب) ✓` : 'جميع الألعاب معطلة'}
+                      </span>
+                    </div>
+                  );
+                })()}
               </div>
 
               <div className="space-y-4">
@@ -5555,12 +6541,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                   </div>
 
                   {currentWalletConfig.enable_spin_wheel && (() => {
-                    const defaultSpinPrizes: SpinWheelPrize[] = [
-                      { id: 'p1', label: 'خصم 15% على طلبك 🏷️', reward_type: 'discount_percent', reward_value: 15, probability_weight: 35, color: '#F59E0B' },
-                      { id: 'p2', label: 'حلى مجاني 🍩', reward_type: 'free_item', reward_value: 'حلى مجاني', probability_weight: 20, color: '#10B981' },
-                      { id: 'p3', label: isStamps ? 'ختم إضافي مجاني 💮' : '50 نقطة إضافية ⭐', reward_type: (isStamps ? 'stamps' : 'points') as any, reward_value: isStamps ? 1 : 50, probability_weight: 25, color: '#6366F1' },
-                      { id: 'p4', label: 'حظ أوفر المرة القادمة 🎯', reward_type: 'no_luck', reward_value: 0, probability_weight: 20, color: '#64748B' },
-                    ];
+                    const defaultSpinPrizes: SpinWheelPrize[] = getDefaultSpinWheelPrizes(currentWalletConfig.loyalty_mode);
                     const activeSpinPrizes =
                       Array.isArray(currentWalletConfig.spin_wheel_prizes) &&
                       currentWalletConfig.spin_wheel_prizes.length >= 2
@@ -6257,7 +7238,11 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                   </span>
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  تحديد تكلفة النقاط، المخزون الأقصى، وساعات الصرف المسموحة للكوبونات (Time-Lock)
+                  {loyaltyCopy.isStamps
+                    ? 'تحديد تكلفة الأختام أو العروض المجانية، المخزون الأقصى، وساعات الصرف المسموحة للكوبونات'
+                    : loyaltyCopy.isCashback
+                    ? 'تحديد تكلفة الرصيد، المخزون الأقصى، وساعات الصرف المسموحة للكوبونات'
+                    : 'تحديد تكلفة النقاط، المخزون الأقصى، وساعات الصرف المسموحة للكوبونات (Time-Lock)'}
                 </p>
               </div>
             </div>
@@ -6271,37 +7256,39 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
             </button>
           </div>
 
-          {/* 🌟 Points Conversion Rate Banner (Strict min=1) */}
-          <div className="p-4 rounded-2xl bg-slate-950/90 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-inner">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-amber-400" />
-                <span className="text-xs font-black text-white">معدل احتساب نقاط الولاء (نقاط لكل 1 ريال)</span>
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 font-bold border border-amber-500/30">
-                  معتمد بالكاشير ⚡
-                </span>
+          {/* 🌟 Points Conversion Rate Banner (Strict min=1 — Points/Tiers Mode Only) */}
+          {loyaltyCopy.isPoints && (
+            <div className="p-4 rounded-2xl bg-slate-950/90 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-inner">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-amber-400" />
+                  <span className="text-xs font-black text-white">معدل احتساب نقاط الولاء (نقاط لكل 1 ريال)</span>
+                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 font-bold border border-amber-500/30">
+                    معتمد بالكاشير ⚡
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  كم نقطة ولاء يمنحها النظام للعميل تلقائياً عن كل ريال يُنفقه (الحد الأدنى الإلزامي: 1 نقطة لكل ريال):
+                </p>
               </div>
-              <p className="text-[11px] text-slate-400 leading-relaxed">
-                كم نقطة ولاء يمنحها النظام للعميل تلقائياً عن كل ريال يُنفقه (الحد الأدنى الإلزامي: 1 نقطة لكل ريال):
-              </p>
+              <div className="flex items-center gap-2.5 self-start sm:self-auto bg-slate-900 px-3 py-1.5 rounded-xl border border-slate-800">
+                <input
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={pointsPerRiyal}
+                  onChange={(e) => setPointsPerRiyal(Math.max(1, Math.floor(Number(e.target.value) || 1)))}
+                  onBlur={async (e) => {
+                    const val = Math.max(1, Math.floor(Number(e.target.value) || 1));
+                    setPointsPerRiyal(val);
+                    await LoyaltyService.updateStoreSettings(store.id, { points_per_riyal: val });
+                  }}
+                  className="w-20 bg-slate-950 border border-slate-700 focus:border-amber-400 rounded-lg px-2.5 py-1.5 text-sm font-mono font-black text-amber-400 outline-none text-center"
+                />
+                <span className="text-xs text-slate-300 font-bold">نقطة / 1 ﷼</span>
+              </div>
             </div>
-            <div className="flex items-center gap-2.5 self-start sm:self-auto bg-slate-900 px-3 py-1.5 rounded-xl border border-slate-800">
-              <input
-                type="number"
-                min={1}
-                step={1}
-                value={pointsPerRiyal}
-                onChange={(e) => setPointsPerRiyal(Math.max(1, Math.floor(Number(e.target.value) || 1)))}
-                onBlur={async (e) => {
-                  const val = Math.max(1, Math.floor(Number(e.target.value) || 1));
-                  setPointsPerRiyal(val);
-                  await LoyaltyService.updateStoreSettings(store.id, { points_per_riyal: val });
-                }}
-                className="w-20 bg-slate-950 border border-slate-700 focus:border-amber-400 rounded-lg px-2.5 py-1.5 text-sm font-mono font-black text-amber-400 outline-none text-center"
-              />
-              <span className="text-xs text-slate-300 font-bold">نقطة / 1 ﷼</span>
-            </div>
-          </div>
+          )}
 
           {privActionSuccess && (
             <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-slate-200 text-xs font-semibold animate-fade-in flex items-center space-x-2 rtl:space-x-reverse">
@@ -6350,7 +7337,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
               <div className="space-y-1">
                 <h4 className="text-base font-bold text-white">لا توجد عروض أو مكافآت حتى الآن</h4>
                 <p className="text-xs text-slate-400 max-w-sm mx-auto leading-relaxed">
-                  ابدأ بإنشاء أول امتياز أو مكافأة لعملائك ليتمكنوا من استبدال نقاطهم بها في محفظتهم الرقمية.
+                  ابدأ بإنشاء أول امتياز أو عرض لعملائك ليتمكنوا من الاستفادة منه واستبداله في محفظتهم الرقمية.
                 </p>
               </div>
               <button
@@ -6410,12 +7397,20 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
                   <div className="space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 text-slate-300 border border-slate-700">
-                        {reqTier?.tier_name || p.tier_name || 'الجميع'}
-                      </span>
+                      {loyaltyCopy.supportsTiers ? (
+                        <span className="px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 text-slate-300 border border-slate-700">
+                          {reqTier?.tier_name || p.tier_name || 'الجميع'}
+                        </span>
+                      ) : (
+                        <span className="px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 text-slate-300 border border-slate-700">
+                          جميع العملاء
+                        </span>
+                      )}
 
                       <span className="px-2.5 py-0.5 rounded-full bg-slate-800 text-amber-400 border border-slate-700 font-mono font-bold text-xs">
-                        {p.cost_points} نقطة
+                        {Number(p.cost_points || 0) <= 0
+                          ? 'عرض مجاني 🎁'
+                          : loyaltyCopy.formatCost(p.cost_points)}
                       </span>
                     </div>
 
@@ -6430,9 +7425,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                           <span>ساعات الصرف:</span>
                         </span>
                         <span className="font-mono text-slate-200 font-medium">
-                          {p.valid_start_time && p.valid_end_time
-                            ? `${p.valid_start_time} - ${p.valid_end_time}`
-                            : '24/7'}
+                          {formatTimeRange12hAr(p.valid_start_time, p.valid_end_time, '24/7')}
                         </span>
                       </div>
 
@@ -6826,7 +7819,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                             <div className="font-bold text-white">{cpn.title}</div>
                             {cpn.cost_in_points ? (
                               <div className="text-[10px] text-amber-400/90 font-mono mt-0.5">
-                                القيمة: {cpn.cost_in_points} نقطة
+                                القيمة: {resolveLoyaltyUnit(walletPassConfig.loyalty_mode).formatCost(cpn.cost_in_points)}
                               </div>
                             ) : null}
                           </td>
@@ -6900,6 +7893,24 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
           </div>
         );
       })()}
+
+          {loyaltySection === 'referrals' && (
+            <ReferralsAdminSection
+              store={store}
+              walletConfig={currentWalletConfig}
+              loyaltyCopy={loyaltyCopy}
+              onUpdateWalletConfig={updateWalletSettings}
+            />
+          )}
+
+          {loyaltySection === 'warranties' && (
+            <WarrantiesAdminSection
+              store={store}
+              walletConfig={currentWalletConfig}
+              staffName={authenticatedAdmin?.name || 'مدير المتجر'}
+              onUpdateWalletConfig={updateWalletSettings}
+            />
+          )}
           </div>
         );
       })()}
@@ -6922,7 +7933,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 {
                   id: 'crm',
                   label: 'دليل وسجل العملاء (CRM)',
-                  description: 'استعراض بيانات الزبائن، رصيد النقاط، الرتبة الحالية، وتعديل النقاط المباشر',
+                  description: loyaltyCopy.crmDescription,
                   icon: Users,
                   badge: `${customers.length} عميل`,
                   glowColor: 'bg-blue-500/20',
@@ -6934,7 +7945,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 {
                   id: 'logs',
                   label: 'سجل العمليات والتدقيق (Audit Trail)',
-                  description: 'التتبع الحي لعمليات الكاشير، مشتريات النقاط، صرف الكوبونات، وطرق الإدخال',
+                  description: loyaltyCopy.logsDescription,
                   icon: FileText,
                   badge: `${auditLogs.length} حركة`,
                   glowColor: 'bg-emerald-500/20',
@@ -6990,12 +8001,22 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                       </span>
                     </h3>
                     <p className="text-xs text-slate-400 mt-0.5">
-                      عرض بيانات العملاء، الرتبة، الرصيد، التنشيط/التعطيل، وتعديل النقاط
+                      {loyaltyCopy.supportsTiers
+                        ? `عرض بيانات العملاء، الرتبة، الرصيد، التنشيط/التعطيل، و${loyaltyCopy.adjustTitle}`
+                        : `عرض بيانات العملاء، ${loyaltyCopy.balanceLabel}، التنشيط/التعطيل، و${loyaltyCopy.adjustTitle}`}
                     </p>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2 self-start md:self-auto">
+                <div className="flex items-center gap-2 self-start md:self-auto flex-wrap">
+                  <button
+                    type="button"
+                    onClick={handleOpenBroadcastCustomerNotification}
+                    className="px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-xs font-bold flex items-center space-x-1.5 rtl:space-x-reverse border border-amber-500/30 transition shadow-sm"
+                  >
+                    <Bell className="w-3.5 h-3.5 text-amber-400" />
+                    <span>إشعار جماعي للعملاء 📢</span>
+                  </button>
                   <button
                     onClick={handleExportCustomersCSV}
                     className="px-3.5 py-2 rounded-xl bg-emerald-600/15 hover:bg-emerald-600/25 text-emerald-300 text-xs font-semibold flex items-center space-x-1.5 rtl:space-x-reverse border border-emerald-500/30 transition shadow-sm"
@@ -7019,21 +8040,23 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                   <Search className="w-4 h-4 text-slate-500 absolute right-3 top-1/2 -translate-y-1/2" />
                 </div>
 
-                <div className="flex items-center gap-2 w-full sm:w-auto">
-                  <Filter className="w-4 h-4 text-slate-500" />
-                  <select
-                    value={customerTierFilter}
-                    onChange={(e) => setCustomerTierFilter(e.target.value)}
-                    className="bg-slate-950 border border-slate-800 focus:border-slate-700 rounded-2xl px-3 py-2.5 text-xs text-white outline-none font-medium"
-                  >
-                    <option value="ALL">جميع الرتب</option>
-                    {tiers.map((t) => (
-                      <option key={t.id} value={t.tier_name}>
-                        {t.tier_name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                {loyaltyCopy.supportsTiers && (
+                  <div className="flex items-center gap-2 w-full sm:w-auto">
+                    <Filter className="w-4 h-4 text-slate-500" />
+                    <select
+                      value={customerTierFilter}
+                      onChange={(e) => setCustomerTierFilter(e.target.value)}
+                      className="bg-slate-950 border border-slate-800 focus:border-slate-700 rounded-2xl px-3 py-2.5 text-xs text-white outline-none font-medium"
+                    >
+                      <option value="ALL">جميع الرتب</option>
+                      {tiers.map((t) => (
+                        <option key={t.id} value={t.tier_name}>
+                          {t.tier_name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
 
               {customerActionSuccess && (
@@ -7050,9 +8073,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                     <tr className="border-b border-slate-800 text-slate-400 font-medium">
                       <th className="pb-3 px-3">اسم العميل</th>
                       <th className="pb-3 px-3">رقم الجوال</th>
-                      <th className="pb-3 px-3">الرتبة الحالية</th>
-                      <th className="pb-3 px-3">رصيد النقاط</th>
-                      <th className="pb-3 px-3">النقاط الدائمة (XP)</th>
+                      {loyaltyCopy.supportsTiers && <th className="pb-3 px-3">الرتبة الحالية</th>}
+                      <th className="pb-3 px-3">{loyaltyCopy.balanceLabel}</th>
+                      <th className="pb-3 px-3">{loyaltyCopy.totalMetricLabel}</th>
                       <th className="pb-3 px-3">آخر زيارة</th>
                       <th className="pb-3 px-3 text-center">حالة الحساب</th>
                       <th className="pb-3 px-3 text-center">الإجراءات</th>
@@ -7079,15 +8102,34 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                                     <span className="font-bold text-white block">
                                       {cust.name || 'عميل'}
                                     </span>
-                                    {cust.special_date && (
-                                      <span
-                                        className="inline-flex items-center gap-1 text-[9px] px-1.5 py-0.5 rounded-full bg-pink-500/15 text-pink-300 border border-pink-500/30 font-bold"
-                                        title={`اليوم المفضل: ${cust.special_date_type || 'مناسبة'} (${cust.special_date})`}
-                                      >
-                                        <span>🎁</span>
-                                        <span>{cust.special_date}</span>
-                                      </span>
-                                    )}
+                                    {cust.special_date && (() => {
+                                      const curYear = new Date().getFullYear();
+                                      const claimedThisYear =
+                                        cust.special_date_claimed_year === curYear ||
+                                        (cust.special_date_next_eligible_year ?? 0) > curYear;
+                                      const nextYear =
+                                        cust.special_date_next_eligible_year ||
+                                        (claimedThisYear ? curYear + 1 : curYear);
+                                      return (
+                                        <>
+                                          <span
+                                            className="inline-flex items-center gap-1 text-[9px] px-1.5 py-0.5 rounded-full bg-pink-500/15 text-pink-300 border border-pink-500/30 font-bold"
+                                            title={`اليوم المفضل: ${cust.special_date_type || 'مناسبة'} (${cust.special_date})`}
+                                          >
+                                            <span>🎁</span>
+                                            <span>{cust.special_date}</span>
+                                          </span>
+                                          {claimedThisYear && (
+                                            <span
+                                              className="inline-flex items-center gap-1 text-[9px] px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 font-bold"
+                                              title={`تمت الاستفادة لعام ${curYear} — الاستحقاق القادم تلقائياً ${nextYear}`}
+                                            >
+                                              تمت هدية {curYear} • القادم {nextYear}
+                                            </span>
+                                          )}
+                                        </>
+                                      );
+                                    })()}
                                   </div>
                                   <button
                                     onClick={() => handleOpenEditCustomer(cust)}
@@ -7104,19 +8146,53 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                               {cust.phone}
                             </td>
 
-                            <td className="py-3.5 px-3">
-                              <span className="inline-flex items-center px-2.5 py-1 rounded-xl text-[11px] font-medium bg-slate-800 text-slate-200 border border-slate-700">
-                                {currentTier?.tier_name || 'ضيف'}
-                              </span>
-                            </td>
+                            {loyaltyCopy.supportsTiers && (
+                              <td className="py-3.5 px-3">
+                                <span className="inline-flex items-center px-2.5 py-1 rounded-xl text-[11px] font-medium bg-slate-800 text-slate-200 border border-slate-700">
+                                  {currentTier?.tier_name || 'ضيف'}
+                                </span>
+                              </td>
+                            )}
 
                             <td className="py-3.5 px-3 font-mono font-bold text-white text-sm">
-                              {cust.wallet_balance.toLocaleString()}
-                              <span className="text-[10px] text-slate-400 font-normal mr-1">نقطة</span>
+                              {loyaltyCopy.isStamps ? (() => {
+                                const prog = computeStampProgress(cust.wallet_balance, stampsTargetCount);
+                                return (
+                                  <div className="flex flex-col">
+                                    <span>
+                                      {prog.currentStamps} / {prog.target}
+                                      <span className="text-[10px] text-amber-300 font-normal mr-1">ختم</span>
+                                    </span>
+                                    {cust.wallet_balance > prog.target && (
+                                      <span className="text-[10px] text-slate-500 font-normal">الإجمالي: {cust.wallet_balance}</span>
+                                    )}
+                                  </div>
+                                );
+                              })() : loyaltyCopy.isCashback ? (
+                                <>
+                                  {Number(cust.wallet_balance).toFixed(2)}
+                                  <span className="text-[10px] text-slate-400 font-normal mr-1">ر.س</span>
+                                </>
+                              ) : (
+                                <>
+                                  {cust.wallet_balance.toLocaleString()}
+                                  <span className="text-[10px] text-slate-400 font-normal mr-1">نقطة</span>
+                                </>
+                              )}
                             </td>
 
                             <td className="py-3.5 px-3 font-mono text-slate-300">
-                              {cust.lifetime_xp.toLocaleString()} XP
+                              {loyaltyCopy.isStamps ? (
+                                <>
+                                  {cust.lifetime_xp.toLocaleString()} <span className="text-[10px] text-slate-400 font-sans">ختم</span>
+                                </>
+                              ) : loyaltyCopy.isCashback ? (
+                                <>
+                                  {Number(cust.lifetime_xp || 0).toFixed(2)} <span className="text-[10px] text-slate-400 font-sans">ر.س</span>
+                                </>
+                              ) : (
+                                <>{cust.lifetime_xp.toLocaleString()} XP</>
+                              )}
                             </td>
 
                             <td className="py-3.5 px-3 text-slate-400 font-mono text-[11px]">
@@ -7148,7 +8224,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                                 <button
                                   onClick={() => handleOpenAdjustPoints(cust)}
                                   className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 transition"
-                                  title="تعديل النقاط"
+                                  title={loyaltyCopy.adjustTitle}
                                 >
                                   <Zap className="w-3.5 h-3.5" />
                                 </button>
@@ -7189,7 +8265,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                       })
                     ) : (
                       <tr>
-                        <td colSpan={8} className="py-8 text-center text-slate-500">
+                        <td colSpan={loyaltyCopy.supportsTiers ? 8 : 7} className="py-8 text-center text-slate-500">
                           لا يوجد أي عملاء يطابقون خيارات البحث الحالية.
                         </td>
                       </tr>
@@ -7328,7 +8404,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                         )}
                       </h3>
                       <p className="text-xs text-slate-400 mt-0.5">
-                        سجل موحد لجميع حركات النقاط والكوبونات والطلبات وتفاصيل العمليات المالية وطرق المسح
+                        {loyaltyCopy.logsDescription}
                       </p>
                     </div>
                   </div>
@@ -7363,7 +8439,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                   </div>
 
                   <div className="p-4 rounded-2xl bg-slate-950/80 border border-slate-800 space-y-1">
-                    <span className="text-[11px] text-slate-400 block font-medium">النقاط الممنوحة</span>
+                    <span className="text-[11px] text-slate-400 block font-medium">{loyaltyCopy.earnedMetricLabel}</span>
                     <div className="flex items-center justify-between">
                       <span className="text-xl font-black text-amber-400 font-mono">
                         +{totalPointsAwarded.toLocaleString()}
@@ -7439,7 +8515,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                       <span className="text-xs text-slate-400 font-medium ml-1 shrink-0">نوع الحركة:</span>
                       {[
                         { id: 'ALL', label: 'الكل' },
-                        { id: 'PURCHASE', label: '🛒 شراء ونقاط' },
+                        { id: 'PURCHASE', label: loyaltyCopy.purchaseFilterLabel },
                         { id: 'REDEEM', label: '🔥 حرق كوبونات' },
                         { id: 'SERVICE_BOOKING', label: '💇‍♂️ حجز مواعيد' },
                         { id: 'ADJUSTMENT', label: '⚡ تعديل رصيد' },
@@ -7607,7 +8683,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                                   {log.action === 'PURCHASE' ? (
                                     <>
                                       <Zap className="w-3 h-3" />
-                                      <span>🛒 شراء واكتساب نقاط</span>
+                                      <span>{loyaltyCopy.purchaseLogBadge}</span>
                                     </>
                                   ) : log.action === 'REDEEM_COUPON' || log.action === 'REDEEM_REWARD' ? (
                                     <>
@@ -7617,7 +8693,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                                   ) : log.action === 'PURCHASE_COUPON' ? (
                                     <>
                                       <Gift className="w-3 h-3" />
-                                      <span>🎁 شراء كوبون بالنقاط</span>
+                                      <span>{loyaltyCopy.purchaseCouponBadge}</span>
                                     </>
                                   ) : log.action === 'SERVICE_BOOKING' || (log.action as string) === 'BOOKING' ? (
                                     <>
@@ -7642,7 +8718,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                                         فاتورة: {log.purchase_amount || 0} ر.س
                                       </span>
                                       <span className="text-[11px] font-bold text-amber-400 font-mono mr-2 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20">
-                                        +{log.points_changed} XP
+                                        {loyaltyCopy.formatDelta(log.points_changed)}
                                       </span>
                                     </div>
                                   ) : log.action === 'SERVICE_BOOKING' || (log.action as string) === 'BOOKING' ? (
@@ -7678,7 +8754,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                                   ) : (
                                     <div>
                                       <span className="text-white font-mono font-bold">
-                                        {log.points_changed > 0 ? `+${log.points_changed}` : log.points_changed} XP
+                                        {loyaltyCopy.formatDelta(log.points_changed)}
                                       </span>
                                       {log.metadata?.reason && (
                                         <span className="text-[10px] text-slate-400 block mt-0.5">
@@ -9815,13 +10891,6 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                     </p>
                   </div>
                 </div>
-
-                <a
-                  href={`/merchant/onboarding?store_id=${store.id}`}
-                  className="px-4 py-2 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-500 text-xs font-bold transition flex items-center gap-1.5 self-start md:self-auto"
-                >
-                  <span>معالج تهيئة المتجر 🚀</span>
-                </a>
               </div>
 
               <form onSubmit={handleSaveLoyaltySettings} className="grid grid-cols-1 md:grid-cols-12 gap-6">
@@ -9837,7 +10906,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                       <div className="flex items-center gap-2">
                         <span className={`text-xs font-bold ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>كود المتجر التعريفي (Store Code):</span>
                         <span className="text-xs font-mono font-black px-2.5 py-0.5 rounded-lg bg-amber-500/20 text-amber-500 border border-amber-500/40 tracking-wider">
-                          {store.store_code || `RD-${store.id.replace(/-/g, '').substring(0, 4).toUpperCase()}`}
+                          {store.store_code || `${getTenantStoreCodePrefix((store as any).tenant_id)}-${store.id.replace(/-/g, '').substring(0, 4).toUpperCase()}`}
                         </span>
                       </div>
                       <p className={`text-[11px] mt-0.5 ${isDarkTheme ? 'text-slate-400' : 'text-slate-500'}`}>
@@ -10326,7 +11395,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                                 }`}
                                 style={{ backgroundColor: secondaryColor, color: simBadgeTextColor }}
                               >
-                                ذهبي ★
+                                {loyaltyCopy.isStamps ? 'بطاقة أختام' : loyaltyCopy.isCashback ? 'كاش باك' : 'ذهبي ★'}
                               </span>
                             </div>
 
@@ -10335,16 +11404,22 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                                 className="text-[9px] block"
                                 style={{ color: simCardSubtextColor }}
                               >
-                                رصيد النقاط المتاحة
+                                {loyaltyCopy.isStamps
+                                  ? 'رصيد الأختام المتاحة'
+                                  : loyaltyCopy.isCashback
+                                  ? 'رصيد المحفظة المتاح'
+                                  : 'رصيد النقاط المتاحة'}
                               </span>
                               <div className="flex items-baseline gap-1.5">
                                 <span
                                   className="text-2xl font-black tracking-tight"
                                   style={{ color: simCardTextColor }}
                                 >
-                                  750
+                                  {loyaltyCopy.isStamps ? `3 / ${stampsTargetCount}` : loyaltyCopy.isCashback ? '75.00' : '750'}
                                 </span>
-                                <span className="text-[10px] font-bold" style={{ color: secondaryColor }}>نقطة</span>
+                                <span className="text-[10px] font-bold" style={{ color: secondaryColor }}>
+                                  {loyaltyCopy.isStamps ? 'أختام' : loyaltyCopy.isCashback ? 'ر.س' : 'نقطة'}
+                                </span>
                               </div>
                             </div>
 
@@ -11641,68 +12716,204 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
             </div>
           </div>
 
-          <form onSubmit={handleSaveLoyaltySettings} className="grid grid-cols-1 md:grid-cols-12 gap-6">
-            {/* Manager Name (Editable) */}
-            <div className="md:col-span-6 space-y-1.5">
-              <label className="text-xs font-bold text-slate-300 block flex items-center gap-1.5">
-                <User className="w-3.5 h-3.5 text-purple-400" />
-                <span>اسم المدير العام / المسئول:</span>
-              </label>
-              <input
-                type="text"
-                value={managerName}
-                onChange={(e) => setManagerName(e.target.value)}
-                placeholder="اسم مدير الفرع أو مالك النشاط"
-                className="w-full bg-slate-950 border border-slate-800 focus:border-purple-400 rounded-2xl px-4 py-3 text-sm font-bold text-white outline-none transition"
-              />
-              <p className="text-[10px] text-slate-500">
-                الاسم المسجل في السجلات الإدارية وتقارير المتجر.
-              </p>
+          {/* 🔐 بطاقة تحديث بيانات دخول المدير العام (رقم الجوال والرمز السري PIN) */}
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setCredError(null);
+              setCredSuccess(null);
+
+              const cleanPhone = credPhone.trim();
+              const normNewPhone = cleanPhone.replace(/\D/g, '');
+              const normCurPhone = String(store.manager_contact || '').replace(/\D/g, '');
+              const phoneChanged = normNewPhone !== normCurPhone;
+              const cleanNewPin = credNewPin.trim();
+              const pinChanged = cleanNewPin.length > 0;
+
+              if (!cleanPhone || normNewPhone.length < 8) {
+                setCredError('يرجى إدخال رقم جوال صحيح لمدير المتجر.');
+                return;
+              }
+              if (pinChanged && !/^[0-9]{4,6}$/.test(cleanNewPin)) {
+                setCredError('الرمز السري الجديد (PIN) يجب أن يتكون من 4 إلى 6 أرقام فقط.');
+                return;
+              }
+              if (pinChanged && cleanNewPin !== credConfirmPin.trim()) {
+                setCredError('الرمز السري الجديد وتأكيده غير متطابقين.');
+                return;
+              }
+              if ((phoneChanged || pinChanged) && !credCurrentPin.trim()) {
+                setCredError('يرجى إدخال الرمز السري الحالي (PIN) لتأكيد تغيير رقم الجوال أو الرمز السري.');
+                return;
+              }
+
+              setIsSavingCreds(true);
+              try {
+                const res = await LoyaltyService.updateStoreManagerCredentialsSecure(store.id, {
+                  manager_name: managerName.trim() || store.manager_name || undefined,
+                  manager_contact: cleanPhone,
+                  current_pin: credCurrentPin.trim() || undefined,
+                  new_pin: pinChanged ? cleanNewPin : undefined,
+                });
+
+                setStore((prev) => ({
+                  ...prev,
+                  ...res.store,
+                  manager_name: res.store.manager_name,
+                  manager_contact: res.store.manager_contact,
+                }));
+                setManagerName(res.store.manager_name || managerName);
+                setManagerContact(res.store.manager_contact || cleanPhone);
+                setCredPhone(res.store.manager_contact || cleanPhone);
+                setCredCurrentPin('');
+                setCredNewPin('');
+                setCredConfirmPin('');
+
+                const freshStaff = await LoyaltyService.getStoreStaff(store.id);
+                setStaffList(freshStaff);
+
+                setCredSuccess(
+                  res.phone_changed && res.pin_changed
+                    ? 'تم تحديث رقم الجوال والرمز السري للمدير وإلغاء الجلسات القديمة بنجاح ✅'
+                    : res.phone_changed
+                    ? 'تم تحديث رقم جوال المدير وإلغاء الدخول بالرقم القديم بنجاح ✅'
+                    : res.pin_changed
+                    ? 'تم تحديث الرمز السري (PIN) للمدير بنجاح ✅'
+                    : 'تم حفظ بيانات المدير بنجاح ✅'
+                );
+                setTimeout(() => setCredSuccess(null), 5000);
+              } catch (err: any) {
+                setCredError(err?.message || 'تعذر تحديث بيانات دخول المدير');
+              } finally {
+                setIsSavingCreds(false);
+              }
+            }}
+            className="p-5 rounded-2xl bg-slate-950/90 border border-purple-500/30 space-y-4"
+          >
+            <div className="flex items-center justify-between flex-wrap gap-2 pb-3 border-b border-slate-800/80">
+              <div>
+                <h4 className="text-sm font-black text-white flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 text-amber-400" />
+                  <span>بيانات دخول المدير العام (الجوال والرمز السري PIN)</span>
+                </h4>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  عند تغيير رقم الجوال أو الرمز السري، يتوقف الدخول بالبيانات القديمة فوراً وتنحدث البيانات في لوحة الوكيل والمالك مباشرة.
+                </p>
+              </div>
+              <span className="text-[10px] px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/30 font-bold">
+                مزامنة سحابية فورية 🔒
+              </span>
             </div>
 
-            {/* Manager Contact Phone (Locked & Read-only 🔒) */}
-            <div className="md:col-span-6 space-y-1.5">
-              <div className="flex items-center justify-between">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
                 <label className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
-                  <Phone className="w-3.5 h-3.5 text-purple-400" />
-                  <span>رقم جوال المتجر / المدير العام:</span>
+                  <User className="w-3.5 h-3.5 text-purple-400" />
+                  <span>اسم المدير العام / المسؤول:</span>
                 </label>
-                <span className="text-[10px] text-amber-400 font-bold flex items-center gap-1 font-mono">
-                  <Lock className="w-3 h-3 text-amber-400" />
-                  <span>مقفل (التحكم من لوحة المالك فقط)</span>
-                </span>
+                <input
+                  type="text"
+                  value={managerName}
+                  onChange={(e) => setManagerName(e.target.value)}
+                  placeholder="اسم مدير المتجر"
+                  className="w-full bg-slate-900 border border-slate-800 focus:border-purple-400 rounded-2xl px-4 py-2.5 text-sm font-bold text-white outline-none transition"
+                  required
+                />
               </div>
-              <div className="w-full bg-slate-950/70 border border-slate-800 rounded-2xl px-4 py-3 text-xs font-mono text-slate-300 flex items-center justify-between select-all" dir="ltr">
-                <span>{store.manager_contact || (store as any).phone || 'غير مسجل'}</span>
-                <span className="text-[10px] text-slate-500 font-sans">معتمد أمنياً</span>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
+                  <Phone className="w-3.5 h-3.5 text-amber-400" />
+                  <span>رقم جوال المدير (لتسجيل الدخول والتواصل):</span>
+                </label>
+                <input
+                  type="text"
+                  value={credPhone}
+                  onChange={(e) => setCredPhone(e.target.value)}
+                  placeholder="0555XXXXXX"
+                  dir="ltr"
+                  className="w-full bg-slate-900 border border-slate-800 focus:border-amber-400 rounded-2xl px-4 py-2.5 text-sm font-mono font-bold text-amber-300 outline-none transition"
+                  required
+                />
               </div>
-              <p className="text-[10px] text-slate-500">
-                * رقم الجوال معتمد وموثق في السجل الأمني للمتجر، ويتم تعديله حصراً من لوحة إدارة المنصة (المالك) لضمان حماية الملكية.
-              </p>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-rose-400" />
+                  <span>الرمز السري الحالي (PIN) — للتأكيد:</span>
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={credCurrentPin}
+                  onChange={(e) => setCredCurrentPin(e.target.value.replace(/\D/g, ''))}
+                  placeholder="مطلوب عند تغيير الجوال أو الرمز"
+                  className="w-full bg-slate-900 border border-slate-800 focus:border-rose-400 rounded-2xl px-4 py-2.5 text-sm font-mono font-bold text-white outline-none transition tracking-widest text-center"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-slate-300 block">
+                    الرمز السري الجديد (اختياري):
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={credNewPin}
+                    onChange={(e) => setCredNewPin(e.target.value.replace(/\D/g, ''))}
+                    placeholder="4-6 أرقام"
+                    className="w-full bg-slate-900 border border-slate-800 focus:border-amber-400 rounded-2xl px-3 py-2.5 text-sm font-mono font-bold text-white outline-none transition tracking-widest text-center"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-slate-300 block">
+                    تأكيد الرمز الجديد:
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={credConfirmPin}
+                    onChange={(e) => setCredConfirmPin(e.target.value.replace(/\D/g, ''))}
+                    placeholder="أعد الإدخال"
+                    className="w-full bg-slate-900 border border-slate-800 focus:border-amber-400 rounded-2xl px-3 py-2.5 text-sm font-mono font-bold text-white outline-none transition tracking-widest text-center"
+                  />
+                </div>
+              </div>
             </div>
 
-            {/* Master Admin PIN */}
-            <div className="md:col-span-6 space-y-1.5">
-              <label className="text-xs font-bold text-slate-300 block flex items-center gap-1.5">
-                <KeyRound className="w-3.5 h-3.5 text-amber-400" />
-                <span>رمز PIN للمدير العام (Master Admin PIN):</span>
-              </label>
-              <input
-                type="text"
-                maxLength={6}
-                value={adminPinCode}
-                onChange={(e) => setAdminPinCode(e.target.value.replace(/\D/g, ''))}
-                placeholder="9999"
-                className="w-full bg-slate-950 border border-slate-800 focus:border-amber-400 rounded-2xl px-4 py-3 text-sm font-mono font-bold text-white outline-none transition tracking-widest text-center"
-                required
-              />
-              <p className="text-[10px] text-slate-500">
-                الرمز السري الرئيسي لدخول لوحة التاجر وتخطي حدود العمليات في شاشات الكاشير.
-              </p>
-            </div>
+            {credError && (
+              <div className="p-3 rounded-2xl bg-rose-950/90 border border-rose-500/50 text-rose-200 text-xs font-bold flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{credError}</span>
+              </div>
+            )}
 
+            {credSuccess && (
+              <div className="p-3 rounded-2xl bg-emerald-950/90 border border-emerald-500/50 text-emerald-200 text-xs font-bold flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>{credSuccess}</span>
+              </div>
+            )}
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={isSavingCreds}
+                className="py-2.5 px-5 rounded-2xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs flex items-center gap-2 shadow-md transition disabled:opacity-50"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                <span>{isSavingCreds ? 'جاري التحقق والحفظ...' : 'حفظ وتحديث بيانات الدخول 🔒'}</span>
+              </button>
+            </div>
+          </form>
+
+          <form onSubmit={handleSaveLoyaltySettings} className="grid grid-cols-1 md:grid-cols-12 gap-6">
             {/* Max Cashier Invoice Amount */}
-            <div className="md:col-span-6 space-y-1.5">
+            <div className="md:col-span-12 space-y-1.5">
               <label className="text-xs font-bold text-slate-300 block flex items-center gap-1.5">
                 <Coins className="w-3.5 h-3.5 text-emerald-400" />
                 <span>سقف فاتورة الكاشير بالريال (Max Invoice SAR):</span>
@@ -11741,7 +12952,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
             {/* Submit button */}
             <div className="md:col-span-12 flex items-center justify-between pt-3 border-t border-slate-800">
               <span className="text-xs text-slate-500">
-                يتم تطبيق رمز الـ PIN وسقف الفاتورة فوراً على شاشات الكاشير
+                يتم تطبيق سقف الفاتورة فوراً على شاشات الكاشير
               </span>
 
               <button
@@ -11750,7 +12961,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 className="py-3 px-6 rounded-2xl bg-purple-600 hover:bg-purple-500 text-white font-extrabold text-sm flex items-center space-x-2 rtl:space-x-reverse shadow-md transition disabled:opacity-50"
               >
                 <Save className="w-4 h-4" />
-                <span>{updatingSettings ? 'جاري الحفظ...' : 'حفظ إعدادات الأمان ونقاط الولاء'}</span>
+                <span>{updatingSettings ? 'جاري الحفظ...' : 'حفظ سقف الفاتورة وإعدادات الأمان'}</span>
               </button>
             </div>
           </form>
@@ -12258,12 +13469,14 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
             {(() => {
               const planTrialDays = Number(currentPaidPlan?.trial_days) || 0;
               const totalCycleDays = isTrial
-                ? 14
+                ? Math.max(1, storeTrialDays)
                 : isStoreAnnual
                 ? (365 + planTrialDays)
                 : (30 + planTrialDays);
-              const daysLeft = Math.max(0, Math.ceil(subscriptionInfo?.daysLeft ?? (isTrial ? 14 : totalCycleDays)));
-              const progressPercent = Math.min(100, Math.max(0, Math.round((daysLeft / totalCycleDays) * 100)));
+              const daysLeft = Math.max(0, Math.ceil(subscriptionInfo?.daysLeft ?? (isTrial ? storeTrialDays : totalCycleDays)));
+              const progressPercent = isTrial && storeTrialDays === 0
+                ? 0
+                : Math.min(100, Math.max(0, Math.round((daysLeft / totalCycleDays) * 100)));
 
               return (
                 <div className="rounded-3xl p-6 sm:p-8 bg-gradient-to-br from-slate-900 via-slate-900/95 to-slate-950 border border-slate-800 shadow-2xl relative overflow-hidden space-y-6">
@@ -12291,7 +13504,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                             >
                               {!isTrial && currentPaidPlan
                                 ? `🟢 ${currentPaidPlan.name.startsWith('باقة') || currentPaidPlan.name.startsWith('الباقة') ? currentPaidPlan.name : `باقة ${currentPaidPlan.name}`} (${isStoreAnnual ? 'سنوي 🗓️' : 'شهري 🗓️'})`
-                                : '🎁 فترة التجربة المجانية (14 يوم)'}
+                                : storeTrialDays > 0
+                                ? `🎁 فترة التجربة المجانية (${storeTrialDays} يوم)`
+                                : '⏳ بانتظار تفعيل الاشتراك'}
                             </span>
                           </div>
                           <p className="text-xs text-slate-400 mt-0.5">
@@ -12323,7 +13538,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                                 month: 'long',
                                 day: 'numeric',
                               })
-                            : '14 يوم من تاريخ إنشاء المتجر'}
+                            : storeTrialDays > 0
+                            ? `${storeTrialDays} يوم من تاريخ إنشاء المتجر`
+                            : 'يتطلب تفعيل الاشتراك'}
                         </strong>
                       </div>
                     </div>
@@ -12377,7 +13594,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
               );
             })()}
 
-            {/* 🚀 Active Plans Comparison & Upgrade Section (عرض الباقات المتاحة للترقية بتصميم ركين المرن) */}
+            {/* 🚀 Active Plans Comparison & Upgrade Section */}
+            {showPlansInStoreAdmin ? (
             <div id="merchant-billing-packages" className="rounded-3xl p-6 sm:p-8 bg-slate-900/90 border border-slate-800 shadow-xl space-y-6">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-800">
                 <div className="flex items-center space-x-3.5 rtl:space-x-reverse">
@@ -12644,28 +13862,17 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                               type="button"
                               onClick={() => handleUpgradePlan(plan)}
                               disabled={isUpgradingThis}
-                              className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 via-amber-400 to-amber-500 hover:from-amber-400 hover:to-amber-300 text-slate-950 font-black text-xs shadow-xl shadow-amber-500/20 transition flex items-center justify-center gap-2 disabled:opacity-50 hover:scale-[1.01] active:scale-[0.99]"
+                              className="w-full py-3.5 rounded-2xl font-black text-xs shadow-xl transition flex items-center justify-center gap-2 disabled:opacity-50 hover:scale-[1.01] active:scale-[0.99] bg-gradient-to-r from-amber-500 via-amber-400 to-amber-500 hover:from-amber-400 hover:to-amber-300 text-slate-950 shadow-amber-500/20"
                             >
                               {isUpgradingThis ? (
                                 <>
                                   <RefreshCw className="w-4 h-4 animate-spin" />
                                   <span>جاري حساب الترقية...</span>
                                 </>
-                              ) : isTrial ? (
-                                <>
-                                  <Zap className="w-4 h-4" />
-                                  <span>الاشتراك وتفعيل هذه الباقة 🚀</span>
-                                </>
                               ) : isHigherTier ? (
-                                <>
-                                  <Zap className="w-4 h-4" />
-                                  <span>ترقية الباقة (ادفع الفرق فقط ⚡)</span>
-                                </>
+                                <span>ترقية الباقة (ادفع الفرق فقط ⚡)</span>
                               ) : (
-                                <>
-                                  <Zap className="w-4 h-4" />
-                                  <span>تفعيل هذه الباقة 🚀</span>
-                                </>
+                                <span>اشترك الآن</span>
                               )}
                             </button>
                           )}
@@ -12676,6 +13883,24 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 </div>
               )}
             </div>
+            ) : (
+              <div className="rounded-3xl p-6 sm:p-8 bg-slate-900/90 border border-slate-800 shadow-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <h4 className="text-sm sm:text-base font-black text-white">إدارة الاشتراك والترقية</h4>
+                  <p className="text-xs text-slate-400">
+                    تفعيل أو ترقية الباقات يتم حالياً عبر التواصل المباشر مع فريق {getActiveTenantConfig().brandName}.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openSubscriptionWhatsapp(store.subscription_plan || 'تفعيل / ترقية الاشتراك', merchantBillingCycle, subscriptionInfo?.renewalAmount || 0)}
+                  className="px-5 py-3 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs flex items-center gap-2 shrink-0 shadow-lg shadow-emerald-500/20 transition"
+                >
+                  <MessageSquare className="w-4 h-4" />
+                  <span>التواصل لتفعيل أو ترقية الباقة 💬</span>
+                </button>
+              </div>
+            )}
 
             {/* Invoices History Table Card */}
             <div className="rounded-3xl p-6 sm:p-8 bg-slate-900/90 border border-slate-800 shadow-xl space-y-4">
@@ -12902,47 +14127,153 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 />
               </div>
 
-              {/* 🎁 Special Date (اليوم المفضل) - Editable by store admin */}
-              <div className="p-3 rounded-2xl bg-slate-950/80 border border-slate-800 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
-                    <span>🎁</span>
-                    <span>توثيق اليوم المفضل (خاص بالإدارة)</span>
-                  </span>
-                  <span className="text-[10px] text-amber-400 font-mono">
-                    {editCustomerSpecialDate ? `مسجل: ${editCustomerSpecialDate}` : 'غير مسجل'}
-                  </span>
-                </div>
+              {/* 🎁 Special Date (اليوم المفضل) - Editable by store admin with Annual Benefit Tracking */}
+              {(() => {
+                const curYear = new Date().getFullYear();
+                const claimedYear = editingCustomer.special_date_claimed_year;
+                const nextYear =
+                  editingCustomer.special_date_next_eligible_year ||
+                  (claimedYear === curYear ? curYear + 1 : curYear);
+                const claimedThisYear = claimedYear === curYear || nextYear > curYear;
 
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="text-[10px] text-slate-400 block mb-1">تاريخ اليوم والشهر (MM-DD)</label>
-                    <input
-                      type="text"
-                      value={editCustomerSpecialDate}
-                      onChange={(e) => setEditCustomerSpecialDate(e.target.value)}
-                      placeholder="مثال: 05-18"
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-white placeholder-slate-500 outline-none font-mono text-center"
-                    />
-                  </div>
+                return (
+                  <div className="p-3.5 rounded-2xl bg-slate-950/80 border border-slate-800 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
+                        <span>🎁</span>
+                        <span>توثيق اليوم المفضل (خاص بالإدارة)</span>
+                      </span>
+                      <span className="text-[10px] text-amber-400 font-mono">
+                        {editCustomerSpecialDate ? `مسجل: ${editCustomerSpecialDate}` : 'غير مسجل'}
+                      </span>
+                    </div>
 
-                  <div>
-                    <label className="text-[10px] text-slate-400 block mb-1">نوع المناسبة</label>
-                    <select
-                      value={editCustomerSpecialDateType}
-                      onChange={(e) => setEditCustomerSpecialDateType(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white outline-none"
+                    {/* Annual Eligibility Alert */}
+                    <div
+                      className={`p-2.5 rounded-xl border text-[11px] font-bold leading-relaxed ${
+                        claimedThisYear
+                          ? 'bg-rose-500/10 border-rose-500/40 text-rose-200'
+                          : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                      }`}
                     >
-                      <option value="يوم ميلادي">يوم ميلادي 🎂</option>
-                      <option value="يوم زواجي">يوم زواجي 💍</option>
-                      <option value="يوم الأم">يوم الأم 👩‍👧</option>
-                      <option value="يوم التخرج">يوم التخرج 🎓</option>
-                      <option value="أفضل يوم بحياتي">أفضل يوم بحياتي ✨</option>
-                      <option value="مناسبة خاصة">مناسبة خاصة 🌸</option>
-                    </select>
+                      {claimedThisYear ? (
+                        <div>
+                          <span>
+                            ⚠️ تنبيه للإدارة: هذا العميل استفاد بالفعل من عرض/هدية المناسبة لعام {curYear}
+                          </span>
+                          <span className="block text-[10px] text-rose-300/80 font-normal mt-0.5">
+                            الاستحقاق التلقائي القادم: عام {nextYear}. يمكنك التحديث مع الترحيل للعام المقبل أو السماح بهدية جديدة هذا العام.
+                          </span>
+                        </div>
+                      ) : (
+                        <span>
+                          ✅ لم يستفد العميل من هدية المناسبة لعام {curYear} بعد (مؤهل لهذا العام).
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="text-[10px] text-slate-400 block mb-1">تاريخ اليوم والشهر (MM-DD)</label>
+                        <input
+                          type="text"
+                          value={editCustomerSpecialDate}
+                          onChange={(e) => setEditCustomerSpecialDate(e.target.value)}
+                          placeholder="مثال: 05-18"
+                          className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-white placeholder-slate-500 outline-none font-mono text-center"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="text-[10px] text-slate-400 block mb-1">نوع المناسبة</label>
+                        <select
+                          value={editCustomerSpecialDateType}
+                          onChange={(e) => setEditCustomerSpecialDateType(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white outline-none"
+                        >
+                          <option value="يوم ميلادي">يوم ميلادي 🎂</option>
+                          <option value="يوم زواجي">يوم زواجي 💍</option>
+                          <option value="يوم الأم">يوم الأم 👩‍👧</option>
+                          <option value="يوم التخرج">يوم التخرج 🎓</option>
+                          <option value="أفضل يوم بحياتي">أفضل يوم بحياتي ✨</option>
+                          <option value="مناسبة خاصة">مناسبة خاصة 🌸</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    {/* Merchant Choice: Defer to Next Year vs Allow Gift in Current Year */}
+                    {editCustomerSpecialDate.trim() && (
+                      <div className="space-y-1.5 pt-1 border-t border-slate-800/80">
+                        <label className="text-[11px] font-bold text-slate-300 block">
+                          صلاحية التاجر لهدية المناسبة عند الحفظ:
+                        </label>
+                        <div className="grid grid-cols-1 gap-1.5">
+                          <label
+                            className={`flex items-start gap-2 p-2.5 rounded-xl border cursor-pointer transition ${
+                              editSpecialDatePolicy === 'defer_next_year' || (editSpecialDatePolicy === 'auto' && claimedThisYear)
+                                ? 'bg-amber-500/15 border-amber-500/50 text-amber-200'
+                                : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                            }`}
+                          >
+                            <input
+                              type="radio"
+                              name="specialDateGiftPolicy"
+                              checked={editSpecialDatePolicy === 'defer_next_year'}
+                              onChange={() => setEditSpecialDatePolicy('defer_next_year')}
+                              className="mt-0.5 accent-amber-500"
+                            />
+                            <div className="text-[11px]">
+                              <strong className="block font-black">
+                                التحديث مع الترحيل التلقائي للعام المقبل ({curYear + 1}) 🔒
+                              </strong>
+                              <span className="text-[10px] opacity-80">
+                                يحدّث التاريخ الجديد ويرحّل استحقاق الهدية أوتوماتيكياً للسنة القادمة لمنع تكرارها بنفس العام.
+                              </span>
+                            </div>
+                          </label>
+
+                          <label
+                            className={`flex items-start gap-2 p-2.5 rounded-xl border cursor-pointer transition ${
+                              editSpecialDatePolicy === 'allow_current_year'
+                                ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-200'
+                                : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                            }`}
+                          >
+                            <input
+                              type="radio"
+                              name="specialDateGiftPolicy"
+                              checked={editSpecialDatePolicy === 'allow_current_year'}
+                              onChange={() => setEditSpecialDatePolicy('allow_current_year')}
+                              className="mt-0.5 accent-emerald-500"
+                            />
+                            <div className="text-[11px]">
+                              <strong className="block font-black">
+                                التحديث مع السماح بإعطاء الهدية في نفس العام ({curYear}) 🎁
+                              </strong>
+                              <span className="text-[10px] opacity-80">
+                                خيار خاص بالتاجر لإعادة تفعيل استحقاق الهدية خلال العام الحالي.
+                              </span>
+                            </div>
+                          </label>
+                        </div>
+
+                        {!claimedThisYear && editingCustomer.special_date && (
+                          <button
+                            type="button"
+                            disabled={isMarkingSpecialGift}
+                            onClick={handleMarkSpecialGiftClaimedNow}
+                            className="w-full mt-1 py-2 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-black text-[11px] transition disabled:opacity-50"
+                          >
+                            {isMarkingSpecialGift
+                              ? 'جاري التوثيق...'
+                              : `توثيق صرف هدية المناسبة لعام ${curYear} وترحيلها تلقائياً لـ ${curYear + 1} ✅`}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
-                </div>
-              </div>
+                );
+              })()}
 
               <div className="pt-2 flex items-center space-x-3 rtl:space-x-reverse">
                 <button
@@ -12964,12 +14295,15 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
         </div>
       )}
 
-      {/* 🔔 Modal: Direct In-App Customer Notification */}
-      {isCustomerNotificationOpen && selectedCustomerForNotification && (
+      {/* 🔔 Modal: Direct / Broadcast Customer & Wallet Notification */}
+      {isCustomerNotificationOpen && (isCustomerBroadcastMode || selectedCustomerForNotification) && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
           <div className="max-w-lg w-full rounded-3xl p-6 sm:p-7 bg-slate-900 border border-slate-800 relative shadow-2xl space-y-5 text-right">
             <button
-              onClick={() => setIsCustomerNotificationOpen(false)}
+              onClick={() => {
+                setIsCustomerNotificationOpen(false);
+                setIsCustomerBroadcastMode(false);
+              }}
               className="absolute top-5 left-5 p-2 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition"
             >
               <X className="w-5 h-5" />
@@ -12980,61 +14314,92 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 <Bell className="w-6 h-6" />
               </div>
               <div>
-                <h3 className="text-lg font-black text-white">إرسال إشعار فوري داخل التطبيق</h3>
-                <p className="text-xs text-slate-400">يصل مباشرة لمحفظة العميل كإشعار منبثق وتنبيه صوتي</p>
+                <h3 className="text-lg font-black text-white">
+                  {isCustomerBroadcastMode ? 'إرسال إشعار جماعي لجميع العملاء 📢' : 'إرسال إشعار فوري للعميل وبطاقة المحفظة'}
+                </h3>
+                <p className="text-xs text-slate-400">
+                  يصل مباشرة لتطبيق العميل + شاشة قفل Apple Wallet و Google Wallet
+                </p>
               </div>
             </div>
 
-            {/* Customer Snapshot Box */}
-            <div className="p-3.5 rounded-2xl bg-slate-950/70 border border-slate-800/80 flex items-center justify-between text-xs">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-full bg-slate-800 text-slate-200 font-bold flex items-center justify-center text-xs">
-                  {selectedCustomerForNotification.name ? selectedCustomerForNotification.name.charAt(0) : 'ع'}
+            {/* Customer / Broadcast Snapshot Box */}
+            {isCustomerBroadcastMode ? (
+              <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-between text-xs">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-full bg-amber-500/20 text-amber-300 font-black flex items-center justify-center text-xs">
+                    📢
+                  </div>
+                  <div>
+                    <strong className="text-white block">جميع عملاء {store.name}</strong>
+                    <span className="text-[11px] text-amber-200/80">إشعار سحابي + دفع إشعارات بطاقات المحفظة</span>
+                  </div>
                 </div>
-                <div>
-                  <strong className="text-white block">{selectedCustomerForNotification.name || 'عميل'}</strong>
-                  <span className="text-[11px] font-mono text-slate-400" dir="ltr">{selectedCustomerForNotification.phone}</span>
-                </div>
+                <span className="text-[11px] font-bold text-amber-300 font-mono">{customers.length} عميل</span>
               </div>
+            ) : selectedCustomerForNotification && (
+              <div className="p-3.5 rounded-2xl bg-slate-950/70 border border-slate-800/80 flex items-center justify-between text-xs">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-full bg-slate-800 text-slate-200 font-bold flex items-center justify-center text-xs">
+                    {selectedCustomerForNotification.name ? selectedCustomerForNotification.name.charAt(0) : 'ع'}
+                  </div>
+                  <div>
+                    <strong className="text-white block">{selectedCustomerForNotification.name || 'عميل'}</strong>
+                    <span className="text-[11px] font-mono text-slate-400" dir="ltr">{selectedCustomerForNotification.phone}</span>
+                  </div>
+                </div>
 
-              {selectedCustomerForNotification.special_date ? (
-                <div className="text-left">
-                  <span className="inline-flex items-center gap-1 text-[10px] px-2.5 py-1 rounded-full bg-pink-500/15 text-pink-300 border border-pink-500/30 font-bold">
-                    <span>🎉</span>
-                    <span>{selectedCustomerForNotification.special_date_type || 'مناسبة خاصة'}: {selectedCustomerForNotification.special_date}</span>
+                {selectedCustomerForNotification.special_date ? (
+                  <div className="text-left">
+                    <span className="inline-flex items-center gap-1 text-[10px] px-2.5 py-1 rounded-full bg-pink-500/15 text-pink-300 border border-pink-500/30 font-bold">
+                      <span>🎉</span>
+                      <span>{selectedCustomerForNotification.special_date_type || 'مناسبة خاصة'}: {selectedCustomerForNotification.special_date}</span>
+                    </span>
+                  </div>
+                ) : (
+                  <span className="text-[10px] text-slate-500 font-medium">
+                    الرصيد: {formatCustomerBalanceText(selectedCustomerForNotification.wallet_balance, currentWalletConfig.loyalty_mode, stampsTargetCount)}
                   </span>
-                </div>
-              ) : (
-                <span className="text-[10px] text-slate-500 font-medium">الرصيد: {selectedCustomerForNotification.wallet_balance} نقطة</span>
-              )}
-            </div>
+                )}
+              </div>
+            )}
 
             {/* Quick Templates */}
             <div className="space-y-1.5">
               <label className="text-[11px] font-bold text-slate-300 block">نماذج رسائل سريعة:</label>
               <div className="flex gap-1.5 flex-wrap">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCustomerNotifTitle(`تهنئة بمناسبة ${selectedCustomerForNotification.special_date_type || 'يومك المميز'} 🎉`);
-                    setCustomerNotifBody(`أهلاً بك يا ${selectedCustomerForNotification.name || 'عميلنا العزيز'}! 🌸 يسعدنا في ${store.name} مشاركتك فرحتك بيومك المفضل، تنتظرك مفاجأة وضيافة خاصة في زيارتك القادمة ✨`);
-                  }}
-                  className="px-2.5 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 text-[11px] font-bold text-pink-300 border border-pink-500/20 transition flex items-center gap-1"
-                >
-                  <span>🎂</span>
-                  <span>تهنئة باليوم المفضل</span>
-                </button>
+                {!isCustomerBroadcastMode && selectedCustomerForNotification && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomerNotifTitle(`تهنئة بمناسبة ${selectedCustomerForNotification.special_date_type || 'يومك المميز'} 🎉`);
+                      setCustomerNotifBody(`أهلاً بك يا ${selectedCustomerForNotification.name || 'عميلنا العزيز'}! 🌸 يسعدنا في ${store.name} مشاركتك فرحتك بيومك المفضل، تنتظرك مفاجأة وضيافة خاصة في زيارتك القادمة ✨`);
+                    }}
+                    className="px-2.5 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 text-[11px] font-bold text-pink-300 border border-pink-500/20 transition flex items-center gap-1"
+                  >
+                    <span>🎂</span>
+                    <span>تهنئة باليوم المفضل</span>
+                  </button>
+                )}
 
                 <button
                   type="button"
                   onClick={() => {
-                    setCustomerNotifTitle(`هدية ونقاط ولاء في محفظتك 🎁`);
-                    setCustomerNotifBody(`أهلاً بك يا ${selectedCustomerForNotification.name || 'عميلنا العزيز'}! يسعدنا إهداؤك نقاط ولاء إضافية في محفظتك، استمتع بزيارتك القادمة لـ ${store.name}!`);
+                    if (loyaltyCopy.isStamps) {
+                      setCustomerNotifTitle(`هدية أختام ولاء في بطاقتك 🎁`);
+                      setCustomerNotifBody(`أهلاً بك${selectedCustomerForNotification?.name ? ` يا ${selectedCustomerForNotification.name}` : ' عميلنا العزيز'}! يسعدنا منحك أختام ولاء إضافية ومكافآت مميزة في بطاقتك بـ ${store.name}!`);
+                    } else if (loyaltyCopy.isCashback) {
+                      setCustomerNotifTitle(`هدية رصيد إضافي في محفظتك 🎁`);
+                      setCustomerNotifBody(`أهلاً بك${selectedCustomerForNotification?.name ? ` يا ${selectedCustomerForNotification.name}` : ' عميلنا العزيز'}! يسعدنا إضافة رصيد ولاء جديد في محفظتك بـ ${store.name}!`);
+                    } else {
+                      setCustomerNotifTitle(`هدية ونقاط ولاء في محفظتك 🎁`);
+                      setCustomerNotifBody(`أهلاً بك${selectedCustomerForNotification?.name ? ` يا ${selectedCustomerForNotification.name}` : ' عميلنا العزيز'}! يسعدنا إهداؤك نقاط ولاء إضافية في محفظتك، استمتع بزيارتك القادمة لـ ${store.name}!`);
+                    }
                   }}
                   className="px-2.5 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 text-[11px] font-bold text-amber-300 border border-amber-500/20 transition flex items-center gap-1"
                 >
                   <span>🎁</span>
-                  <span>هدية نقاط ولاء</span>
+                  <span>{loyaltyCopy.isStamps ? 'هدية أختام ولاء' : loyaltyCopy.isCashback ? 'هدية رصيد ولاء' : 'هدية نقاط ولاء'}</span>
                 </button>
 
                 <button
@@ -13076,6 +14441,41 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 />
               </div>
 
+              {!isCustomerBroadcastMode && selectedCustomerForNotification?.special_date && (() => {
+                const curYear = new Date().getFullYear();
+                const alreadyClaimed =
+                  selectedCustomerForNotification.special_date_claimed_year === curYear ||
+                  (selectedCustomerForNotification.special_date_next_eligible_year ?? 0) > curYear;
+                return (
+                  <div
+                    className={`p-3 rounded-xl border text-xs space-y-2 ${
+                      alreadyClaimed
+                        ? 'bg-rose-500/10 border-rose-500/35 text-rose-200'
+                        : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                    }`}
+                  >
+                    <div className="font-bold text-[11px]">
+                      {alreadyClaimed
+                        ? `⚠️ تنبيه: هذا العميل استفاد من هدية المناسبة لعام ${curYear} (موعده القادم ${selectedCustomerForNotification.special_date_next_eligible_year || curYear + 1}).`
+                        : `✅ العميل مؤهل لهدية مناسبته لعام ${curYear}.`}
+                    </div>
+                    {!alreadyClaimed && (
+                      <label className="flex items-center gap-2 text-[11px] font-bold text-white cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={markNotifAsSpecialClaimed}
+                          onChange={(e) => setMarkNotifAsSpecialClaimed(e.target.checked)}
+                          className="w-4 h-4 accent-amber-500 rounded"
+                        />
+                        <span>
+                          توثيق صرف هدية المناسبة لعام {curYear} وترحيل الاستحقاق تلقائياً لعام {curYear + 1}
+                        </span>
+                      </label>
+                    )}
+                  </div>
+                );
+              })()}
+
               {/* Sound Effect Selector */}
               <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-950 border border-slate-800/80">
                 <div className="flex items-center gap-2">
@@ -13108,11 +14508,14 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                   className="flex-1 py-3 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-black text-xs transition shadow-lg shadow-amber-500/20 flex items-center justify-center gap-2 disabled:opacity-50"
                 >
                   <Send className="w-4 h-4" />
-                  <span>{isSendingCustomerNotif ? 'جاري الإرسال...' : 'إرسال الإشعار للمحفظة الآن 🔔'}</span>
+                  <span>{isSendingCustomerNotif ? 'جاري الإرسال والدفع للمحفظة...' : 'إرسال للتطبيق والمحفظة الآن 🔔'}</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => setIsCustomerNotificationOpen(false)}
+                  onClick={() => {
+                    setIsCustomerNotificationOpen(false);
+                    setIsCustomerBroadcastMode(false);
+                  }}
                   className="px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-400 text-xs font-semibold"
                 >
                   إلغاء
@@ -13139,9 +14542,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 <Zap className="w-6 h-6" />
               </div>
               <div>
-                <h3 className="text-lg font-bold text-white">تعديل رصيد العميل</h3>
+                <h3 className="text-lg font-bold text-white">{loyaltyCopy.adjustTitle}</h3>
                 <p className="text-xs text-slate-400">
-                  العميل: {selectedCustomerForAdjust.name || selectedCustomerForAdjust.phone} (الرصيد الحالي: {selectedCustomerForAdjust.wallet_balance} نقطة)
+                  العميل: {selectedCustomerForAdjust.name || selectedCustomerForAdjust.phone} (الرصيد الحالي: {formatCustomerBalanceText(selectedCustomerForAdjust.wallet_balance, currentWalletConfig.loyalty_mode, stampsTargetCount)})
                 </p>
               </div>
             </div>
@@ -13149,13 +14552,13 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
             <form onSubmit={handleAdjustPointsSubmit} className="space-y-4">
               <div className="space-y-1.5">
                 <label className="text-xs font-medium text-slate-300 block">
-                  عدد النقاط (رقم موجب للإضافة مثل 100 أو سالب للخصم مثل -50):
+                  {loyaltyCopy.adjustInputLabel}
                 </label>
                 <input
                   type="number"
                   value={adjustPointsDelta}
                   onChange={(e) => setAdjustPointsDelta(e.target.value === '' ? '' : Number(e.target.value))}
-                  placeholder="مثال: 100 أو -50"
+                  placeholder={loyaltyCopy.adjustPlaceholder}
                   className="w-full bg-slate-950 border border-slate-800 focus:border-slate-700 rounded-xl px-4 py-2.5 text-lg font-mono font-bold text-white placeholder-slate-600 outline-none transition text-center"
                   required
                   autoFocus
@@ -13168,23 +14571,32 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                   type="text"
                   value={adjustPointsReason}
                   onChange={(e) => setAdjustPointsReason(e.target.value)}
-                  placeholder="مثال: مكافأة ولاء خاصة أو تعويض عن طلب"
+                  placeholder={`مثال: ${loyaltyCopy.defaultAdjustReason} أو تعويض عن طلب`}
                   className="w-full bg-slate-950 border border-slate-800 focus:border-slate-700 rounded-xl px-4 py-2.5 text-xs text-white placeholder-slate-600 outline-none transition"
                   required
                 />
               </div>
 
+              {adjustPointsError && (
+                <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-300 text-xs font-semibold flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  <span>{adjustPointsError}</span>
+                </div>
+              )}
+
               <div className="pt-2 flex items-center space-x-3 rtl:space-x-reverse">
                 <button
                   type="submit"
-                  className="flex-1 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-sm transition shadow-md"
+                  disabled={isAdjustingPoints}
+                  className="flex-1 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 disabled:cursor-not-allowed text-black font-extrabold text-sm transition shadow-md"
                 >
-                  تأكيد وقيد النقاط
+                  {isAdjustingPoints ? 'جاري الحفظ...' : loyaltyCopy.adjustSubmitLabel}
                 </button>
                 <button
                   type="button"
+                  disabled={isAdjustingPoints}
                   onClick={() => setIsAdjustPointsOpen(false)}
-                  className="px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-400 text-xs font-semibold"
+                  className="px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-slate-400 text-xs font-semibold"
                 >
                   إلغاء
                 </button>
@@ -14411,25 +15823,19 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
               {/* Working Hours */}
               <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 space-y-2">
                 <label className="text-xs font-bold text-slate-200 block">ساعات العمل المتاحة للحجز:</label>
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <span className="text-[10px] text-slate-400 block mb-1">من الساعة:</span>
-                    <input
-                      type="time"
-                      value={specStartTime}
-                      onChange={(e) => setSpecStartTime(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs font-mono text-white outline-none"
-                    />
-                  </div>
-                  <div>
-                    <span className="text-[10px] text-slate-400 block mb-1">إلى الساعة:</span>
-                    <input
-                      type="time"
-                      value={specEndTime}
-                      onChange={(e) => setSpecEndTime(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs font-mono text-white outline-none"
-                    />
-                  </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <TimePicker12h
+                    label="من الساعة:"
+                    value={specStartTime}
+                    onChange={setSpecStartTime}
+                    defaultPeriod="AM"
+                  />
+                  <TimePicker12h
+                    label="إلى الساعة:"
+                    value={specEndTime}
+                    onChange={setSpecEndTime}
+                    defaultPeriod="PM"
+                  />
                 </div>
               </div>
 
@@ -14752,7 +16158,13 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 <h3 className="text-lg font-bold text-white">
                   {editingPrivilege ? 'تعديل الامتياز / الكوبون' : 'إضافة امتياز / كوبون جديد'}
                 </h3>
-                <p className="text-xs text-slate-400">حدد التكلفة بالنقاط، المخزون الأقصى، وساعات الصرف المسموحة</p>
+                <p className="text-xs text-slate-400">
+                  {loyaltyCopy.isStamps
+                    ? 'حدد التكلفة بالأختام (أو 0 لعرض مجاني)، المخزون الأقصى، وساعات الصرف المسموحة'
+                    : loyaltyCopy.isCashback
+                    ? 'حدد التكلفة من الرصيد، المخزون الأقصى، وساعات الصرف المسموحة'
+                    : 'حدد التكلفة بالنقاط، المخزون الأقصى، وساعات الصرف المسموحة'}
+                </p>
               </div>
             </div>
 
@@ -14782,13 +16194,19 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-slate-300 block">التكلفة بالنقاط (Points)</label>
+                  <label className="text-xs font-medium text-slate-300 block">
+                    {loyaltyCopy.isStamps
+                      ? 'التكلفة بالأختام (0 = مجاني)'
+                      : loyaltyCopy.isCashback
+                      ? 'التكلفة من الرصيد (ر.س)'
+                      : 'التكلفة بالنقاط (Points)'}
+                  </label>
                   <input
                     type="number"
                     min="0"
                     value={privCostPoints}
                     onChange={(e) => setPrivCostPoints(e.target.value === '' ? '' : Number(e.target.value))}
-                    placeholder="50"
+                    placeholder={loyaltyCopy.isStamps ? '0' : loyaltyCopy.isCashback ? '25' : '50'}
                     className="w-full bg-slate-950 border border-slate-800 focus:border-slate-700 rounded-xl px-4 py-2.5 text-sm font-mono font-bold text-white outline-none transition"
                     required
                   />
@@ -14821,47 +16239,43 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 </div>
               </div>
 
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-slate-300 block">الرتبة المطلوبة لفتح العرض</label>
-                <select
-                  value={privRequiredTierId}
-                  onChange={(e) => setPrivRequiredTierId(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 focus:border-slate-700 rounded-xl px-4 py-2.5 text-xs text-white outline-none font-medium"
-                >
-                  <option value="">متاح لجميع العملاء (ضيف فما فوق)</option>
-                  {tiers.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.tier_name} ({t.required_xp} XP)
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {loyaltyCopy.supportsTiers && (
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-slate-300 block">الرتبة المطلوبة لفتح العرض</label>
+                  <select
+                    value={privRequiredTierId}
+                    onChange={(e) => setPrivRequiredTierId(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 focus:border-slate-700 rounded-xl px-4 py-2.5 text-xs text-white outline-none font-medium"
+                  >
+                    <option value="">متاح لجميع العملاء (ضيف فما فوق)</option>
+                    {tiers.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.tier_name} ({t.required_xp} XP)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
-              {/* Time-Lock Hours */}
-              <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 space-y-2">
+              {/* Time-Lock Hours (12h AM/PM with preset minutes) */}
+              <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 space-y-2.5">
                 <label className="text-xs font-bold text-slate-200 flex items-center space-x-1.5 rtl:space-x-reverse">
                   <Clock className="w-3.5 h-3.5 text-slate-400" />
-                  <span>ساعات الصرف المسموحة للكوبون (Time-Lock):</span>
+                  <span>ساعات الصرف المسموحة للكوبون (نظام 12 ساعة):</span>
                 </label>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="text-[11px] text-slate-400 block mb-1">من الساعة:</label>
-                    <input
-                      type="time"
-                      value={privStartTime}
-                      onChange={(e) => setPrivStartTime(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs font-mono text-white outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[11px] text-slate-400 block mb-1">إلى الساعة:</label>
-                    <input
-                      type="time"
-                      value={privEndTime}
-                      onChange={(e) => setPrivEndTime(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs font-mono text-white outline-none"
-                    />
-                  </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <TimePicker12h
+                    label="من الساعة:"
+                    value={privStartTime}
+                    onChange={setPrivStartTime}
+                    defaultPeriod="PM"
+                  />
+                  <TimePicker12h
+                    label="إلى الساعة:"
+                    value={privEndTime}
+                    onChange={setPrivEndTime}
+                    defaultPeriod="PM"
+                  />
                 </div>
                 <p className="text-[10px] text-slate-500 leading-tight">
                   * إذا تركته فارغاً سيكون الكوبون متاحاً للصرف 24/7 دون تجميد.
@@ -14948,17 +16362,26 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 </label>
               </div>
 
+              {privFormError && (
+                <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-300 text-xs font-semibold flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  <span>{privFormError}</span>
+                </div>
+              )}
+
               <div className="pt-3 flex items-center space-x-3 rtl:space-x-reverse border-t border-slate-800">
                 <button
                   type="submit"
-                  className="flex-1 py-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-sm transition shadow-md"
+                  disabled={isSavingPrivilege}
+                  className="flex-1 py-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 disabled:cursor-not-allowed text-black font-extrabold text-sm transition shadow-md"
                 >
-                  {editingPrivilege ? 'حفظ التعديلات' : 'إنشاء الامتياز والكوبون'}
+                  {isSavingPrivilege ? 'جاري الحفظ...' : editingPrivilege ? 'حفظ التعديلات' : 'إنشاء الامتياز والكوبون'}
                 </button>
                 <button
                   type="button"
+                  disabled={isSavingPrivilege}
                   onClick={() => setIsPrivilegeModalOpen(false)}
-                  className="px-4 py-3.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-400 text-xs font-semibold"
+                  className="px-4 py-3.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-slate-400 text-xs font-semibold"
                 >
                   إلغاء
                 </button>
@@ -15237,6 +16660,21 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                   </div>
                 </div>
               </div>
+
+              {isWhatsappTransferMode && platformPaymentConfig?.bank_details && (
+                <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 space-y-1.5 text-right">
+                  <span className="text-xs font-black text-emerald-300 block">🏦 بيانات التحويل البنكي الرسمية:</span>
+                  <div className="text-[11px] text-slate-200 space-y-1">
+                    <div>البنك: <strong>{platformPaymentConfig.bank_details.bank_name}</strong></div>
+                    <div>اسم الحساب: <strong>{platformPaymentConfig.bank_details.account_name}</strong></div>
+                    {platformPaymentConfig.bank_details.iban && (
+                      <div className="font-mono text-amber-300 select-all" dir="ltr">
+                        IBAN: {platformPaymentConfig.bank_details.iban}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="pt-2 flex items-center gap-3 relative z-10">
@@ -15252,15 +16690,19 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 onClick={handleConfirmUpgradeCheckout}
                 className="flex-2 w-full py-3 rounded-xl bg-gradient-to-r from-emerald-500 via-emerald-400 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 font-black text-xs shadow-xl shadow-emerald-500/20 transition flex items-center justify-center gap-2"
               >
-                <span>المتابعة للسداد وتأكيد الترقية 💳</span>
+                <span>
+                  {isWhatsappTransferMode
+                    ? 'إرسال طلب التحويل والتفعيل عبر الواتساب 💬'
+                    : 'المتابعة للسداد وتأكيد الترقية 💳'}
+                </span>
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* 💳 Sandbox Payment Checkout Modal */}
-      {sandboxPaymentConfig && (
+      {/* 💳 Online / Sandbox Payment Checkout Modal */}
+      {sandboxPaymentConfig && !isWhatsappTransferMode && (
         <SandboxPaymentModal
           isOpen={sandboxPaymentConfig.isOpen}
           onClose={() => setSandboxPaymentConfig(null)}
@@ -15269,6 +16711,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
           amount={sandboxPaymentConfig.amount}
           currency="ر.س"
           storeName={store.name}
+          provider={platformPaymentConfig?.provider || 'sandbox'}
+          gatewayMode={isLiveOnlineGateway ? 'live' : 'sandbox'}
           onProcessPayment={handleProcessSandboxPayment}
         />
       )}

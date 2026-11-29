@@ -38,8 +38,8 @@ import {
 } from 'lucide-react';
 import { LoyaltyService, getSupabaseClient } from '../lib/supabase';
 import { LoyaltyEvents, type LoyaltyEventPayload } from '../lib/events';
-import type { BillingPlan } from '../types';
-import { getActiveTenantConfig, subscribeTenantBranding } from '../config/tenant';
+import type { BillingPlan, PlatformPaymentConfig } from '../types';
+import { getActiveTenantConfig, subscribeTenantBranding, resolveEffectiveLandingMode, normalizeWhatsappPhone } from '../config/tenant';
 import confetti from 'canvas-confetti';
 
 // ==============================================================================
@@ -89,40 +89,45 @@ export const MerchantJoinLanding: React.FC = () => {
 
   const formRef = useRef<HTMLDivElement | null>(null);
 
-  // 🏷️ Dynamic White-Label Billing Plans fetched directly from get_public_billing_plans RPC
+  // 🏷️ Dynamic White-Label Billing Plans & Payment Config fetched from DB
   const [dynamicPlans, setDynamicPlans] = useState<BillingPlan[]>(() => LoyaltyService.getAllSubscriptionPlansSync());
+  const [platformPaymentConfig, setPlatformPaymentConfig] = useState<PlatformPaymentConfig | null>(null);
 
   useEffect(() => {
-    const loadPlans = () => {
+    const loadPlansAndPayment = () => {
       LoyaltyService.getAllSubscriptionPlans()
         .then((plans) => {
-          if (plans && plans.length > 0) {
+          if (Array.isArray(plans)) {
             const active = plans
               .filter((p) => p.active !== false)
               .sort((a, b) => (a.tier_level ?? 1) - (b.tier_level ?? 1));
-            if (active.length > 0) {
-              setDynamicPlans(active);
-            }
+            setDynamicPlans(active);
           }
         })
         .catch((err) => console.warn('[MerchantJoinLanding] Error loading dynamic billing plans:', err));
+
+      LoyaltyService.getPlatformPaymentConfig()
+        .then((cfg) => {
+          if (cfg) setPlatformPaymentConfig(cfg);
+        })
+        .catch(() => {});
     };
 
-    loadPlans();
+    loadPlansAndPayment();
 
-    // 🔄 Live re-sync when plans are updated in Super Admin or when tab regains focus
+    // 🔄 Live re-sync when plans or payment settings are updated in Super Admin or when tab regains focus
     const unsub = LoyaltyEvents.listen((event: LoyaltyEventPayload) => {
       if (event.type === 'STORE_UPDATED') {
-        loadPlans();
+        loadPlansAndPayment();
       }
     });
 
-    const handleFocus = () => loadPlans();
+    const handleFocus = () => loadPlansAndPayment();
     window.addEventListener('focus', handleFocus);
 
     const unsubBranding = subscribeTenantBranding(() => {
       setBrandingTick((t) => t + 1);
-      loadPlans();
+      loadPlansAndPayment();
     });
 
     return () => {
@@ -136,9 +141,35 @@ export const MerchantJoinLanding: React.FC = () => {
   const [, setBrandingTick] = useState(0);
   const tenant = getActiveTenantConfig();
 
+  const urlFocusParam =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('focus') : null;
+  const landingResolution = resolveEffectiveLandingMode({
+    operatingMode: platformPaymentConfig?.tenant_operating_mode || tenant.operatingMode,
+    allowedModules: platformPaymentConfig?.tenant_allowed_modules || tenant.allowedModules,
+    showcaseMode: platformPaymentConfig?.landing_showcase_mode,
+    urlFocusParam,
+  });
+  const effectiveMode = landingResolution.effectiveMode;
+  const showPosSections =
+    effectiveMode === 'pos' || (effectiveMode === 'full' && landingResolution.canPos);
+  const showBookingsSection =
+    (effectiveMode === 'full' || effectiveMode === 'pos') && landingResolution.canBookings;
+  const showLoyaltySections =
+    effectiveMode === 'loyalty' || (effectiveMode === 'full' && landingResolution.canLoyalty);
+  const showPhase2Teaser =
+    Boolean(platformPaymentConfig?.show_upcoming_phase_teaser) &&
+    landingResolution.canLoyalty &&
+    landingResolution.canPos &&
+    effectiveMode !== 'full';
+
   // Capture referral code quietly in background without clutter
   useEffect(() => {
-    document.title = `${tenant.brandName} | المنظومة الذكية لإدارة المبيعات والحجوزات والولاء`;
+    document.title =
+      effectiveMode === 'loyalty'
+        ? `${tenant.brandName} | منظومة الولاء الرقمية وبطاقات المحفظة الذكية`
+        : effectiveMode === 'pos'
+        ? `${tenant.brandName} | الكاشير السحابي الأوفلاين والفاتورة الإلكترونية`
+        : `${tenant.brandName} | المنظومة الذكية لإدارة المبيعات والحجوزات والولاء`;
     try {
       const urlParams = new URLSearchParams(window.location.search);
       const ref = urlParams.get('ref') || urlParams.get('r') || '';
@@ -156,7 +187,7 @@ export const MerchantJoinLanding: React.FC = () => {
         if (saved) setReferralCode(saved.toUpperCase());
       }
     } catch {}
-  }, [tenant.brandName]);
+  }, [tenant.brandName, effectiveMode]);
 
   const scrollToForm = () => {
     formRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -249,8 +280,11 @@ export const MerchantJoinLanding: React.FC = () => {
         phone: normalizedPhone,
         city: form.city,
         business_type: form.business_type,
+        requested_mode: effectiveMode,
         referral_code: referralCode || undefined,
         notes: `طلب انضمام لمنظومة ${tenant.brandName} عبر صفحة الهبوط الرسمية${
+          effectiveMode === 'loyalty' ? ' (الوضع: الولاء فقط)' : effectiveMode === 'pos' ? ' (الوضع: الكاشير فقط)' : ''
+        }${
           referralCode ? ` (كود الشريك: ${referralCode})` : ''
         } - النشاط: ${form.business_type} - المدينة: ${form.city}`,
       });
@@ -276,11 +310,54 @@ export const MerchantJoinLanding: React.FC = () => {
     }
   };
 
-  // WhatsApp Support Link
-  const cleanWhatsappNumber = (tenant.supportWhatsapp || '966500000000').replace(/[^0-9]/g, '');
+  // WhatsApp Support & Subscription Config
+  const cleanWhatsappNumber = normalizeWhatsappPhone(
+    platformPaymentConfig?.subscription_whatsapp || tenant.supportWhatsapp
+  );
   const whatsappUrl = `https://wa.me/${cleanWhatsappNumber}?text=${encodeURIComponent(
-    `السلام عليكم، حاب استفسر عن تفعيل منظومة ${tenant.brandName} لنشاطي وتجربة المنصة.`
+    `السلام عليكم، حاب استفسر عن تفعيل منظومة ${tenant.brandName} لنشاطي وتجربة المنصة.${
+      referralCode ? `\nكود الشريك / المسوق: ${referralCode}` : ''
+    }`
   )}`;
+
+  const showPlansSection =
+    (platformPaymentConfig?.show_plans_on_landing ?? true) !== false && dynamicPlans.length > 0;
+  const isWhatsappTransferMode =
+    platformPaymentConfig?.subscription_payment_mode === 'whatsapp_transfer' ||
+    platformPaymentConfig?.enabled === false;
+  const defaultTrialDays = Math.min(
+    30,
+    Math.max(0, Number(platformPaymentConfig?.default_trial_days ?? 7))
+  );
+  const formatTrialDaysPhrase = (days: number) => {
+    if (days <= 0) return '';
+    if (days === 1) return 'يوم واحد مجاناً';
+    if (days === 2) return 'يومان مجاناً';
+    if (days <= 10) return `أول ${days} أيام مجاناً`;
+    return `أول ${days} يوماً مجاناً`;
+  };
+
+  const handlePlanSubscribeClick = (plan: BillingPlan) => {
+    if (isWhatsappTransferMode) {
+      const isAnnual = billingPeriod === 'ANNUAL';
+      const monthlyPrice = Number(plan.monthly_amount) || Number(plan.amount) || 99;
+      const yearlyPrice = Number(plan.yearly_amount) || monthlyPrice * 10;
+      const price = isAnnual ? yearlyPrice : monthlyPrice;
+      const cycleLabel = isAnnual ? 'سنوي (12 شهر)' : 'شهري';
+      const lines = [
+        `السلام عليكم، أرغب بالاشتراك في باقة «${plan.name}» في منظومة ${tenant.brandName}:`,
+        `- الباقة المطلوبة: ${plan.name}`,
+        `- الدورة: ${cycleLabel}`,
+        `- قيمة الباقة: ${price.toLocaleString()} ر.س`,
+        referralCode ? `- كود الشريك / المسوق: ${referralCode}` : null,
+        'يرجى تزويدي بتفاصيل التفعيل.',
+      ].filter(Boolean);
+      const waLink = `https://wa.me/${cleanWhatsappNumber}?text=${encodeURIComponent(lines.join('\n'))}`;
+      window.open(waLink, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    scrollToForm();
+  };
 
   // Industry Specific Data Details
   const industriesConfig = {
@@ -352,7 +429,34 @@ export const MerchantJoinLanding: React.FC = () => {
     },
   };
 
-  const currentInd = industriesConfig[selectedIndustry];
+  const loyaltyIndustrySubs: Record<IndustryKey, string> = {
+    CAFE: 'كرت أختام رقمي في Apple Wallet (كوبك السادس مجاناً) وتنبيه تلقائي قرب الفرع.',
+    SALON: 'بطاقة ولاء ورتب VIP بلاتينيوم وذهبية تعيد عملاء الصالون شهرياً بدون حرق الأسعار.',
+    CARWASH: 'كرت أختام غسيل ذكي مع حماية 24 ساعة ضد التلاعب وتنبيهات استعادة العملاء.',
+    CLINIC: 'بطاقة باقات الجلسات والنقاط في محفظة الجوال وتذكير تلقائي للزيارات الدورية.',
+    RESTAURANT: 'نقاط ولاء مع كل وجبة، كوبونات ترحيبية، واسترجاع آلي للعملاء المنقطعين.',
+    RETAIL: 'بطاقة ولاء رقمية بهوية متجرك، فئات VIP ومكافآت ذكية ترفع تكرار الشراء.',
+  };
+
+  const posIndustrySubs: Record<IndustryKey, string> = {
+    CAFE: 'كاشير سحابي سريع يعمل أوفلاين، شاشة باريستا للطلبات، وفواتير إلكترونية معتمدة ZATCA.',
+    SALON: 'جدول حجوزات ومواعيد ذكي، إغلاق ورديات الكاشير، ومتابعة مبيعات كل أخصائي وفاتورة.',
+    CARWASH: 'كاشير فواتير سريعة، إدارة خدمات الغسيل والتلميع، ومراقبة أداء الفروع لحظياً.',
+    CLINIC: 'إصدار فواتير الخدمات والباقات، إدارة حجوزات العيادة، وتقارير مالية يومية دقيقة.',
+    RESTAURANT: 'كاشير أوفلاين، شاشة مطبخ KDS، منيو أونلاين بـ 0% عمولة، وبوابة خاصة بالمناديب.',
+    RETAIL: 'كاشير باركود فائق السرعة، جرد المخزون والفروع، وفواتير إلكترونية معتمدة ZATCA.',
+  };
+
+  const baseCurrentInd = industriesConfig[selectedIndustry];
+  const currentInd = {
+    ...baseCurrentInd,
+    heroSub:
+      effectiveMode === 'loyalty'
+        ? loyaltyIndustrySubs[selectedIndustry]
+        : effectiveMode === 'pos'
+        ? posIndustrySubs[selectedIndustry]
+        : baseCurrentInd.heroSub,
+  };
 
   return (
     <div dir="rtl" className="min-h-screen bg-[#0A0F15] text-slate-100 overflow-x-hidden selection:bg-[#CCFF00] selection:text-slate-950 font-sans">
@@ -399,36 +503,44 @@ export const MerchantJoinLanding: React.FC = () => {
 
           {/* Quick Nav Anchors & Action CTA */}
           <div className="flex items-center gap-3 sm:gap-4">
-            <a
-              href="#pos"
-              className="text-xs font-semibold text-slate-300 hover:text-[#CCFF00] transition hidden md:block px-2 py-1"
-            >
-              الكاشير الأوفلاين
-            </a>
-            <a
-              href="#bookings"
-              className="text-xs font-semibold text-slate-300 hover:text-[#CCFF00] transition hidden md:block px-2 py-1"
-            >
-              الحجوزات
-            </a>
-            <a
-              href="#loyalty"
-              className="text-xs font-semibold text-slate-300 hover:text-[#CCFF00] transition hidden md:block px-2 py-1"
-            >
-              محفظة الولاء
-            </a>
-            <a
-              href="#pricing"
-              className="text-xs font-semibold text-slate-300 hover:text-[#CCFF00] transition hidden md:block px-2 py-1"
-            >
-              الباقات
-            </a>
+            {showPosSections && (
+              <a
+                href="#pos"
+                className="text-xs font-semibold text-slate-300 hover:text-[#CCFF00] transition hidden md:block px-2 py-1"
+              >
+                الكاشير الأوفلاين
+              </a>
+            )}
+            {showBookingsSection && (
+              <a
+                href="#bookings"
+                className="text-xs font-semibold text-slate-300 hover:text-[#CCFF00] transition hidden md:block px-2 py-1"
+              >
+                الحجوزات
+              </a>
+            )}
+            {showLoyaltySections && (
+              <a
+                href="#loyalty"
+                className="text-xs font-semibold text-slate-300 hover:text-[#CCFF00] transition hidden md:block px-2 py-1"
+              >
+                محفظة الولاء
+              </a>
+            )}
+            {showPlansSection && (
+              <a
+                href="#pricing"
+                className="text-xs font-semibold text-slate-300 hover:text-[#CCFF00] transition hidden md:block px-2 py-1"
+              >
+                الباقات
+              </a>
+            )}
 
             <button
               onClick={scrollToForm}
               className="px-5 py-2.5 rounded-full bg-[#CCFF00] hover:bg-[#b8e600] text-slate-950 font-black text-xs sm:text-sm shadow-lg shadow-[#CCFF00]/20 transition transform active:scale-95 flex items-center gap-1.5"
             >
-              <span>ابدأ مجاناً</span>
+              <span>{defaultTrialDays > 0 ? 'ابدأ مجاناً' : 'اشترك الآن'}</span>
               <ChevronLeft className="w-4 h-4" />
             </button>
           </div>
@@ -445,9 +557,13 @@ export const MerchantJoinLanding: React.FC = () => {
         <div className="text-center">
           <div className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-[#121B24] border border-[#CCFF00]/30 text-white text-xs sm:text-sm font-bold shadow-xl backdrop-blur-xl">
             <span className="px-2 py-0.5 rounded-full bg-[#CCFF00] text-slate-950 font-black text-[11px]">
-              تجربة مجانية
+              {defaultTrialDays > 0 ? 'تجربة مجانية' : 'تفعيل فوري'}
             </span>
-            <span>أول 30 يوماً مجاناً بالكامل • بدون أي عقود أو التزام</span>
+            <span>
+              {defaultTrialDays > 0
+                ? `${formatTrialDaysPhrase(defaultTrialDays)} بكل المزايا • بدون أي عقود أو التزام`
+                : 'انطلاق فوري لكل المزايا • بدون أي عقود طويلة'}
+            </span>
           </div>
         </div>
 
@@ -462,8 +578,24 @@ export const MerchantJoinLanding: React.FC = () => {
           </h1>
 
           <p className="text-base sm:text-xl text-slate-300 max-w-3xl mx-auto leading-relaxed pt-2">
-            الكاشير، الحجوزات والمواعيد، ومحفظة الولاء الرقمية. <br className="hidden sm:block" />
-            <span className="text-[#CCFF00] font-bold">نظام واحد يشتغل عن نشاطك بالكامل</span> ويضاعف مبيعاتك وأرباحك.
+            {effectiveMode === 'loyalty' ? (
+              <>
+                بطاقات الولاء في Apple و Google Wallet، الأختام والنقاط الذكية، واستعادة العملاء المنقطعين.{' '}
+                <br className="hidden sm:block" />
+                <span className="text-[#CCFF00] font-bold">بدون تطبيقات معقدة</span> — تضاعف تكرار زيارات عملائك وأرباحك.
+              </>
+            ) : effectiveMode === 'pos' ? (
+              <>
+                الكاشير السحابي الأوفلاين، الفاتورة الإلكترونية ZATCA، وشاشات المطبخ وإدارة الفروع.{' '}
+                <br className="hidden sm:block" />
+                <span className="text-[#CCFF00] font-bold">نقطة بيع موحدة فائقة السرعة</span> تعمل دون توقف لمشروعك.
+              </>
+            ) : (
+              <>
+                الكاشير، الحجوزات والمواعيد، ومحفظة الولاء الرقمية. <br className="hidden sm:block" />
+                <span className="text-[#CCFF00] font-bold">نظام واحد يشتغل عن نشاطك بالكامل</span> ويضاعف مبيعاتك وأرباحك.
+              </>
+            )}
           </p>
         </div>
 
@@ -601,7 +733,7 @@ export const MerchantJoinLanding: React.FC = () => {
                   onClick={scrollToForm}
                   className="w-full sm:w-auto px-8 py-4 rounded-2xl bg-[#CCFF00] hover:bg-[#b8e600] text-slate-950 font-black text-base shadow-xl shadow-[#CCFF00]/25 transition transform active:scale-95 flex items-center justify-center gap-2"
                 >
-                  <span>اطلب تجربة متجرك مجاناً 🚀</span>
+                  <span>{defaultTrialDays > 0 ? 'اطلب تجربة متجرك مجاناً 🚀' : 'اطلب تفعيل متجرك الآن 🚀'}</span>
                   <ChevronLeft className="w-5 h-5" />
                 </button>
                 
@@ -617,21 +749,41 @@ export const MerchantJoinLanding: React.FC = () => {
         </div>
 
         {/* ================================================================== */}
-        {/* 💡 THE EQUATION BAR (نظام واحد يجمع كل شيء) */}
+        {/* 💡 THE EQUATION BAR */}
         {/* ================================================================== */}
         <div className="pt-8">
           <div className="rounded-3xl p-6 sm:p-8 bg-[#0D151F] border border-white/10 text-center space-y-4">
             
             <div className="flex items-center justify-center gap-2 flex-wrap text-xs sm:text-sm font-bold text-slate-300">
-              <span className="px-3.5 py-1.5 rounded-full bg-white/5 border border-white/10">الكاشير الأوفلاين</span>
-              <span className="text-[#CCFF00] font-black">+</span>
-              <span className="px-3.5 py-1.5 rounded-full bg-white/5 border border-white/10">الحجوزات والمواعيد</span>
-              <span className="text-[#CCFF00] font-black">+</span>
-              <span className="px-3.5 py-1.5 rounded-full bg-white/5 border border-white/10">محفظة Apple Wallet</span>
-              <span className="text-[#CCFF00] font-black">+</span>
-              <span className="px-3.5 py-1.5 rounded-full bg-white/5 border border-white/10">تطبيق المناديب (0% عمولة)</span>
-              <span className="text-[#CCFF00] font-black">+</span>
-              <span className="px-3.5 py-1.5 rounded-full bg-white/5 border border-white/10">{tenant.brandName === 'رادار' ? 'رادار الإنقاذ بالواتساب' : 'منظومة الإنقاذ بالواتساب'}</span>
+              {(effectiveMode === 'loyalty'
+                ? [
+                    'بطاقة Apple & Google Wallet',
+                    'أختام ونقاط ومستويات VIP',
+                    'حماية 24 ساعة ضد التلاعب',
+                    'عجلة الحظ واكشط واربح',
+                    'استعادة الزبائن بالواتساب',
+                  ]
+                : effectiveMode === 'pos'
+                ? [
+                    'الكاشير الأوفلاين',
+                    'فواتير إلكترونية ZATCA',
+                    showBookingsSection ? 'الحجوزات والمواعيد' : 'شاشة المطبخ KDS',
+                    'متجر ومندوبين (0% عمولة)',
+                    'تقارير الفروع والورديات',
+                  ]
+                : [
+                    'الكاشير الأوفلاين',
+                    'الحجوزات والمواعيد',
+                    'محفظة Apple Wallet',
+                    'تطبيق المناديب (0% عمولة)',
+                    'منظومة الإنقاذ بالواتساب',
+                  ]
+              ).map((pill, i) => (
+                <React.Fragment key={pill}>
+                  {i > 0 && <span className="text-[#CCFF00] font-black">+</span>}
+                  <span className="px-3.5 py-1.5 rounded-full bg-white/5 border border-white/10">{pill}</span>
+                </React.Fragment>
+              ))}
               <span className="text-[#CCFF00] font-black">=</span>
               <span className="px-4 py-1.5 rounded-full bg-[#CCFF00] text-slate-950 font-black shadow-md">
                 {tenant.brandName}
@@ -639,7 +791,11 @@ export const MerchantJoinLanding: React.FC = () => {
             </div>
 
             <p className="text-xs sm:text-sm text-slate-400 max-w-2xl mx-auto leading-relaxed">
-              بدل ما تشترك في خمسة برامج وتدفع آلاف شهرياً وتضيع وقتك بالربط المعقد؛ كلها مدمجة في نظام واحد واشتراك واحد يحمل اسمك التجاري.
+              {effectiveMode === 'loyalty'
+                ? 'كل أدوات الولاء والمحفظة والألعاب واسترجاع العملاء مدمجة في اشتراك واحد يحمل اسم متجرك وهويتك دون تطبيقات منفصلة.'
+                : effectiveMode === 'pos'
+                ? 'كل أدوات البيع والفوترة والمطبخ والمخزون مدمجة في اشتراك سحابي واحد سريع وموثوق.'
+                : 'بدل ما تشترك في خمسة برامج وتدفع آلاف شهرياً وتضيع وقتك بالربط المعقد؛ كلها مدمجة في نظام واحد واشتراك واحد يحمل اسمك التجاري.'}
             </p>
 
           </div>
@@ -650,6 +806,7 @@ export const MerchantJoinLanding: React.FC = () => {
       {/* ==================================================================== */}
       {/* 🧾 FEATURE 01: OFFLINE POS & REAL PRINTER (WARM IVORY SECTION) */}
       {/* ==================================================================== */}
+      {showPosSections && (
       <section id="pos" className="relative z-20 bg-[#FAF9F5] text-slate-900 py-20 px-4 sm:px-6">
         <div className="max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
           
@@ -776,10 +933,12 @@ export const MerchantJoinLanding: React.FC = () => {
 
         </div>
       </section>
+      )}
 
       {/* ==================================================================== */}
       {/* 📅 FEATURE 02: SMART APPOINTMENTS & BOOKINGS FOR SALONS & CLINICS */}
       {/* ==================================================================== */}
+      {showBookingsSection && (
       <section id="bookings" className="relative z-20 bg-[#FAF9F5] text-slate-900 py-16 px-4 sm:px-6 border-t border-slate-200/80">
         <div className="max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
           
@@ -879,10 +1038,12 @@ export const MerchantJoinLanding: React.FC = () => {
 
         </div>
       </section>
+      )}
 
       {/* ==================================================================== */}
       {/* 💎 FEATURE 03: 3D MULTI-INDUSTRY WALLET PASSES FAN */}
       {/* ==================================================================== */}
+      {showLoyaltySections && (
       <section id="loyalty" className="relative z-20 bg-[#FAF9F5] text-slate-900 py-20 px-4 sm:px-6 border-t border-slate-200/80">
         <div className="max-w-6xl mx-auto space-y-12">
           
@@ -1031,10 +1192,12 @@ export const MerchantJoinLanding: React.FC = () => {
 
         </div>
       </section>
+      )}
 
       {/* ==================================================================== */}
       {/* 🛵 FEATURE 04: ZERO-COMMISSION DIRECT STORE & DRIVERS PORTAL */}
       {/* ==================================================================== */}
+      {showPosSections && (
       <section className="relative z-20 bg-[#FAF9F5] text-slate-900 py-16 px-4 sm:px-6 border-t border-slate-200/80">
         <div className="max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
           
@@ -1100,10 +1263,12 @@ export const MerchantJoinLanding: React.FC = () => {
 
         </div>
       </section>
+      )}
 
       {/* ==================================================================== */}
-      {/* 🏷️ PRICING TIERS SECTION (من الأساس إلى الصرح - تصميم ركين الأنيق) */}
+      {/* 🏷️ PRICING TIERS SECTION (Controlled dynamically by agency owner) */}
       {/* ==================================================================== */}
+      {showPlansSection && (
       <section id="pricing" className="relative z-20 max-w-6xl mx-auto px-4 sm:px-6 py-24 space-y-12" dir="rtl">
         
         {/* Section Header */}
@@ -1112,7 +1277,9 @@ export const MerchantJoinLanding: React.FC = () => {
             من الأساس.. إلى الصرح.
           </h2>
           <p className="text-sm sm:text-base text-slate-400 font-medium leading-relaxed">
-            أول 30 يوماً مجاناً بكل المزايا: ما تدفع ولا ريال، ولا توقّع أي عقد.
+            {defaultTrialDays > 0
+              ? `${formatTrialDaysPhrase(defaultTrialDays)} بكل المزايا: ما تدفع ولا ريال، ولا توقّع أي عقد.`
+              : 'اختر الباقة المناسبة لنشاطك وانطلق فوراً دون أي عقود طويلة.'}
           </p>
 
           {/* Monthly / Annual Period Switch */}
@@ -1147,464 +1314,249 @@ export const MerchantJoinLanding: React.FC = () => {
           </div>
         </div>
 
-        {/* 3 Pricing Cards (Dynamic per-tenant via get_public_billing_plans) */}
+        {/* Dynamic Pricing Cards (Respects hidden/shown plans 100%) */}
         {(() => {
-          const fallbackPlans: BillingPlan[] = [
-            {
-              id: 'plan_basic_fb',
-              code: 'BASIC',
-              name: 'أساس',
-              description: 'تبيع، وتطبع، وتقفّل يومك',
-              amount: 99,
-              monthly_amount: 99,
-              yearly_amount: 990,
-              extra_branch_price: 49,
-              extra_branch_yearly_price: 490,
-              tier_level: 1,
-              badge_text: null,
-              cumulative_note: null,
-              currency: 'ر.س',
-              duration_months: 1,
-              billing_interval: 'MONTHLY',
-              trial_days: 14,
-              features_list: [
-                'الكاشير',
-                'الفاتورة الضريبية',
-                'العمل بدون إنترنت',
-                'إغلاق الوردية',
-                'المنيو',
-                'الطلبات والاسترجاع',
-                'التقرير اليومي',
-                'الموظفين'
-              ],
-              active: true
-            },
-            {
-              id: 'plan_advanced_fb',
-              code: 'ADVANCED',
-              name: 'عماد',
-              description: 'تعرف وش تكسب، والعميل يرجع لك',
-              amount: 179,
-              monthly_amount: 179,
-              yearly_amount: 1790,
-              extra_branch_price: 89,
-              extra_branch_yearly_price: 890,
-              tier_level: 2,
-              badge_text: 'الأكثر طلباً',
-              cumulative_note: 'كل اللي في أساس، وفوقها:',
-              currency: 'ر.س',
-              duration_months: 1,
-              billing_interval: 'MONTHLY',
-              trial_days: 14,
-              features_list: [
-                'شاشة المطبخ وطباعته',
-                'شاشة العميل',
-                'المخزون والوصفات والتنبيهات',
-                'قراءة فواتير الموردين بالتصوير',
-                'تكلفة الأطباق وصافي الربح',
-                'برنامج الولاء وبطاقة الجوال',
-                'الطاولات والحجوزات',
-                'تطبيقات التوصيل',
-                'صلاحيات الموظفين',
-                'التقارير الكاملة وExcel'
-              ],
-              active: true
-            },
-            {
-              id: 'plan_pro_fb',
-              code: 'PRO',
-              name: 'صرح',
-              description: 'يطلبون منك مباشرة، وتكبر لأكثر من فرع',
-              amount: 279,
-              monthly_amount: 279,
-              yearly_amount: 2790,
-              extra_branch_price: 139,
-              extra_branch_yearly_price: 1390,
-              tier_level: 3,
-              badge_text: 'الأشمل',
-              cumulative_note: 'كل اللي في عماد، وفوقها:',
-              currency: 'ر.س',
-              duration_months: 1,
-              billing_interval: 'MONTHLY',
-              trial_days: 14,
-              features_list: [
-                'متجر إلكتروني بدون عمولة',
-                'صفحة حجز المواعيد',
-                'تعدد الفروع وتقارير لكل فرع',
-                'دعم أولوية'
-              ],
-              active: true
-            }
-          ];
+          const sortedPlans = [...dynamicPlans].sort((a, b) => (a.tier_level ?? 1) - (b.tier_level ?? 1));
+          const ctaLabel = 'اشترك الآن';
 
-          const sourcePlans = dynamicPlans && dynamicPlans.length >= 3 ? dynamicPlans : fallbackPlans;
-          const basicPlan = sourcePlans.find(p => (p.tier_level ?? 0) === 1 || p.code === 'BASIC') || sourcePlans[0] || fallbackPlans[0];
-          const imadPlan = sourcePlans.find(p => (p.tier_level ?? 0) === 2 || p.code === 'ADVANCED') || sourcePlans[1] || fallbackPlans[1];
-          const sarhPlan = sourcePlans.find(p => (p.tier_level ?? 0) === 3 || p.code === 'PRO') || sourcePlans[2] || fallbackPlans[2];
-
-          // Helpers (Clean & dynamic without hardcoded truncation)
-          const cleanName = (name: string | undefined | null, fallback: string) => {
-            if (!name || !name.trim()) return fallback;
-            return name.trim();
-          };
-
-          const cleanDesc = (desc: string | undefined | null, fallback: string) => {
-            if (!desc || !desc.trim()) return fallback;
-            return desc.trim();
-          };
-
-          // Basic calculations
-          const basicMonthly = Number(basicPlan.monthly_amount) || Number(basicPlan.amount) || 99;
-          const basicYearly = Number(basicPlan.yearly_amount) || (basicMonthly * 10);
-          const basicBranch = Number(basicPlan.extra_branch_price) || 49;
-          const basicSavings = Math.max(0, (basicMonthly * 12) - basicYearly);
-          const basicFeats = (basicPlan.features_list && basicPlan.features_list.length > 0)
-            ? basicPlan.features_list
-            : (basicPlan.features || fallbackPlans[0].features_list || []);
-
-          // Imad calculations
-          const imadMonthly = Number(imadPlan.monthly_amount) || Number(imadPlan.amount) || 179;
-          const imadYearly = Number(imadPlan.yearly_amount) || (imadMonthly * 10);
-          const imadBranch = Number(imadPlan.extra_branch_price) || 89;
-          const imadSavings = Math.max(0, (imadMonthly * 12) - imadYearly);
-          const imadFeats = (imadPlan.features_list && imadPlan.features_list.length > 0)
-            ? imadPlan.features_list
-            : (imadPlan.features || fallbackPlans[1].features_list || []);
-
-          // Sarh calculations
-          const sarhMonthly = Number(sarhPlan.monthly_amount) || Number(sarhPlan.amount) || 279;
-          const sarhYearly = Number(sarhPlan.yearly_amount) || (sarhMonthly * 10);
-          const sarhBranch = Number(sarhPlan.extra_branch_price) || 139;
-          const sarhSavings = Math.max(0, (sarhMonthly * 12) - sarhYearly);
-          const sarhFeats = (sarhPlan.features_list && sarhPlan.features_list.length > 0)
-            ? sarhPlan.features_list
-            : (sarhPlan.features || fallbackPlans[2].features_list || []);
-
-          // Cumulative chips for Sarh box (all Imad + Basic features)
-          const allImadChips = [...basicFeats, ...imadFeats];
+          const gridClass =
+            sortedPlans.length === 1
+              ? 'grid grid-cols-1 max-w-md mx-auto gap-6 items-stretch pt-6'
+              : sortedPlans.length === 2
+              ? 'grid grid-cols-1 md:grid-cols-2 max-w-4xl mx-auto gap-6 sm:gap-8 items-stretch pt-6'
+              : 'grid grid-cols-1 lg:grid-cols-3 gap-6 sm:gap-8 items-stretch pt-6';
 
           return (
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 sm:gap-8 items-stretch pt-6" dir="rtl">
+            <div className={gridClass} dir="rtl">
+              {sortedPlans.map((plan, idx) => {
+                const tier = plan.tier_level ?? idx + 1;
+                const isFeaturedLime = tier === 2 || plan.code === 'ADVANCED';
+                const isDarkPro = tier >= 3 || plan.code === 'PRO';
 
-              {/* ============================================================== */}
-              {/* 🏢 CARD 1: أساس (Right Column in RTL - First child in DOM) */}
-              {/* ============================================================== */}
-              <div className="flex flex-col">
-                {/* Decorative Foundation Outline (Architecture line-art) */}
-                <svg className="w-20 h-10 mx-auto opacity-40 stroke-current text-white mb-3 hidden lg:block" viewBox="0 0 80 40" fill="none" strokeWidth="1.5">
-                  <path d="M10 28h60M15 28V14h50v14M10 14h60M25 14V6h30v8" />
-                  <line x1="20" y1="20" x2="20" y2="28" />
-                  <line x1="30" y1="20" x2="30" y2="28" />
-                  <line x1="40" y1="20" x2="40" y2="28" />
-                  <line x1="50" y1="20" x2="50" y2="28" />
-                  <line x1="60" y1="20" x2="60" y2="28" />
-                </svg>
+                const monthlyVal = Number(plan.monthly_amount) || Number(plan.amount) || 99;
+                const yearlyVal = Number(plan.yearly_amount) || monthlyVal * 10;
+                const extraBranch = Number(plan.extra_branch_price) || 49;
+                const savings = Math.max(0, monthlyVal * 12 - yearlyVal);
+                const feats =
+                  plan.features_list && plan.features_list.length > 0
+                    ? plan.features_list
+                    : plan.features || [];
 
-                <div className="rounded-[36px] bg-white text-slate-950 p-7 sm:p-9 shadow-2xl flex flex-col justify-between flex-1 border border-slate-200/90 hover:border-slate-300 transition-all duration-300">
-                  <div>
-                    {/* Top Badges Row */}
-                    <div className="flex items-center justify-between min-h-[32px]">
-                      <span className="px-3 py-1 rounded-full bg-slate-100 text-slate-600 text-xs font-black shrink-0">
-                        {basicFeats.length} مزايا
-                      </span>
-                      <span className="text-transparent select-none">-</span>
-                    </div>
+                const previousFeats = sortedPlans
+                  .slice(0, idx)
+                  .flatMap((prev) =>
+                    prev.features_list && prev.features_list.length > 0 ? prev.features_list : prev.features || []
+                  );
 
-                    {/* Title & Subtitle */}
-                    <div className="mt-4">
-                      <h3 className="text-3xl sm:text-4xl font-black text-slate-950 tracking-tight">
-                        {cleanName(basicPlan.name, 'أساس')}
-                      </h3>
-                      <p className="text-xs text-slate-500 font-medium mt-1.5 leading-relaxed">
-                        {cleanDesc(basicPlan.description, 'تبيع، وتطبع، وتقفّل يومك')}
-                      </p>
-                    </div>
+                const cardBgClass = isFeaturedLime
+                  ? 'rounded-[36px] bg-[#CCFF00] text-slate-950 p-7 sm:p-9 shadow-2xl flex flex-col justify-between flex-1 border-2 border-[#CCFF00] relative lg:-translate-y-4'
+                  : isDarkPro
+                  ? 'rounded-[36px] bg-[#121028] text-white p-7 sm:p-9 shadow-2xl border border-purple-500/30 flex flex-col justify-between flex-1 hover:border-purple-500/50 transition-all duration-300'
+                  : 'rounded-[36px] bg-white text-slate-950 p-7 sm:p-9 shadow-2xl flex flex-col justify-between flex-1 border border-slate-200/90 hover:border-slate-300 transition-all duration-300';
 
-                    {/* Price Block */}
-                    <div className="mt-7 mb-6">
-                      <div className="flex items-baseline gap-2">
-                        <span className="text-5xl sm:text-6xl font-black font-mono tracking-tight text-slate-950">
-                          {(billingPeriod === 'ANNUAL' ? basicYearly : basicMonthly).toLocaleString()}
-                        </span>
-                        <div className="text-xs font-bold text-slate-500 leading-tight">
-                          <span className="block font-sans text-sm text-slate-900 font-black">﷼</span>
-                          <span>{billingPeriod === 'ANNUAL' ? 'سنوياً' : 'شهرياً'}</span>
-                        </div>
-                      </div>
+                return (
+                  <div key={plan.id || plan.code || idx} className="flex flex-col">
+                    {isFeaturedLime ? (
+                      <svg className="w-16 h-12 mx-auto opacity-50 stroke-current text-[#CCFF00] mb-3 hidden lg:block" viewBox="0 0 64 48" fill="none" strokeWidth="1.5">
+                        <path d="M16 8h32M20 8v32M44 8v32M14 40h36M26 8v32M38 8v32M12 44h40" />
+                        <path d="M18 12c4 2 24 2 28 0M18 36c4-2 24-2 28 0" strokeDasharray="2 2" />
+                      </svg>
+                    ) : isDarkPro ? (
+                      <svg className="w-20 h-14 mx-auto opacity-40 stroke-current text-purple-300 mb-3 hidden lg:block" viewBox="0 0 80 56" fill="none" strokeWidth="1.5">
+                        <path d="M40 4L12 18h56L40 4z" />
+                        <circle cx="40" cy="11" r="2" />
+                        <path d="M16 18v28M28 18v28M40 18v28M52 18v28M64 18v28" />
+                        <path d="M10 46h60M6 52h68" />
+                      </svg>
+                    ) : (
+                      <svg className="w-20 h-10 mx-auto opacity-40 stroke-current text-white mb-3 hidden lg:block" viewBox="0 0 80 40" fill="none" strokeWidth="1.5">
+                        <path d="M10 28h60M15 28V14h50v14M10 14h60M25 14V6h30v8" />
+                        <line x1="20" y1="20" x2="20" y2="28" />
+                        <line x1="30" y1="20" x2="30" y2="28" />
+                        <line x1="40" y1="20" x2="40" y2="28" />
+                        <line x1="50" y1="20" x2="50" y2="28" />
+                        <line x1="60" y1="20" x2="60" y2="28" />
+                      </svg>
+                    )}
 
-                      {billingPeriod === 'ANNUAL' && (
-                        <div className="mt-2.5">
-                          <span className="inline-block px-3 py-1 rounded-full bg-[#CCFF00] text-slate-950 text-xs font-black shadow-sm">
-                            وفّر {basicSavings > 0 ? basicSavings.toLocaleString() : (basicMonthly * 2).toLocaleString()} بالسنة
+                    <div className={cardBgClass}>
+                      <div>
+                        {/* Top Badges Row */}
+                        <div className="flex items-center justify-between min-h-[32px]">
+                          <span
+                            className={`px-3 py-1 rounded-full text-xs font-black shrink-0 ${
+                              isFeaturedLime
+                                ? 'bg-slate-950/10 text-slate-950'
+                                : isDarkPro
+                                ? 'bg-white/10 text-purple-200'
+                                : 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            {previousFeats.length + feats.length} ميزة
                           </span>
-                        </div>
-                      )}
 
-                      <p className="text-xs text-slate-500 font-medium mt-2">
-                        فرع واحد + {billingPeriod === 'ANNUAL' ? (basicBranch * 10).toLocaleString() : basicBranch.toLocaleString()} لكل فرع زيادة
-                      </p>
-                    </div>
-
-                    {/* CTA Button (Directly under Price!) */}
-                    <button
-                      type="button"
-                      onClick={scrollToForm}
-                      className="w-full py-3.5 rounded-full border-2 border-slate-950 text-slate-950 hover:bg-slate-950 hover:text-white font-black text-sm transition-all duration-200 shadow-sm active:scale-[0.98]"
-                    >
-                      ابدأ مجاناً
-                    </button>
-
-                    {/* Features List */}
-                    <div className="mt-8 pt-6 border-t border-slate-200/80 space-y-3">
-                      <ul className="space-y-3 text-xs text-slate-700 font-bold">
-                        {basicFeats.map((f, i) => (
-                          <li key={i} className="flex items-center gap-2.5">
-                            <span className="text-slate-400 font-black text-sm">✓</span>
-                            <span>{f}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  </div>
-
-                  {/* Card Footer */}
-                  <div className="mt-8 pt-4 text-center border-t border-slate-100">
-                    <a
-                      href={whatsappUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-xs font-bold text-slate-500 hover:text-slate-900 transition"
-                    >
-                      عندك سؤال؟ كلّمنا
-                    </a>
-                  </div>
-                </div>
-              </div>
-
-
-              {/* ============================================================== */}
-              {/* ⚡ CARD 2: عماد (Middle Column in RTL - Second child in DOM) */}
-              {/* ============================================================== */}
-              <div className="flex flex-col">
-                {/* Decorative Pillar Outline (Architecture line-art) */}
-                <svg className="w-16 h-12 mx-auto opacity-50 stroke-current text-[#CCFF00] mb-3 hidden lg:block" viewBox="0 0 64 48" fill="none" strokeWidth="1.5">
-                  <path d="M16 8h32M20 8v32M44 8v32M14 40h36M26 8v32M38 8v32M12 44h40" />
-                  <path d="M18 12c4 2 24 2 28 0M18 36c4-2 24-2 28 0" strokeDasharray="2 2" />
-                </svg>
-
-                <div className="rounded-[36px] bg-[#CCFF00] text-slate-950 p-7 sm:p-9 shadow-2xl flex flex-col justify-between flex-1 border-2 border-[#CCFF00] relative lg:-translate-y-4">
-                  <div>
-                    {/* Top Badges Row (Clean separated metadata row) */}
-                    <div className="flex items-center justify-between min-h-[32px]">
-                      <span className="px-3 py-1 rounded-full bg-slate-950/10 text-slate-950 text-xs font-black shrink-0">
-                        {basicFeats.length + imadFeats.length} ميزة
-                      </span>
-                      <span className="px-3.5 py-1 rounded-full bg-slate-950 text-[#CCFF00] text-xs font-black shadow-md flex items-center gap-1.5 border border-slate-900">
-                        <span>{imadPlan.badge_text ? imadPlan.badge_text.replace(/[👑⭐]/g, '').trim() : 'الأكثر طلباً'}</span>
-                        <span>⭐</span>
-                      </span>
-                    </div>
-
-                    {/* Title & Subtitle */}
-                    <div className="mt-4">
-                      <h3 className="text-3xl sm:text-4xl font-black text-slate-950 tracking-tight">
-                        {cleanName(imadPlan.name, 'عماد')}
-                      </h3>
-                      <p className="text-xs text-slate-900 font-bold mt-1.5 leading-relaxed">
-                        {cleanDesc(imadPlan.description, 'تعرف وش تكسب، والعميل يرجع لك')}
-                      </p>
-                    </div>
-
-                    {/* Price Block */}
-                    <div className="mt-7 mb-6">
-                      <div className="flex items-baseline gap-2">
-                        <span className="text-5xl sm:text-6xl font-black font-mono tracking-tight text-slate-950">
-                          {(billingPeriod === 'ANNUAL' ? imadYearly : imadMonthly).toLocaleString()}
-                        </span>
-                        <div className="text-xs font-black text-slate-800 leading-tight">
-                          <span className="block font-sans text-sm text-slate-950 font-black">﷼</span>
-                          <span>{billingPeriod === 'ANNUAL' ? 'سنوياً' : 'شهرياً'}</span>
-                        </div>
-                      </div>
-
-                      {billingPeriod === 'ANNUAL' && (
-                        <div className="mt-2.5">
-                          <span className="inline-block px-3 py-1 rounded-full bg-slate-950 text-white text-xs font-black shadow-sm">
-                            وفّر {imadSavings > 0 ? imadSavings.toLocaleString() : (imadMonthly * 2).toLocaleString()} بالسنة
-                          </span>
-                        </div>
-                      )}
-
-                      <p className="text-xs text-slate-800 font-bold mt-2">
-                        فرع واحد + {billingPeriod === 'ANNUAL' ? (imadBranch * 10).toLocaleString() : imadBranch.toLocaleString()} لكل فرع زيادة
-                      </p>
-                    </div>
-
-                    {/* CTA Button (Directly under Price!) */}
-                    <button
-                      type="button"
-                      onClick={scrollToForm}
-                      className="w-full py-3.5 rounded-full bg-slate-950 hover:bg-slate-900 text-[#CCFF00] font-black text-sm transition-all duration-200 shadow-xl hover:shadow-2xl active:scale-[0.98]"
-                    >
-                      ابدأ مجاناً
-                    </button>
-
-                    {/* Features List */}
-                    <div className="mt-8 pt-6 border-t border-slate-950/20 space-y-3">
-                      <span className="text-xs font-black text-slate-950 block">
-                        {imadPlan.cumulative_note || 'كل اللي في أساس، وفوقها:'}
-                      </span>
-                      <ul className="space-y-3 text-xs text-slate-950 font-black">
-                        {imadFeats.map((f, i) => (
-                          <li key={i} className="flex items-center gap-2.5">
-                            <span className="w-4 h-4 rounded-full bg-slate-950 text-[#CCFF00] text-[10px] font-black flex items-center justify-center shrink-0">
-                              ✓
-                            </span>
-                            <span>{f}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  </div>
-
-                  {/* Card Footer */}
-                  <div className="mt-8 pt-4 text-center border-t border-slate-950/15">
-                    <a
-                      href={whatsappUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-xs font-black text-slate-800 hover:text-slate-950 transition"
-                    >
-                      عندك سؤال؟ كلّمنا
-                    </a>
-                  </div>
-                </div>
-              </div>
-
-
-              {/* ============================================================== */}
-              {/* 🏛️ CARD 3: صرح (Left Column in RTL - Third child in DOM) */}
-              {/* ============================================================== */}
-              <div className="flex flex-col">
-                {/* Decorative Temple Outline (Architecture line-art) */}
-                <svg className="w-20 h-14 mx-auto opacity-40 stroke-current text-purple-300 mb-3 hidden lg:block" viewBox="0 0 80 56" fill="none" strokeWidth="1.5">
-                  <path d="M40 4L12 18h56L40 4z" />
-                  <circle cx="40" cy="11" r="2" />
-                  <path d="M16 18v28M28 18v28M40 18v28M52 18v28M64 18v28" />
-                  <path d="M10 46h60M6 52h68" />
-                </svg>
-
-                <div className="rounded-[36px] bg-[#121028] text-white p-7 sm:p-9 shadow-2xl border border-purple-500/30 flex flex-col justify-between flex-1 hover:border-purple-500/50 transition-all duration-300">
-                  <div>
-                    {/* Top Badges Row (Clean separated metadata row) */}
-                    <div className="flex items-center justify-between min-h-[32px]">
-                      <span className="px-3 py-1 rounded-full bg-white/10 text-purple-200 text-xs font-black shrink-0">
-                        {allImadChips.length + sarhFeats.length} ميزة
-                      </span>
-                      <span className="px-3.5 py-1 rounded-full bg-indigo-600 text-white text-xs font-black shadow-md flex items-center gap-1.5 border border-indigo-400/30">
-                        <span>{sarhPlan.badge_text ? sarhPlan.badge_text.replace(/[👑⭐]/g, '').trim() : 'الأشمل'}</span>
-                        <span>👑</span>
-                      </span>
-                    </div>
-
-                    {/* Title & Subtitle */}
-                    <div className="mt-4">
-                      <h3 className="text-3xl sm:text-4xl font-black text-white tracking-tight">
-                        {cleanName(sarhPlan.name, 'صرح')}
-                      </h3>
-                      <p className="text-xs text-slate-300 font-medium mt-1.5 leading-relaxed">
-                        {cleanDesc(sarhPlan.description, 'يطلبون منك مباشرة، وتكبر لأكثر من فرع')}
-                      </p>
-                    </div>
-
-                    {/* Price Block */}
-                    <div className="mt-7 mb-6">
-                      <div className="flex items-baseline gap-2">
-                        <span className="text-5xl sm:text-6xl font-black font-mono tracking-tight text-white">
-                          {(billingPeriod === 'ANNUAL' ? sarhYearly : sarhMonthly).toLocaleString()}
-                        </span>
-                        <div className="text-xs font-bold text-slate-300 leading-tight">
-                          <span className="block font-sans text-sm text-white font-black">﷼</span>
-                          <span>{billingPeriod === 'ANNUAL' ? 'سنوياً' : 'شهرياً'}</span>
-                        </div>
-                      </div>
-
-                      {billingPeriod === 'ANNUAL' && (
-                        <div className="mt-2.5">
-                          <span className="inline-block px-3 py-1 rounded-full bg-[#CCFF00] text-slate-950 text-xs font-black shadow-sm">
-                            وفّر {sarhSavings > 0 ? sarhSavings.toLocaleString() : (sarhMonthly * 2).toLocaleString()} بالسنة
-                          </span>
-                        </div>
-                      )}
-
-                      <p className="text-xs text-slate-300 font-medium mt-2">
-                        فرعين مشمولة + {billingPeriod === 'ANNUAL' ? (sarhBranch * 10).toLocaleString() : sarhBranch.toLocaleString()} لكل فرع زيادة
-                      </p>
-                    </div>
-
-                    {/* CTA Button (Directly under Price!) */}
-                    <button
-                      type="button"
-                      onClick={scrollToForm}
-                      className="w-full py-3.5 rounded-full bg-white hover:bg-slate-100 text-slate-950 font-black text-sm transition-all duration-200 shadow-xl hover:shadow-2xl active:scale-[0.98]"
-                    >
-                      ابدأ مجاناً
-                    </button>
-
-                    {/* Features List */}
-                    <div className="mt-8 pt-6 border-t border-white/10 space-y-3.5">
-                      <span className="text-xs font-black text-purple-300 block">
-                        {sarhPlan.cumulative_note || 'كل اللي في عماد، وفوقها:'}
-                      </span>
-                      <ul className="space-y-3 text-xs text-slate-200 font-bold">
-                        {sarhFeats.map((f, i) => (
-                          <li key={i} className="flex items-center gap-2.5">
-                            <span className="w-4 h-4 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/40 text-[10px] font-black flex items-center justify-center shrink-0">
-                              ✓
-                            </span>
-                            <span>{f}</span>
-                          </li>
-                        ))}
-                      </ul>
-
-                      {/* Cumulative Tags Box (Exact Rakeen Feature) */}
-                      <div className="p-4 rounded-2xl bg-black/40 border border-white/10 space-y-2.5 mt-5">
-                        <span className="text-[11px] font-bold text-slate-400 block">
-                          ومعها كل مزايا عماد ({allImadChips.length} ميزة):
-                        </span>
-                        <div className="flex flex-wrap gap-1.5">
-                          {allImadChips.map((chip, cIdx) => (
+                          {plan.badge_text ? (
                             <span
-                              key={cIdx}
-                              className="px-2 py-0.5 rounded-lg bg-white/[0.07] border border-white/5 text-[10px] text-slate-300 font-medium"
+                              className={`px-3.5 py-1 rounded-full text-xs font-black shadow-md flex items-center gap-1.5 ${
+                                isDarkPro
+                                  ? 'bg-indigo-600 text-white border border-indigo-400/30'
+                                  : 'bg-slate-950 text-[#CCFF00] border border-slate-900'
+                              }`}
                             >
-                              {chip}
+                              <span>{plan.badge_text.replace(/[👑⭐]/g, '').trim()}</span>
+                              <span>{isDarkPro ? '👑' : '⭐'}</span>
                             </span>
-                          ))}
+                          ) : (
+                            <span className="text-transparent select-none">-</span>
+                          )}
                         </div>
+
+                        {/* Title & Subtitle */}
+                        <div className="mt-4">
+                          <h3 className={`text-3xl sm:text-4xl font-black tracking-tight ${isDarkPro ? 'text-white' : 'text-slate-950'}`}>
+                            {plan.name}
+                          </h3>
+                          {plan.description && (
+                            <p
+                              className={`text-xs mt-1.5 leading-relaxed ${
+                                isFeaturedLime ? 'text-slate-900 font-bold' : isDarkPro ? 'text-slate-300 font-medium' : 'text-slate-500 font-medium'
+                              }`}
+                            >
+                              {plan.description}
+                            </p>
+                          )}
+                        </div>
+
+                        {/* Price Block */}
+                        <div className="mt-7 mb-6">
+                          <div className="flex items-baseline gap-2">
+                            <span className={`text-5xl sm:text-6xl font-black font-mono tracking-tight ${isDarkPro ? 'text-white' : 'text-slate-950'}`}>
+                              {(billingPeriod === 'ANNUAL' ? yearlyVal : monthlyVal).toLocaleString()}
+                            </span>
+                            <div className={`text-xs font-bold leading-tight ${isFeaturedLime ? 'text-slate-800 font-black' : isDarkPro ? 'text-slate-300' : 'text-slate-500'}`}>
+                              <span className={`block font-sans text-sm font-black ${isDarkPro ? 'text-white' : 'text-slate-950'}`}>﷼</span>
+                              <span>{billingPeriod === 'ANNUAL' ? 'سنوياً' : 'شهرياً'}</span>
+                            </div>
+                          </div>
+
+                          {billingPeriod === 'ANNUAL' && (
+                            <div className="mt-2.5">
+                              <span
+                                className={`inline-block px-3 py-1 rounded-full text-xs font-black shadow-sm ${
+                                  isFeaturedLime ? 'bg-slate-950 text-white' : 'bg-[#CCFF00] text-slate-950'
+                                }`}
+                              >
+                                وفّر {(savings > 0 ? savings : monthlyVal * 2).toLocaleString()} بالسنة
+                              </span>
+                            </div>
+                          )}
+
+                          <p className={`text-xs mt-2 ${isFeaturedLime ? 'text-slate-800 font-bold' : isDarkPro ? 'text-slate-300 font-medium' : 'text-slate-500 font-medium'}`}>
+                            {isDarkPro ? 'فرعين مشمولة' : 'فرع واحد'} +{' '}
+                            {billingPeriod === 'ANNUAL' ? (extraBranch * 10).toLocaleString() : extraBranch.toLocaleString()} لكل فرع زيادة
+                          </p>
+                        </div>
+
+                        {/* CTA Button */}
+                        <button
+                          type="button"
+                          onClick={() => handlePlanSubscribeClick(plan)}
+                          className={`w-full py-3.5 rounded-full font-black text-sm transition-all duration-200 active:scale-[0.98] ${
+                            isFeaturedLime
+                              ? 'bg-slate-950 hover:bg-slate-900 text-[#CCFF00] shadow-xl hover:shadow-2xl'
+                              : isDarkPro
+                              ? 'bg-white hover:bg-slate-100 text-slate-950 shadow-xl hover:shadow-2xl'
+                              : 'border-2 border-slate-950 text-slate-950 hover:bg-slate-950 hover:text-white shadow-sm'
+                          }`}
+                        >
+                          {ctaLabel}
+                        </button>
+
+                        {/* Features List */}
+                        <div
+                          className={`mt-8 pt-6 border-t space-y-3 ${
+                            isFeaturedLime ? 'border-slate-950/20' : isDarkPro ? 'border-white/10 space-y-3.5' : 'border-slate-200/80'
+                          }`}
+                        >
+                          {plan.cumulative_note && (
+                            <span
+                              className={`text-xs font-black block ${
+                                isFeaturedLime ? 'text-slate-950' : isDarkPro ? 'text-purple-300' : 'text-slate-700'
+                              }`}
+                            >
+                              {plan.cumulative_note}
+                            </span>
+                          )}
+                          <ul
+                            className={`space-y-3 text-xs ${
+                              isFeaturedLime ? 'text-slate-950 font-black' : isDarkPro ? 'text-slate-200 font-bold' : 'text-slate-700 font-bold'
+                            }`}
+                          >
+                            {feats.map((f, i) => (
+                              <li key={i} className="flex items-center gap-2.5">
+                                {isFeaturedLime ? (
+                                  <span className="w-4 h-4 rounded-full bg-slate-950 text-[#CCFF00] text-[10px] font-black flex items-center justify-center shrink-0">
+                                    ✓
+                                  </span>
+                                ) : isDarkPro ? (
+                                  <span className="w-4 h-4 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/40 text-[10px] font-black flex items-center justify-center shrink-0">
+                                    ✓
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-400 font-black text-sm">✓</span>
+                                )}
+                                <span>{f}</span>
+                              </li>
+                            ))}
+                          </ul>
+
+                          {isDarkPro && previousFeats.length > 0 && (
+                            <div className="p-4 rounded-2xl bg-black/40 border border-white/10 space-y-2.5 mt-5">
+                              <span className="text-[11px] font-bold text-slate-400 block">
+                                ومعها مزايا الباقات السابقة ({previousFeats.length} ميزة):
+                              </span>
+                              <div className="flex flex-wrap gap-1.5">
+                                {previousFeats.map((chip, cIdx) => (
+                                  <span
+                                    key={cIdx}
+                                    className="px-2 py-0.5 rounded-lg bg-white/[0.07] border border-white/5 text-[10px] text-slate-300 font-medium"
+                                  >
+                                    {chip}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Card Footer */}
+                      <div
+                        className={`mt-8 pt-4 text-center border-t ${
+                          isFeaturedLime ? 'border-slate-950/15' : isDarkPro ? 'border-white/10' : 'border-slate-100'
+                        }`}
+                      >
+                        <a
+                          href={whatsappUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={`text-xs transition ${
+                            isFeaturedLime ? 'font-black text-slate-800 hover:text-slate-950' : isDarkPro ? 'font-bold text-slate-400 hover:text-white' : 'font-bold text-slate-500 hover:text-slate-900'
+                          }`}
+                        >
+                          عندك سؤال؟ كلّمنا
+                        </a>
                       </div>
                     </div>
                   </div>
-
-                  {/* Card Footer */}
-                  <div className="mt-8 pt-4 text-center border-t border-white/10">
-                    <a
-                      href={whatsappUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-xs font-bold text-slate-400 hover:text-white transition"
-                    >
-                      عندك سؤال؟ كلّمنا
-                    </a>
-                  </div>
-                </div>
-              </div>
-
+                );
+              })}
             </div>
           );
         })()}
 
       </section>
+      )}
 
       {/* ==================================================================== */}
       {/* 🚀 REGISTRATION ONBOARDING FORM */}
@@ -1631,7 +1583,11 @@ export const MerchantJoinLanding: React.FC = () => {
               خلنا نجهّز لك منظومة {tenant.brandName}
             </h2>
             <p className="text-xs sm:text-sm text-slate-300">
-              سجّل بيانات نشاطك وسيقوم مستشارنا بالتواصل معك لتسليمك حسابك وكاشيرك وبطاقتك فوراً.
+              {effectiveMode === 'loyalty'
+                ? 'سجّل بيانات نشاطك وسيقوم مستشارنا بالتواصل معك لتجهيز بطاقتك الرقمية ونظام الولاء فوراً.'
+                : effectiveMode === 'pos'
+                ? 'سجّل بيانات نشاطك وسيقوم مستشارنا بالتواصل معك لتسليمك حسابك وكاشيرك السحابي فوراً.'
+                : 'سجّل بيانات نشاطك وسيقوم مستشارنا بالتواصل معك لتسليمك حسابك وكاشيرك وبطاقتك فوراً.'}
             </p>
           </div>
 
@@ -1752,7 +1708,7 @@ export const MerchantJoinLanding: React.FC = () => {
                     <span>جاري التجهيز...</span>
                   </>
                 ) : (
-                  <span>اطلب تفعيل حسابك مجاناً الآن 🚀</span>
+                  <span>{defaultTrialDays > 0 ? 'اطلب تفعيل حسابك مجاناً الآن 🚀' : 'اطلب تفعيل حسابك الآن 🚀'}</span>
                 )}
               </button>
 
@@ -1804,28 +1760,67 @@ export const MerchantJoinLanding: React.FC = () => {
         </div>
 
         <div className="space-y-3">
-          {[
-            {
-              q: 'وش أحتاج عشان أبدأ البيع وتشغيل النظام؟',
-              a: 'جهاز آيباد، تابلت، أو لابتوب، مع طابعة فواتير بلوتوث أو شبكية، لتسجيل العمليات التجارية والطباعة الفورية. المنظومة سحابية ولا تتطلب أي أجهزة معقدة.',
-            },
-            {
-              q: 'هل النظام يناسب الصالونات، المغاسل، والعيادات بجانب المقاهي؟',
-              a: 'نعم 100%! المنظومة صُممت كمنظومة تشغيل متكاملة تحتوي على نظام حجوزات ومواعيد ذكي للصالونات والعيادات، كروت غسيل للسيارات، ونظام أختام ونقاط للكافيهات والمطاعم.',
-            },
-            {
-              q: 'لو انقطع الإنترنت في المحل؟',
-              a: 'الكاشير يستمر بالعمل والبيع وإصدار الفواتير وطباعتها بدون توقف (Offline-First)، وبمجرد عودة الاتصال تتم مزامنة كافة العمليات تلقائياً في الخلفية.',
-            },
-            {
-              q: 'كيف تنزل بطاقة الولاء للعميل بدون ما يحمل تطبيق؟',
-              a: 'العميل يفتح كاميرا جواله ويمسح رمز QR عند الكاشير أو الطاولة، وتنزل البطاقة مباشرة في محفظة Apple Wallet أو Google Wallet في أقل من ثانيتين!',
-            },
-            {
-              q: 'هل المنظومة معتمدة من هيئة الزكاة والضريبة والجمارك (ZATCA)؟',
-              a: 'نعم بالكامل، تصدر المنظومة فواتير إلكترونية مبسطة معتمدة تتضمن رمز الاستجابة السريع المشفر (ZATCA QR) وكافة الحقول الإلزامية.',
-            },
-          ].map((faq, idx) => (
+          {(effectiveMode === 'loyalty'
+            ? [
+                {
+                  q: 'كيف تنزل بطاقة الولاء للعميل بدون ما يحمل تطبيق؟',
+                  a: 'العميل يفتح كاميرا جواله ويمسح رمز QR عند الكاشير أو الطاولة، وتنزل البطاقة مباشرة في محفظة Apple Wallet أو Google Wallet في أقل من ثانيتين!',
+                },
+                {
+                  q: 'هل النظام يناسب الكافيهات والمغاسل والصالونات والعيادات؟',
+                  a: 'نعم 100%! يمكنك تفعيل بطاقة الأختام التراكمية (مثال: 5 غسلات أو قهوات والسادسة مجاناً) للمغاسل والكافيهات، أو نظام النقاط ومستويات VIP للمطاعم والمتاجر.',
+                },
+                {
+                  q: 'كيف تمنعون تلاعب الأصدقاء بتجميع عدة زيارات في نفس اليوم؟',
+                  a: 'يتوفر خيار حماية ذكي من لوحة التاجر يتيح تحديد حد أقصى للأختام كل 24 ساعة (مثل ختم واحد يومياً للمغاسل)، بالإضافة لمنع الموظفين من الختم لأنفسهم.',
+                },
+                {
+                  q: 'هل أحتاج شراء أجهزة كاشير معقدة لتشغيل الولاء؟',
+                  a: 'لا إطلاقاً! يكفي جوال أو تابلت للموظف لمسح باركود العميل ومنحه الختم أو صرف الهدية خلال ثانيتين دون تغيير أجهزة المحاسبة الحالية لديك.',
+                },
+              ]
+            : effectiveMode === 'pos'
+            ? [
+                {
+                  q: 'وش أحتاج عشان أبدأ البيع وتشغيل الكاشير؟',
+                  a: 'جهاز آيباد، تابلت، أو لابتوب، مع طابعة فواتير بلوتوث أو شبكية، لتسجيل العمليات التجارية والطباعة الفورية. المنظومة سحابية ولا تتطلب أي أجهزة معقدة.',
+                },
+                {
+                  q: 'لو انقطع الإنترنت في المحل؟',
+                  a: 'الكاشير يستمر بالعمل والبيع وإصدار الفواتير وطباعتها بدون توقف (Offline-First)، وبمجرد عودة الاتصال تتم مزامنة كافة العمليات تلقائياً في الخلفية.',
+                },
+                {
+                  q: 'هل الفواتير معتمدة من هيئة الزكاة والضريبة والجمارك (ZATCA)؟',
+                  a: 'نعم بالكامل، تصدر المنظومة فواتير إلكترونية مبسطة معتمدة تتضمن رمز الاستجابة السريع المشفر (ZATCA QR) وكافة الحقول الإلزامية.',
+                },
+                {
+                  q: 'هل يدعم النظام تعدد الفروع وشاشات المطبخ والورديات؟',
+                  a: 'نعم! يمكنك إدارة الفروع والمستودعات وورديات الكاشير وإغلاق الصندوق وشاشات تحضير الطلبات (KDS) لحظياً من أي مكان.',
+                },
+              ]
+            : [
+                {
+                  q: 'وش أحتاج عشان أبدأ البيع وتشغيل النظام؟',
+                  a: 'جهاز آيباد، تابلت، أو لابتوب، مع طابعة فواتير بلوتوث أو شبكية، لتسجيل العمليات التجارية والطباعة الفورية. المنظومة سحابية ولا تتطلب أي أجهزة معقدة.',
+                },
+                {
+                  q: 'هل النظام يناسب الصالونات، المغاسل، والعيادات بجانب المقاهي؟',
+                  a: 'نعم 100%! المنظومة صُممت كمنظومة تشغيل متكاملة تحتوي على نظام حجوزات ومواعيد ذكي للصالونات والعيادات، كروت غسيل للسيارات، ونظام أختام ونقاط للكافيهات والمطاعم.',
+                },
+                {
+                  q: 'لو انقطع الإنترنت في المحل؟',
+                  a: 'الكاشير يستمر بالعمل والبيع وإصدار الفواتير وطباعتها بدون توقف (Offline-First)، وبمجرد عودة الاتصال تتم مزامنة كافة العمليات تلقائياً في الخلفية.',
+                },
+                {
+                  q: 'كيف تنزل بطاقة الولاء للعميل بدون ما يحمل تطبيق؟',
+                  a: 'العميل يفتح كاميرا جواله ويمسح رمز QR عند الكاشير أو الطاولة، وتنزل البطاقة مباشرة في محفظة Apple Wallet أو Google Wallet في أقل من ثانيتين!',
+                },
+                {
+                  q: 'هل المنظومة معتمدة من هيئة الزكاة والضريبة والجمارك (ZATCA)؟',
+                  a: 'نعم بالكامل، تصدر المنظومة فواتير إلكترونية مبسطة معتمدة تتضمن رمز الاستجابة السريع المشفر (ZATCA QR) وكافة الحقول الإلزامية.',
+                },
+              ]
+          ).map((faq, idx) => (
             <div
               key={idx}
               className="rounded-2xl bg-[#0E1620] border border-white/10 overflow-hidden transition"
@@ -1852,6 +1847,36 @@ export const MerchantJoinLanding: React.FC = () => {
       </section>
 
       {/* ==================================================================== */}
+      {/* 🚀 OPTIONAL PHASE 2 UPSELL TEASER BANNER */}
+      {/* ==================================================================== */}
+      {showPhase2Teaser && (
+        <section className="relative z-20 max-w-5xl mx-auto px-4 sm:px-6 pb-4">
+          <div className="rounded-3xl p-6 bg-gradient-to-r from-amber-500/10 via-[#0E1620] to-emerald-500/10 border border-amber-400/30 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-xl">
+            <div className="space-y-1.5 text-center sm:text-right">
+              <span className="inline-flex items-center gap-1.5 px-3 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-400/30 text-[11px] font-black">
+                🚀 قريباً ضمن نفس حسابك — المرحلة الثانية
+              </span>
+              <h3 className="text-base sm:text-lg font-black text-white">
+                {effectiveMode === 'loyalty'
+                  ? 'انطلق اليوم بالولاء وبطاقات المحفظة، وأضف الكاشير السحابي والفوترة لاحقاً بضغطة زر!'
+                  : 'انطلق اليوم بالكاشير والفوترة، وأضف بطاقات الولاء والـ Wallet لاحقاً بضغطة زر!'}
+              </h3>
+              <p className="text-xs text-slate-300">
+                دون نقل بياناتك أو تدريب فريقك من الصفر — كل قاعدة عملائك ومبيعاتك جاهزة للتوسع في أي وقت.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={scrollToForm}
+              className="px-5 py-3 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs shrink-0 transition"
+            >
+              احجز مكانك من المرحلة الأولى ←
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* ==================================================================== */}
       {/* 🏁 FINAL CTA BANNER */}
       {/* ==================================================================== */}
       <section className="relative z-20 max-w-5xl mx-auto px-4 sm:px-6 py-12">
@@ -1870,7 +1895,7 @@ export const MerchantJoinLanding: React.FC = () => {
               onClick={scrollToForm}
               className="px-8 py-4 rounded-full bg-[#CCFF00] hover:bg-[#b8e600] text-slate-950 font-black text-sm shadow-xl shadow-[#CCFF00]/20 transition transform active:scale-95"
             >
-              اطلب تفعيل حسابك مجاناً 🚀
+              {defaultTrialDays > 0 ? 'اطلب تفعيل حسابك مجاناً 🚀' : 'اطلب تفعيل حسابك الآن 🚀'}
             </button>
           </div>
         </div>

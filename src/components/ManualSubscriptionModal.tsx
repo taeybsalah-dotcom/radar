@@ -14,8 +14,9 @@ import {
   ShieldCheck,
   ArrowRight,
 } from 'lucide-react';
-import { Store, BillingPlan } from '../types';
+import { Store, BillingPlan, PartnerAccount } from '../types';
 import { LoyaltyService } from '../lib/supabase';
+import { getActiveTenantConfig } from '../config/tenant';
 
 export interface ManualSubscriptionModalProps {
   isOpen: boolean;
@@ -34,38 +35,82 @@ export const ManualSubscriptionModal: React.FC<ManualSubscriptionModalProps> = (
 }) => {
   const [selectedStoreId, setSelectedStoreId] = useState<string>(preSelectedStoreId || '');
   const [plans, setPlans] = useState<BillingPlan[]>([]);
+  const [partners, setPartners] = useState<PartnerAccount[]>([]);
+  const [selectedPartnerId, setSelectedPartnerId] = useState<string>('');
   const [selectedPlanId, setSelectedPlanId] = useState<string>('');
   const [durationMonths, setDurationMonths] = useState<number>(1);
-  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'bank_transfer'>('cash');
-  const [amount, setAmount] = useState<number>(195);
+  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'bank_transfer'>('bank_transfer');
+  const [amount, setAmount] = useState<number>(99);
   const [referenceNumber, setReferenceNumber] = useState<string>('');
   const [notes, setNotes] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successResult, setSuccessResult] = useState<{ store: Store; invoice: any } | null>(null);
 
-  // Load plans & sync store selection
+  // Load fresh tenant plans & partners when modal opens
   useEffect(() => {
-    if (isOpen) {
-      setError(null);
-      setSuccessResult(null);
-      const syncPlans = LoyaltyService.getAllSubscriptionPlansSync();
+    if (!isOpen) return;
+    setError(null);
+    setSuccessResult(null);
+
+    if (preSelectedStoreId) {
+      setSelectedStoreId(preSelectedStoreId);
+    } else if (!selectedStoreId && stores.length > 0) {
+      setSelectedStoreId(stores[0].id);
+    }
+
+    const syncPlans = LoyaltyService.getAllSubscriptionPlansSync();
+    if (syncPlans.length > 0) {
       setPlans(syncPlans);
-      if (syncPlans.length > 0 && !selectedPlanId) {
+      if (!selectedPlanId) {
         setSelectedPlanId(syncPlans[0].id || syncPlans[0].code || '');
-        setAmount(Number(syncPlans[0].amount) || 195);
-      }
-      if (preSelectedStoreId) {
-        setSelectedStoreId(preSelectedStoreId);
-      } else if (!selectedStoreId && stores.length > 0) {
-        setSelectedStoreId(stores[0].id);
+        setAmount(Number(syncPlans[0].monthly_amount ?? syncPlans[0].amount) || 99);
       }
     }
+
+    LoyaltyService.getAllSubscriptionPlans({ includeInactive: true })
+      .then((fresh) => {
+        if (Array.isArray(fresh) && fresh.length > 0) {
+          setPlans(fresh);
+          setSelectedPlanId((prev) => prev || fresh[0].id || fresh[0].code || '');
+        }
+      })
+      .catch(() => {});
+
+    LoyaltyService.getAllPartners()
+      .then((list) => {
+        if (Array.isArray(list)) setPartners(list);
+      })
+      .catch(() => {});
   }, [isOpen, preSelectedStoreId]);
 
   const selectedStore = useMemo(() => {
     return stores.find((s) => s.id === selectedStoreId) || null;
   }, [stores, selectedStoreId]);
+
+  // Sync linked partner automatically whenever selectedStore or partners list changes
+  useEffect(() => {
+    if (!selectedStore) {
+      setSelectedPartnerId('');
+      return;
+    }
+    if (selectedStore.partner_id) {
+      setSelectedPartnerId(selectedStore.partner_id);
+      return;
+    }
+    if (selectedStore.referral_code && partners.length > 0) {
+      const refLower = selectedStore.referral_code.trim().toLowerCase();
+      const matched = partners.find(
+        (p) =>
+          (p.referral_code || '').toLowerCase() === refLower ||
+          (p.affiliates?.referral_code || '').toLowerCase() === refLower ||
+          (p.slug || '').toLowerCase() === refLower
+      );
+      setSelectedPartnerId(matched?.id || '');
+      return;
+    }
+    setSelectedPartnerId('');
+  }, [selectedStore, partners]);
 
   const selectedPlan = useMemo(() => {
     return plans.find((p) => p.id === selectedPlanId || p.code === selectedPlanId) || null;
@@ -74,21 +119,31 @@ export const ManualSubscriptionModal: React.FC<ManualSubscriptionModalProps> = (
   // Recalculate default amount when plan or duration changes
   const handleSelectPlan = (plan: BillingPlan) => {
     setSelectedPlanId(plan.id || plan.code || '');
-    const planBase = Number(plan.amount) || 195;
+    const monthlyBase = Number(plan.monthly_amount ?? plan.amount) || 99;
+    const yearlyBase = Number(plan.yearly_amount) || monthlyBase * 10;
     const planDur = Number(plan.duration_months) || 1;
-    // If selecting a multi-month plan, sync duration
-    if (planDur > 1) {
-      setDurationMonths(planDur);
-      setAmount(planBase);
+    if (planDur >= 12) {
+      setDurationMonths(12);
+      setAmount(yearlyBase);
+    } else if (durationMonths === 12) {
+      setAmount(yearlyBase);
     } else {
-      setAmount(planBase * durationMonths);
+      setAmount(monthlyBase * durationMonths);
     }
   };
 
   const handleDurationChange = (months: number) => {
     setDurationMonths(months);
-    const basePerMonth = selectedPlan ? (Number(selectedPlan.amount) || 195) / (Number(selectedPlan.duration_months) || 1) : 195;
-    setAmount(Math.round(basePerMonth * months));
+    if (!selectedPlan) return;
+    const monthlyBase = Number(selectedPlan.monthly_amount ?? selectedPlan.amount) || 99;
+    const yearlyBase = Number(selectedPlan.yearly_amount) || monthlyBase * 10;
+    if (months === 12) {
+      setAmount(yearlyBase);
+    } else if (months === 24) {
+      setAmount(yearlyBase * 2);
+    } else {
+      setAmount(Math.round(monthlyBase * months));
+    }
   };
 
   // Compute projected expiration date
@@ -135,6 +190,7 @@ export const ManualSubscriptionModal: React.FC<ManualSubscriptionModalProps> = (
         paymentMethod,
         planId: selectedPlanId,
         notes: fullNotes,
+        partnerId: selectedPartnerId || null,
       });
 
       if (!res.success) {
@@ -391,7 +447,44 @@ export const ManualSubscriptionModal: React.FC<ManualSubscriptionModalProps> = (
               </div>
             </div>
 
-            {/* 5. Reference Number & Notes */}
+            {/* 5. Partner / Marketer Commission Attribution */}
+            <div className="p-4 rounded-2xl bg-slate-950/80 border border-purple-500/30 space-y-2.5">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <label className="text-xs font-bold text-purple-300 flex items-center gap-1.5">
+                  <Sparkles className="w-4 h-4 text-purple-400" />
+                  <span>الشريك / المسوق المستحق للعمولة (اختياري):</span>
+                </label>
+                {selectedPartnerId && (
+                  <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-bold">
+                    عمولة الشريك ستُحتسب تلقائياً عند التفعيل ✅
+                  </span>
+                )}
+              </div>
+              <select
+                value={selectedPartnerId}
+                onChange={(e) => setSelectedPartnerId(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-xs text-white focus:outline-none focus:border-purple-500"
+              >
+                <option value="">-- بدون شريك (اشتراك مباشر للمنصة) --</option>
+                {partners
+                  .filter((p) => p.active !== false)
+                  .map((p) => {
+                    const code = p.affiliates?.referral_code || p.referral_code || p.slug;
+                    return (
+                      <option key={p.id} value={p.id}>
+                        {p.display_name} {code ? `(${code})` : ''}
+                      </option>
+                    );
+                  })}
+              </select>
+              {selectedStore?.referral_code && (
+                <p className="text-[10px] text-slate-400">
+                  كود الإحالة المسجل للمتجر: <strong className="text-amber-400 font-mono">{selectedStore.referral_code}</strong>
+                </p>
+              )}
+            </div>
+
+            {/* 6. Reference Number & Notes */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
                 <label className="text-xs font-bold text-slate-400 block">رقم الحوالة أو السند (اختياري):</label>
@@ -420,7 +513,7 @@ export const ManualSubscriptionModal: React.FC<ManualSubscriptionModalProps> = (
             <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 text-[11px] text-slate-400 flex items-start gap-2.5">
               <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
               <span>
-                عملية التفعيل اليدوي ذرية ومحصنة بسيرفر رادار؛ تصدر فاتورة رسمية فورياً وتُقيد بالحسابات المالية كإيراد للمنصة بدون أي تضارب.
+                عملية التفعيل اليدوي ذرية ومحصنة بسيرفر {getActiveTenantConfig().brandName}؛ تصدر فاتورة رسمية فورياً وتُقيد بالحسابات المالية وتُحتسب عمولة الشريك تلقائياً بدون أي تضارب.
               </span>
             </div>
 

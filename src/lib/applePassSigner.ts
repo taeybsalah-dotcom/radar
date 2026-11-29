@@ -1,5 +1,6 @@
 import forge from 'node-forge';
 import { zipSync, strToU8 } from 'fflate';
+import { ensureReadablePassColors, generateStampStripPng } from './walletStampStripPng';
 
 // 🛡️ Fix node-forge PRNG in Cloudflare Workers / Edge Runtime
 (forge as any).options = (forge as any).options || {};
@@ -117,6 +118,9 @@ export interface ApplePassSignParams {
     phone?: string | null;
     wallet_balance?: number | null;
     points_balance?: number | null;
+    latest_notification_title?: string | null;
+    latest_notification_body?: string | null;
+    latest_notification_at?: string | null;
   };
   walletConfig?: {
     enabled?: boolean;
@@ -149,6 +153,10 @@ export interface ApplePassSignParams {
     p12Base64: string;
     p12Password?: string | null;
   };
+  serialNumber?: string;
+  webServiceURL?: string;
+  authenticationToken?: string;
+  tenantName?: string;
 }
 
 // يحوّل نصًا ثنائيًا (binary string) إلى بايتات بدون Buffer حتى يعمل على Cloudflare
@@ -298,25 +306,31 @@ export async function generateSignedApplePass(params: ApplePassSignParams): Prom
     .toUpperCase()
     .slice(0, 10) || `STORE-${store.id.slice(0, 4).toUpperCase()}`;
 
-  const passSerial = customer.phone
+  const passSerial = params.serialNumber
+    ? params.serialNumber.trim()
+    : customer.phone
     ? `${storeCode}-${store.id.slice(0, 4)}-${customer.phone}`
     : `${storeCode}-VIP-${customer.id.slice(0, 6)}`;
   const qrData = `${storeCode}:LOYALTY:${store.id}:${customer.id}:${customer.phone || 'GUEST'}:${Date.now()}`;
 
-  // الألوان: الأولوية لإعدادات التاجر المخصصة في بطاقة المحفظة، ثم ألوان المتجر، ثم الافتراضيات الأنيقة
-  const bgColor = cfg?.background_color || store.primary_color || '#110E05';
-  const labelColor = cfg?.label_color || store.secondary_color || '#E3B94A';
-  const fgColor = cfg?.foreground_color || '#FFFFFF';
+  // الألوان: الأولوية لإعدادات التاجر المخصصة مع حماية التباين التلقائي لوضوح النصوص والعناوين
+  const rawBgColor = cfg?.background_color || store.primary_color || '#110E05';
+  const rawLabelColor = cfg?.label_color || store.secondary_color || '#E3B94A';
+  const rawFgColor = cfg?.foreground_color || '#FFFFFF';
+  const readable = ensureReadablePassColors(rawBgColor, rawFgColor, rawLabelColor);
 
   // حساب الحقول الديناميكية بناءً على نمط الولاء المختار من التاجر
   const isStamps = loyaltyMode === 'stamps';
-  const stampsTarget = cfg?.stamps_target || 6;
-  const currentStamps = balance % stampsTarget;
+  const stampsTarget = Math.min(12, Math.max(2, cfg?.stamps_target || 6));
+  const currentStamps = balance > 0 && balance % stampsTarget === 0 ? stampsTarget : balance % stampsTarget;
+  const remainingStamps = Math.max(0, stampsTarget - currentStamps);
   const stampsIcon = cfg?.stamps_icon || '☕';
   const rewardTitle = cfg?.stamps_reward_title || 'مكافأة خاصة 🎁';
+  const memberCodeText = customer.phone ? `VIP-${customer.phone.slice(-6)}` : 'VIP-0001';
 
   let headerFields: any[] = [];
   let primaryFields: any[] = [];
+  let secondaryFields: any[] = [];
   let auxiliaryFields: any[] = [];
 
   if (isStamps) {
@@ -327,26 +341,34 @@ export async function generateSignedApplePass(params: ApplePassSignParams): Prom
         value: rewardTitle,
       },
     ];
-    primaryFields = [
+    // نترك primaryFields فارغاً عند وجود صورة strip.png البصرية حتى لا يتداخل نص فوق الأختام
+    primaryFields = [];
+    secondaryFields = [
       {
         key: 'stamps',
         label: 'الأختام المجمعة',
-        value: `${currentStamps} من ${stampsTarget} ${stampsIcon}`,
-        changeMessage: 'تم إضافة ختم جديد إلى بطاقتك! %@ 🎉',
-      },
-    ];
-    auxiliaryFields = [
-      {
-        key: 'status',
-        label: 'حالة الحساب',
-        value: 'نشط ومفعل ✓',
+        value: `${currentStamps} من ${stampsTarget} أختام`,
+        changeMessage: `تم تحديث أختامك في ${store.name} إلى %@ 🎉`,
       },
       {
         key: 'stampsLeft',
         label: 'المتبقي للهدية',
-        value: `${Math.max(0, stampsTarget - currentStamps)} زيارات`,
+        value:
+          remainingStamps === 0
+            ? 'هديتك جاهزة للاستلام 🎁'
+            : remainingStamps === 1
+            ? 'ختم واحد فقط'
+            : remainingStamps === 2
+            ? 'ختمان فقط'
+            : `${remainingStamps} أختام`,
+      },
+      {
+        key: 'customerName',
+        label: 'اسم العضو',
+        value: customer.name || 'عميل مميز',
       },
     ];
+    auxiliaryFields = [];
   } else if (loyaltyMode === 'cashback') {
     headerFields = [
       {
@@ -363,11 +385,11 @@ export async function generateSignedApplePass(params: ApplePassSignParams): Prom
         changeMessage: 'تم تحديث رصيدك إلى %@ 🎉',
       },
     ];
-    auxiliaryFields = [
+    secondaryFields = [
       {
-        key: 'status',
-        label: 'حالة الحساب',
-        value: 'نشط ومفعل ✓',
+        key: 'customerName',
+        label: 'اسم العضو',
+        value: customer.name || 'عميل مميز',
       },
       {
         key: 'currency',
@@ -375,6 +397,7 @@ export async function generateSignedApplePass(params: ApplePassSignParams): Prom
         value: 'ريال سعودي (SAR)',
       },
     ];
+    auxiliaryFields = [];
   } else {
     // Standard 'points' and 'tiers' mode
     headerFields = [
@@ -392,11 +415,11 @@ export async function generateSignedApplePass(params: ApplePassSignParams): Prom
         changeMessage: 'تم تحديث رصيدك إلى %@ 🎉',
       },
     ];
-    auxiliaryFields = [
+    secondaryFields = [
       {
-        key: 'status',
-        label: 'حالة الحساب',
-        value: 'نشط ومفعل ✓',
+        key: 'customerName',
+        label: 'اسم العضو',
+        value: customer.name || 'عميل مميز',
       },
       {
         key: 'pointsRate',
@@ -404,22 +427,24 @@ export async function generateSignedApplePass(params: ApplePassSignParams): Prom
         value: `${store.points_per_riyal || 1} نقطة / ﷼`,
       },
     ];
+    auxiliaryFields = [];
   }
 
-  // نص إشعار شاشة القفل التلقائي عند الاقتراب الجغرافي
+  // نص إشعار شاشة القفل التلقائي عند الاقتراب الجغرافي (متكيف حسب نمط الولاء)
   let lockscreenText = cfg?.lockscreen_message_template || '';
-  if (!lockscreenText) {
-    if (isStamps) {
-      lockscreenText = 'أهلاً بك بالقرب من {store}! تفضل بزيارتنا ولديك {stamps} أختام ومكافأتك بانتظارك 🎁☕';
-    } else {
-      lockscreenText = 'أهلاً بك بالقرب من {store}! لديك {points} نقطة ومكافآت بانتظارك ☕🎁';
+  if (isStamps) {
+    if (!lockscreenText || (lockscreenText.includes('{points}') && !lockscreenText.includes('{stamps}'))) {
+      lockscreenText = 'أهلاً بك بالقرب من {store}! لديك {stamps} من {target} أختام ومكافأتك بانتظارك 🎁';
     }
+  } else if (!lockscreenText) {
+    lockscreenText = 'أهلاً بك بالقرب من {store}! لديك {points} نقطة ومكافآت بانتظارك ☕🎁';
   }
 
   const renderedLockscreenText = lockscreenText
     .replace('{store}', store.name)
     .replace('{points}', String(balance))
     .replace('{stamps}', String(currentStamps))
+    .replace('{target}', String(stampsTarget))
     .replace('{reward}', rewardTitle)
     .replace('{customer}', customer.name || 'عميل مميز');
 
@@ -431,18 +456,55 @@ export async function generateSignedApplePass(params: ApplePassSignParams): Prom
     relevantText: renderedLockscreenText,
   }));
 
-  const backFields: any[] = [
+  const backFields: any[] = [];
+
+  // 📲 Latest direct message / broadcast from merchant (triggers iOS Lock-Screen banner via changeMessage)
+  const notifTitle = (customer.latest_notification_title || '').trim();
+  const notifBody = (customer.latest_notification_body || '').trim();
+  if (notifTitle || notifBody) {
+    let timeTag = '';
+    if (customer.latest_notification_at) {
+      try {
+        const d = new Date(customer.latest_notification_at);
+        if (!Number.isNaN(d.getTime())) {
+          timeTag = ` (${d.toLocaleTimeString('en-GB', {
+            timeZone: 'Asia/Riyadh',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+            hour12: false,
+          })})`;
+        }
+      } catch {}
+    }
+    const combinedMsg = notifTitle && notifBody
+      ? `${notifTitle}: ${notifBody}${timeTag}`
+      : `${notifTitle || notifBody}${timeTag}`;
+    backFields.push({
+      key: 'latestNotification',
+      label: `آخر إشعار من ${store.name}`,
+      value: combinedMsg,
+      changeMessage: '%@',
+    });
+  }
+
+  backFields.push(
     {
       key: 'storeName',
       label: 'اسم المتجر',
       value: store.name,
     },
     {
+      key: 'memberCode',
+      label: 'رقم العضوية والحالة',
+      value: `${memberCodeText} • نشط ومفعل ✓`,
+    },
+    {
       key: 'phone',
       label: 'رقم التواصل',
       value: store.phone || '+966577371780',
-    },
-  ];
+    }
+  );
 
   if (cfg?.enable_spin_wheel) {
     backFields.push({
@@ -484,36 +546,31 @@ export async function generateSignedApplePass(params: ApplePassSignParams): Prom
     {
       key: 'platform',
       label: 'النظام المشغل',
-      value: 'منصة الولاء والمدفوعات الذكية • سديم الأثر',
+      value: `منصة الولاء والمدفوعات الذكية • ${params.tenantName || store.name}`,
     }
   );
 
-  const passJson = {
+  const passJson: Record<string, any> = {
     formatVersion: 1,
     passTypeIdentifier: credentials.passTypeId.trim(),
     serialNumber: passSerial,
     teamIdentifier: credentials.teamId.trim(),
+    ...(params.webServiceURL && params.authenticationToken
+      ? {
+          webServiceURL: params.webServiceURL,
+          authenticationToken: params.authenticationToken,
+        }
+      : {}),
     organizationName: store.name,
     description: `بطاقة ولاء ${store.name}`,
     logoText: store.name,
-    foregroundColor: hexToRgb(fgColor, 'rgb(255, 255, 255)'),
-    backgroundColor: hexToRgb(bgColor, 'rgb(17, 14, 5)'),
-    labelColor: hexToRgb(labelColor, 'rgb(227, 185, 74)'),
+    foregroundColor: hexToRgb(readable.fgHex, 'rgb(255, 255, 255)'),
+    backgroundColor: hexToRgb(readable.bgHex, 'rgb(17, 14, 5)'),
+    labelColor: hexToRgb(readable.labelHex, 'rgb(253, 230, 138)'),
     storeCard: {
       headerFields,
       primaryFields,
-      secondaryFields: [
-        {
-          key: 'customerName',
-          label: 'اسم العضو',
-          value: customer.name || 'عميل مميز',
-        },
-        {
-          key: 'memberCode',
-          label: 'رقم العضوية',
-          value: customer.phone ? `VIP-${customer.phone.slice(-6)}` : 'VIP-0001',
-        },
-      ],
+      secondaryFields,
       auxiliaryFields,
       backFields,
     },
@@ -522,7 +579,7 @@ export async function generateSignedApplePass(params: ApplePassSignParams): Prom
         format: 'PKBarcodeFormatQR',
         message: qrData,
         messageEncoding: 'iso-8859-1',
-        altText: customer.phone ? `VIP-${customer.phone.slice(-6)}` : 'VIP-MEMBER',
+        altText: customer.phone ? memberCodeText : 'VIP-MEMBER',
       },
     ],
     locations,
@@ -556,40 +613,58 @@ export async function generateSignedApplePass(params: ApplePassSignParams): Prom
           }
         }
       } else if (/^https?:\/\//i.test(rawLogo)) {
-        const imgRes = await fetch(rawLogo, {
-          cf: {
-            image: {
-              format: 'png',
-              width: 160,
-              height: 160,
-              fit: 'contain',
+        // 1. محاولة قص الشعار بشكل دائري أنيق عبر PNG حتى لا يظهر بمربع أبيض حاد
+        let circularLoaded = false;
+        try {
+          const circleUrl = `https://wsrv.nl/?url=${encodeURIComponent(rawLogo)}&output=png&w=160&h=160&fit=contain&cbg=ffffff&mask=circle`;
+          const circleRes = await fetch(circleUrl, { headers: { Accept: 'image/png' } });
+          if (circleRes.ok) {
+            const cAb = await circleRes.arrayBuffer();
+            if (cAb.byteLength > 100 && cAb.byteLength < 2 * 1024 * 1024) {
+              const cBytes = new Uint8Array(cAb);
+              if (cBytes[0] === 0x89 && cBytes[1] === 0x50 && cBytes[2] === 0x4E && cBytes[3] === 0x47) {
+                storeLogoU8 = cBytes;
+                circularLoaded = true;
+              }
+            }
+          }
+        } catch {}
+
+        if (!circularLoaded) {
+          const imgRes = await fetch(rawLogo, {
+            cf: {
+              image: {
+                format: 'png',
+                width: 160,
+                height: 160,
+                fit: 'contain',
+              },
             },
-          },
-          headers: { Accept: 'image/png,image/jpeg,image/*;q=0.9' },
-        } as any);
-        if (imgRes.ok) {
-          const ab = await imgRes.arrayBuffer();
-          if (ab.byteLength > 100 && ab.byteLength < 5 * 1024 * 1024) {
-            const bytes = new Uint8Array(ab);
-            const isPng = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47;
-            const isJpg = bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF;
-            if (isPng || isJpg) {
-              storeLogoU8 = bytes;
-            } else {
-              // If the stored logo is WebP, convert it to PNG on the fly so the store's actual logo appears
-              try {
-                const proxyUrl = `https://wsrv.nl/?url=${encodeURIComponent(rawLogo)}&output=png&w=160&h=160`;
-                const proxyRes = await fetch(proxyUrl);
-                if (proxyRes.ok) {
-                  const proxyAb = await proxyRes.arrayBuffer();
-                  const proxyBytes = new Uint8Array(proxyAb);
-                  const proxyIsPng = proxyBytes[0] === 0x89 && proxyBytes[1] === 0x50 && proxyBytes[2] === 0x4E && proxyBytes[3] === 0x47;
-                  if (proxyIsPng) {
-                    storeLogoU8 = proxyBytes;
+            headers: { Accept: 'image/png,image/jpeg,image/*;q=0.9' },
+          } as any);
+          if (imgRes.ok) {
+            const ab = await imgRes.arrayBuffer();
+            if (ab.byteLength > 100 && ab.byteLength < 5 * 1024 * 1024) {
+              const bytes = new Uint8Array(ab);
+              const isPng = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47;
+              const isJpg = bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF;
+              if (isPng || isJpg) {
+                storeLogoU8 = bytes;
+              } else {
+                try {
+                  const proxyUrl = `https://wsrv.nl/?url=${encodeURIComponent(rawLogo)}&output=png&w=160&h=160`;
+                  const proxyRes = await fetch(proxyUrl);
+                  if (proxyRes.ok) {
+                    const proxyAb = await proxyRes.arrayBuffer();
+                    const proxyBytes = new Uint8Array(proxyAb);
+                    const proxyIsPng = proxyBytes[0] === 0x89 && proxyBytes[1] === 0x50 && proxyBytes[2] === 0x4E && proxyBytes[3] === 0x47;
+                    if (proxyIsPng) {
+                      storeLogoU8 = proxyBytes;
+                    }
                   }
+                } catch (proxyErr) {
+                  console.warn('WebP to PNG proxy conversion notice:', proxyErr);
                 }
-              } catch (proxyErr) {
-                console.warn('WebP to PNG proxy conversion notice:', proxyErr);
               }
             }
           }
@@ -607,6 +682,34 @@ export async function generateSignedApplePass(params: ApplePassSignParams): Prom
   zipFiles['logo.png'] = storeLogoU8;
   zipFiles['logo@2x.png'] = storeLogoU8;
   zipFiles['logo@3x.png'] = storeLogoU8;
+
+  // 4.5 توليد وإرفاق شريط الأختام البصري الفخم (strip.png + strip@2x.png) لمتاجر الأختام
+  if (isStamps) {
+    try {
+      const strip1x = generateStampStripPng({
+        width: 375,
+        height: 123,
+        filled: currentStamps,
+        total: stampsTarget,
+        icon: stampsIcon,
+        bgHex: readable.bgHex,
+        accentHex: readable.accentHex,
+      });
+      const strip2x = generateStampStripPng({
+        width: 750,
+        height: 246,
+        filled: currentStamps,
+        total: stampsTarget,
+        icon: stampsIcon,
+        bgHex: readable.bgHex,
+        accentHex: readable.accentHex,
+      });
+      zipFiles['strip.png'] = strip1x;
+      zipFiles['strip@2x.png'] = strip2x;
+    } catch (stripErr) {
+      console.warn('Stamp strip PNG generation warning:', stripErr);
+    }
+  }
 
   // 5. حساب جدول SHA-1 (manifest.json) لكافة الملفات
   const manifest: Record<string, string> = {};

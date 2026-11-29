@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { Sparkles, ArrowLeft, ShieldCheck, Store, Gift, Smartphone, Clock, CheckCircle2, AlertCircle } from 'lucide-react';
 import { LoyaltyService } from '../lib/supabase';
-import { getActiveTenantConfig } from '../config/tenant';
+import { getActiveTenantConfig, resolveEffectiveLandingMode } from '../config/tenant';
+import type { PlatformPaymentConfig } from '../types';
 
 interface PartnerPublicLandingProps {
   slug: string;
@@ -10,6 +11,8 @@ interface PartnerPublicLandingProps {
 export const PartnerPublicLanding: React.FC<PartnerPublicLandingProps> = ({ slug }) => {
   const [loading, setLoading] = useState(true);
   const tenant = getActiveTenantConfig();
+  const [defaultTrialDays, setDefaultTrialDays] = useState<number>(7);
+  const [platformCfg, setPlatformCfg] = useState<PlatformPaymentConfig | null>(null);
   const [partner, setPartner] = useState<{
     display_name: string;
     slug: string;
@@ -62,6 +65,16 @@ export const PartnerPublicLanding: React.FC<PartnerPublicLandingProps> = ({ slug
     };
 
     resolvePartner();
+    LoyaltyService.getPlatformPaymentConfig()
+      .then((cfg) => {
+        if (cfg) {
+          setPlatformCfg(cfg);
+          if (typeof cfg.default_trial_days === 'number') {
+            setDefaultTrialDays(Math.min(30, Math.max(0, cfg.default_trial_days)));
+          }
+        }
+      })
+      .catch(() => {});
   }, [slug]);
 
   if (loading) {
@@ -99,7 +112,111 @@ export const PartnerPublicLanding: React.FC<PartnerPublicLandingProps> = ({ slug
     );
   }
 
-  const joinUrl = `/join?ref=${encodeURIComponent(partner.referral_code)}`;
+  const tenantPrefix = (() => {
+    if (typeof window === 'undefined') return '';
+    const match = window.location.pathname.match(/^\/t\/([^/]+)/i);
+    return match ? `/t/${encodeURIComponent(match[1])}` : '';
+  })();
+  const urlFocusParam =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('focus') : null;
+  const landingResolution = resolveEffectiveLandingMode({
+    operatingMode: platformCfg?.tenant_operating_mode || tenant.operatingMode,
+    allowedModules: platformCfg?.tenant_allowed_modules || tenant.allowedModules,
+    showcaseMode: platformCfg?.landing_showcase_mode,
+    urlFocusParam,
+  });
+  const effectivePartnerMode = landingResolution.effectiveMode;
+  const focusQuerySuffix =
+    landingResolution.isFocusOverride && effectivePartnerMode !== 'full'
+      ? `&focus=${encodeURIComponent(effectivePartnerMode)}`
+      : '';
+  const joinUrl = `${tenantPrefix}/join?ref=${encodeURIComponent(partner.referral_code)}${focusQuerySuffix}`;
+  const trialCtaLabel =
+    defaultTrialDays > 0
+      ? `ابدأ تجربة متجرك الآن مجاناً (${defaultTrialDays} أيام)`
+      : 'سجّل متجرك وابدأ التفعيل الآن';
+
+  const partnerCards =
+    effectivePartnerMode === 'loyalty'
+      ? [
+          {
+            icon: Gift,
+            iconClass: 'bg-amber-500/10 border-amber-500/30 text-amber-400',
+            title: 'أختام ونقاط ولاء ذكية',
+            desc: 'بطاقات أختام رقمية أو نقاط ومستويات VIP تدفع العميل للعودة وتضاعف ولاءه دون حرق أرباحك.',
+          },
+          {
+            icon: Smartphone,
+            iconClass: 'bg-sky-500/10 border-sky-500/30 text-sky-400',
+            title: 'محفظة Apple & Google Wallet',
+            desc: 'عميلك يضيف بطاقة متجرك لجواله بضغطة واحدة بدون تحميل أي تطبيق، مع تنبيهات القرب من فرعك.',
+          },
+          {
+            icon: Sparkles,
+            iconClass: 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400',
+            title: 'ألعاب وجوائز تفاعلية فورية',
+            desc: 'عجلة حظ وكرت اكشط واربح وكوبونات مضبوطة بساعات صرف وحماية ذكية ضد التلاعب.',
+          },
+          {
+            icon: Clock,
+            iconClass: 'bg-purple-500/10 border-purple-500/30 text-purple-400',
+            title: 'استعادة الزبائن المنقطعين',
+            desc: 'تنبيهات تلقائية للعملاء الذين غابوا عن الزيارة لإعادتهم إلى متجرك بعروض ذكية ومبيعات متجددة.',
+          },
+        ]
+      : effectivePartnerMode === 'pos'
+      ? [
+          {
+            icon: Store,
+            iconClass: 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400',
+            title: 'كاشير سحابي يعمل أوفلاين',
+            desc: 'شاشة نقطة بيع فائقة السرعة تواصل البيع وطباعة الفواتير حتى لو انقطع الإنترنت وتزامن تلقائياً.',
+          },
+          {
+            icon: ShieldCheck,
+            iconClass: 'bg-amber-500/10 border-amber-500/30 text-amber-400',
+            title: 'فواتير إلكترونية معتمدة ZATCA',
+            desc: 'فواتير مبسطة متوافقة مع متطلبات هيئة الزكاة والضريبة والجمارك مع رمز QR مشفر.',
+          },
+          {
+            icon: Smartphone,
+            iconClass: 'bg-sky-500/10 border-sky-500/30 text-sky-400',
+            title: 'شاشات مطبخ وطلبات مباشرة',
+            desc: 'ربط فوري بين الكاشير والمطبخ وإدارة الفروع والمستودعات وتنبيهات نواقص المخزون.',
+          },
+          {
+            icon: Clock,
+            iconClass: 'bg-purple-500/10 border-purple-500/30 text-purple-400',
+            title: 'إدارة ورديات وتقارير لحظية',
+            desc: 'إغلاق صندوق دقيق وجرد الكاش والشبكة لحظياً لكل فرع وموظف من جوالك في أي وقت.',
+          },
+        ]
+      : [
+          {
+            icon: Gift,
+            iconClass: 'bg-amber-500/10 border-amber-500/30 text-amber-400',
+            title: 'نظام ولاء ونقاط ذكي',
+            desc: 'مستويات عضوية (Tiers) ومكافآت تدفع العميل للعودة مراراً وتكرار الشراء بدلاً من حرق أرباحك بالخصومات.',
+          },
+          {
+            icon: Smartphone,
+            iconClass: 'bg-sky-500/10 border-sky-500/30 text-sky-400',
+            title: 'بطاقة عميل رقمية فورية',
+            desc: 'عميلك يفتح بطاقة متجرك في Apple و Google Wallet بدون تحميل تطبيقات ثقيلة بضغطة واحدة.',
+          },
+          {
+            icon: Store,
+            iconClass: 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400',
+            title: 'شاشة كاشير فائقة السرعة',
+            desc: 'مسح فوري لباركود العميل وإصدار الفواتير وصرف الخصومات والجوائز بدون تعطيل طابور الدفع.',
+          },
+          {
+            icon: Clock,
+            iconClass: 'bg-purple-500/10 border-purple-500/30 text-purple-400',
+            title: 'استعادة الزبائن المنقطعين',
+            desc: 'تنبيهات تلقائية للعملاء الذين لم يزوروك منذ شهر وأدوات ذكية لإعادتهم إلى متجرك بمبيعات متجددة.',
+          },
+        ];
 
   return (
     <div className="max-w-3xl mx-auto py-8 sm:py-16 px-4 space-y-12 animate-fade-in" dir="rtl">
@@ -118,7 +235,11 @@ export const PartnerPublicLanding: React.FC<PartnerPublicLandingProps> = ({ slug
         </h1>
 
         <p className="text-sm sm:text-base text-slate-300 max-w-xl mx-auto leading-relaxed">
-          نظام ولاء متكامل، بطاقات ولاء ذكية بدون تطبيقات معقدة، شاشة كاشير سريعة، واستعادة تلقائية للعملاء المنقطعين لزيادة عوائد متجرك.
+          {effectivePartnerMode === 'loyalty'
+            ? 'نظام ولاء متكامل وبطاقات رقمية في Apple و Google Wallet مع أختام ونقاط واستعادة تلقائية للعملاء المنقطعين لمضاعفة عوائد متجرك.'
+            : effectivePartnerMode === 'pos'
+            ? 'كاشير سحابي فائق السرعة يعمل بدون إنترنت، فواتير إلكترونية معتمدة ZATCA، وإدارة فروع ومطبخ متكاملة لمشروعك.'
+            : 'نظام ولاء متكامل، بطاقات ولاء ذكية بدون تطبيقات معقدة، شاشة كاشير سريعة، واستعادة تلقائية للعملاء المنقطعين لزيادة عوائد متجرك.'}
         </p>
 
         {/* Primary CTA Button */}
@@ -128,7 +249,7 @@ export const PartnerPublicLanding: React.FC<PartnerPublicLandingProps> = ({ slug
             className="w-full sm:w-auto px-8 py-4 rounded-2xl bg-gradient-to-r from-amber-500 to-amber-400 hover:from-amber-400 hover:to-amber-300 text-slate-950 font-black text-sm shadow-xl shadow-amber-500/25 transition transform hover:-translate-y-0.5 flex items-center justify-center gap-2"
           >
             <Sparkles className="w-4 h-4" />
-            <span>ابدأ تجربة متجرك الآن مجاناً</span>
+            <span>{trialCtaLabel}</span>
             <ArrowLeft className="w-4 h-4" />
           </a>
         </div>
@@ -136,45 +257,18 @@ export const PartnerPublicLanding: React.FC<PartnerPublicLandingProps> = ({ slug
 
       {/* 2. Platform Value Props Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <div className="bg-slate-900/80 border border-slate-800/80 rounded-3xl p-6 space-y-3">
-          <div className="w-10 h-10 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
-            <Gift className="w-5 h-5" />
-          </div>
-          <h3 className="text-base font-bold text-white">نظام ولاء ونقاط ذكي</h3>
-          <p className="text-xs text-slate-400 leading-relaxed">
-            مستويات عضوية (Tiers) ومكافآت تدفع العميل للعودة مراراً وتكرار الشراء بدلاً من حرق أرباحك بالخصومات.
-          </p>
-        </div>
-
-        <div className="bg-slate-900/80 border border-slate-800/80 rounded-3xl p-6 space-y-3">
-          <div className="w-10 h-10 rounded-2xl bg-sky-500/10 border border-sky-500/30 flex items-center justify-center text-sky-400">
-            <Smartphone className="w-5 h-5" />
-          </div>
-          <h3 className="text-base font-bold text-white">بطاقة عميل رقمية PWA فورية</h3>
-          <p className="text-xs text-slate-400 leading-relaxed">
-            عميلك يفتح بطاقة متجرك من المتصفح بدون تحميل تطبيقات ثقيلة، ويضيفها للشاشة الرئيسية بضغطة واحدة.
-          </p>
-        </div>
-
-        <div className="bg-slate-900/80 border border-slate-800/80 rounded-3xl p-6 space-y-3">
-          <div className="w-10 h-10 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-            <Store className="w-5 h-5" />
-          </div>
-          <h3 className="text-base font-bold text-white">شاشة كاشير فائقة السرعة</h3>
-          <p className="text-xs text-slate-400 leading-relaxed">
-            مسح فوري لباركود العميل وصرف الخصومات والجوائز في أجزاء من الثانية بدون تعطيل طابور الدفع.
-          </p>
-        </div>
-
-        <div className="bg-slate-900/80 border border-slate-800/80 rounded-3xl p-6 space-y-3">
-          <div className="w-10 h-10 rounded-2xl bg-purple-500/10 border border-purple-500/30 flex items-center justify-center text-purple-400">
-            <Clock className="w-5 h-5" />
-          </div>
-          <h3 className="text-base font-bold text-white">استعادة الزبائن المنقطعين</h3>
-          <p className="text-xs text-slate-400 leading-relaxed">
-            تنبيهات تلقائية للعملاء الذين لم يزوروك منذ شهر وأدوات ذكية لإعادتهم إلى متجرك بمبيعات متجددة.
-          </p>
-        </div>
+        {partnerCards.map((card, idx) => {
+          const IconComp = card.icon;
+          return (
+            <div key={idx} className="bg-slate-900/80 border border-slate-800/80 rounded-3xl p-6 space-y-3">
+              <div className={`w-10 h-10 rounded-2xl border flex items-center justify-center ${card.iconClass}`}>
+                <IconComp className="w-5 h-5" />
+              </div>
+              <h3 className="text-base font-bold text-white">{card.title}</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">{card.desc}</p>
+            </div>
+          );
+        })}
       </div>
 
       {/* 3. Bottom Trust Guarantee & Direct CTA */}

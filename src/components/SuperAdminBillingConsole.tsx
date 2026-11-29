@@ -69,6 +69,7 @@ import {
 import { LoyaltyService } from '../lib/supabase';
 import { LoyaltyEvents, LoyaltyEventPayload } from '../lib/events';
 import { ManualSubscriptionModal } from './ManualSubscriptionModal';
+import { getActiveTenantConfig, resolveEffectiveLandingMode } from '../config/tenant';
 
 interface SuperAdminBillingConsoleProps {
   isDark?: boolean;
@@ -213,23 +214,32 @@ export const SuperAdminBillingConsole: React.FC<SuperAdminBillingConsoleProps> =
   const [calcRate, setCalcRate] = useState<number>(0.20);
 
   // 💳 Platform Subscription Omnichannel Payment Gateways Config State
-  const [platformPaymentConfig, setPlatformPaymentConfig] = useState<PlatformPaymentConfig>({
-    enabled: true,
-    provider: 'sandbox',
-    mode: 'sandbox',
-    public_key: '',
-    secret_key: '',
-    allow_cash: true,
-    allow_bank_transfer: true,
-    bank_details: {
-      bank_name: 'مصرف الراجحي (Al Rajhi Bank)',
-      account_name: 'مؤسسة رادار الرقمية لتقنية المعلومات',
-      iban: '',
-    },
+  const [platformPaymentConfig, setPlatformPaymentConfig] = useState<PlatformPaymentConfig>(() => {
+    const tCfg = getActiveTenantConfig();
+    return {
+      enabled: true,
+      provider: 'sandbox',
+      mode: 'sandbox',
+      public_key: '',
+      secret_key: '',
+      allow_cash: true,
+      allow_bank_transfer: true,
+      bank_details: {
+        bank_name: 'مصرف الراجحي',
+        account_name: tCfg.brandName,
+        iban: '',
+      },
+      subscription_payment_mode: 'online',
+      subscription_whatsapp: tCfg.supportWhatsapp || '966500000000',
+      show_plans_on_landing: true,
+      show_plans_in_store_admin: true,
+      default_trial_days: 7,
+    };
   });
   const [isSavingPaymentConfig, setIsSavingPaymentConfig] = useState(false);
   const [showSecretKey, setShowSecretKey] = useState(false);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [copiedCampaignFocus, setCopiedCampaignFocus] = useState<string | null>(null);
 
   // 💵 Manual Subscription Activation Modal State
   const [isManualSubModalOpen, setIsManualSubModalOpen] = useState(false);
@@ -249,9 +259,9 @@ export const SuperAdminBillingConsole: React.FC<SuperAdminBillingConsoleProps> =
         if (payCfg) setPlatformPaymentConfig(payCfg);
       }).catch((e) => console.warn('[SuperAdminBillingConsole] Platform payment config fetch error:', e));
 
-      // Fetch plans immediately and independently so they appear on frame 0
-      LoyaltyService.getAllSubscriptionPlans().then((freshPlans) => {
-        if (freshPlans && freshPlans.length > 0) setPlans(freshPlans);
+      // Fetch ALL plans (including hidden/inactive) so owner can hide/show them freely
+      LoyaltyService.getAllSubscriptionPlans({ includeInactive: true }).then((freshPlans) => {
+        if (Array.isArray(freshPlans)) setPlans(freshPlans);
       }).catch((e) => console.warn('Plans fetch error:', e));
 
       const [ledgerRes, creditNotesRes, payoutsRes, storesRes, partnersRes, invoicesRes, summariesRes] = await Promise.allSettled([
@@ -366,7 +376,7 @@ export const SuperAdminBillingConsole: React.FC<SuperAdminBillingConsoleProps> =
     setPlanFeaturesText(
       'كاشير سحابي سريع (POS) متوافق 100% مع هيئة الزكاة\nفواتير ضريبية مبسطة مع رمز الاستجابة السريع QR\nالعمل عند انقطاع الإنترنت (Offline Mode)\nإغلاق الورديات وتقفيل الصندوق واليوميات\nإدارة المنيو والتصنيفات والمنتجات غير المحدودة'
     );
-    setPlanTrialDays(14);
+    setPlanTrialDays(platformPaymentConfig.default_trial_days ?? 7);
     setIsPlanModalOpen(true);
   };
 
@@ -383,14 +393,14 @@ export const SuperAdminBillingConsole: React.FC<SuperAdminBillingConsoleProps> =
     setPlanDescription(plan.description || '');
     const feats = plan.features_list && plan.features_list.length > 0 ? plan.features_list : (plan.features || []);
     setPlanFeaturesText(feats.join('\n'));
-    setPlanTrialDays(plan.trial_days ?? 14);
+    setPlanTrialDays(plan.trial_days ?? (platformPaymentConfig.default_trial_days ?? 7));
     setIsPlanModalOpen(true);
   };
 
   const fetchBillingPlans = async () => {
     try {
-      const freshPlans = await LoyaltyService.getAllSubscriptionPlans();
-      if (freshPlans && freshPlans.length > 0) {
+      const freshPlans = await LoyaltyService.getAllSubscriptionPlans({ includeInactive: true });
+      if (Array.isArray(freshPlans)) {
         setPlans(freshPlans);
         return freshPlans;
       }
@@ -482,12 +492,37 @@ export const SuperAdminBillingConsole: React.FC<SuperAdminBillingConsoleProps> =
   const handleToggleActivePlan = async (plan: BillingPlan) => {
     if (!plan.id) return;
     try {
-      const newStatus = await LoyaltyService.toggleSubscriptionPlanActive(plan.id);
+      const newStatus = await LoyaltyService.toggleSubscriptionPlanActive(plan.id, plan.active !== false);
       setPlans(plans.map((p) => (p.id === plan.id ? { ...p, active: newStatus } : p)));
-      setActionSuccess(newStatus ? `تم تنشيط الخطة "${plan.name}" ✅` : `تم إيقاف الخطة "${plan.name}" ⏸️`);
+      setActionSuccess(newStatus ? `تم إظهار وتنشيط الباقة "${plan.name}" ✅` : `تم إخفاء الباقة "${plan.name}" عن العملاء 👁️‍🗨️`);
       setTimeout(() => setActionSuccess(null), 3000);
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
+      setActionError(err?.message || 'تعذر تحديث حالة الباقة');
+      setTimeout(() => setActionError(null), 4000);
+    }
+  };
+
+  const handleQuickSaveVisibility = async (patch: Partial<PlatformPaymentConfig>) => {
+    const nextCfg: PlatformPaymentConfig = { ...platformPaymentConfig, ...patch };
+    setPlatformPaymentConfig(nextCfg);
+    setIsSavingPaymentConfig(true);
+    try {
+      const res = await LoyaltyService.updatePlatformPaymentConfig(nextCfg);
+      if (res.success && res.config) {
+        setPlatformPaymentConfig(res.config);
+        setActionSuccess('تم حفظ إعدادات ظهور الباقات وطريقة الدفع فوراً ✅');
+      } else {
+        setActionError(res.error || 'تعذر حفظ الإعدادات');
+      }
+    } catch (err: any) {
+      setActionError(err?.message || 'تعذر حفظ الإعدادات');
+    } finally {
+      setIsSavingPaymentConfig(false);
+      setTimeout(() => {
+        setActionSuccess(null);
+        setActionError(null);
+      }, 3000);
     }
   };
 
@@ -1899,14 +1934,23 @@ export const SuperAdminBillingConsole: React.FC<SuperAdminBillingConsoleProps> =
           {/* Header Bar */}
           <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-6 sm:p-8 backdrop-blur-xl shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-6">
             <div>
-              <div className="flex items-center gap-2.5">
+              <div className="flex items-center gap-2.5 flex-wrap">
                 <h3 className="text-lg sm:text-xl font-black text-white">إدارة باقات وخطط الاشتراك</h3>
                 <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/30">
-                  {plans.length} خطط معتمدة
+                  {plans.filter((p) => p.active !== false).length} ظاهرة / {plans.length} إجمالي
+                </span>
+                <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
+                  platformPaymentConfig.subscription_payment_mode === 'whatsapp_transfer'
+                    ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                    : 'bg-sky-500/10 text-sky-300 border-sky-500/30'
+                }`}>
+                  {platformPaymentConfig.subscription_payment_mode === 'whatsapp_transfer'
+                    ? '💬 الدفع: تحويل بنكي عبر الواتساب'
+                    : '💳 الدفع: أونلاين مباشر'}
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-1">
-                تحديد الأسعار والمدد والمميزات لتظهر ديناميكياً في لوحة كل تاجر.
+                تحكم كامل بإخفاء أو إظهار الباقات في صفحة الهبوط ولوحة التاجر، وتعديل الأسعار والمميزات لـ {getActiveTenantConfig().brandName}.
               </p>
             </div>
 
@@ -1918,6 +1962,247 @@ export const SuperAdminBillingConsole: React.FC<SuperAdminBillingConsoleProps> =
               <span>إضافة خطة جديدة ➕</span>
             </button>
           </div>
+
+          {/* 👁️ Quick Section Visibility & Payment Mode Controls */}
+          <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-5 shadow-xl grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="p-4 rounded-2xl bg-slate-950/80 border border-slate-800 flex items-center justify-between gap-3">
+              <div>
+                <h5 className="text-xs font-black text-white">ظهور الباقات في صفحة الهبوط</h5>
+                <p className="text-[11px] text-slate-400 mt-0.5">إظهار أو إخفاء قسم الأسعار للزوار الجدد</p>
+              </div>
+              <button
+                type="button"
+                disabled={isSavingPaymentConfig}
+                onClick={() => handleQuickSaveVisibility({ show_plans_on_landing: platformPaymentConfig.show_plans_on_landing === false })}
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ${
+                  platformPaymentConfig.show_plans_on_landing !== false ? 'bg-emerald-500' : 'bg-slate-700'
+                }`}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition duration-200 ${
+                    platformPaymentConfig.show_plans_on_landing !== false ? 'translate-x-0' : '-translate-x-5'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-slate-950/80 border border-slate-800 flex items-center justify-between gap-3">
+              <div>
+                <h5 className="text-xs font-black text-white">ظهور الباقات في لوحة التاجر</h5>
+                <p className="text-[11px] text-slate-400 mt-0.5">إظهار أو إخفاء الباقات داخل بوابة التاجر</p>
+              </div>
+              <button
+                type="button"
+                disabled={isSavingPaymentConfig}
+                onClick={() => handleQuickSaveVisibility({ show_plans_in_store_admin: platformPaymentConfig.show_plans_in_store_admin === false })}
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ${
+                  platformPaymentConfig.show_plans_in_store_admin !== false ? 'bg-emerald-500' : 'bg-slate-700'
+                }`}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition duration-200 ${
+                    platformPaymentConfig.show_plans_in_store_admin !== false ? 'translate-x-0' : '-translate-x-5'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-slate-950/80 border border-slate-800 flex items-center justify-between gap-3">
+              <div>
+                <h5 className="text-xs font-black text-white">مسار دفع الاشتراكات</h5>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  {platformPaymentConfig.subscription_payment_mode === 'whatsapp_transfer'
+                    ? 'تحويل بنكي عبر الواتساب وتفعيل يدوي'
+                    : 'دفع إلكتروني مباشر (أونلاين)'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('gateways')}
+                className="px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-[11px] font-black transition shrink-0"
+              >
+                تغيير المسار ⚙️
+              </button>
+            </div>
+          </div>
+
+          {/* 🚀 Adaptive Landing Showcase & Phased Rollout Control Card */}
+          {(() => {
+            const tenantCfg = getActiveTenantConfig();
+            const resolved = resolveEffectiveLandingMode({
+              operatingMode: platformPaymentConfig.tenant_operating_mode || tenantCfg.operatingMode,
+              allowedModules: platformPaymentConfig.tenant_allowed_modules || tenantCfg.allowedModules,
+              showcaseMode: platformPaymentConfig.landing_showcase_mode || 'auto',
+            });
+            const hasFullLicense = resolved.canLoyalty && resolved.canPos;
+            const tenantPrefix =
+              typeof window !== 'undefined' && /^\/t\/[^/]+/i.test(window.location.pathname)
+                ? window.location.pathname.match(/^\/t\/[^/]+/i)?.[0] || ''
+                : '';
+            const origin = typeof window !== 'undefined' ? window.location.origin : '';
+            const copyCampaignLink = (focusKey: 'all' | 'loyalty' | 'pos') => {
+              const url =
+                focusKey === 'all'
+                  ? `${origin}${tenantPrefix}/join`
+                  : `${origin}${tenantPrefix}/join?focus=${focusKey}`;
+              navigator.clipboard?.writeText(url).catch(() => {});
+              setCopiedCampaignFocus(focusKey);
+              setTimeout(() => setCopiedCampaignFocus(null), 2000);
+            };
+
+            return (
+              <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-5 sm:p-6 shadow-xl space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-800">
+                  <div>
+                    <h4 className="text-sm font-black text-white flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 text-amber-400" />
+                      <span>إعدادات صفحة الهبوط والإطلاق المرحلي 🚀</span>
+                    </h4>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      حدّد ما يراه التجار في صفحة الهبوط وصفحات الشركاء بما يتناسب مع رخصة الوكالة ومرحلة البيع الحالية.
+                    </p>
+                  </div>
+                  <span className="px-3 py-1 rounded-full bg-slate-950 border border-slate-700 text-[11px] font-bold text-amber-300 self-start sm:self-auto">
+                    سقف الرخصة السيادية:{' '}
+                    {!resolved.canPos
+                      ? '🎁 ولاء فقط'
+                      : !resolved.canLoyalty
+                      ? '🧾 كاشير فقط'
+                      : '👑 منظومة شاملة'}
+                  </span>
+                </div>
+
+                {/* 3 Showcase Modes */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  {[
+                    {
+                      id: 'full' as const,
+                      title: 'عرض المنظومة الشاملة 👑',
+                      desc: 'يُظهر الكاشير والحجوزات ومحفظة الولاء والمناديب معاً.',
+                      allowed: hasFullLicense,
+                    },
+                    {
+                      id: 'loyalty' as const,
+                      title: 'المرحلة 1: الولاء فقط 🎁',
+                      desc: 'يُبرز بطاقات Apple & Google Wallet والأختام ورادار الواتساب فقط.',
+                      allowed: resolved.canLoyalty,
+                    },
+                    {
+                      id: 'pos' as const,
+                      title: 'المرحلة 1: الكاشير فقط 🧾',
+                      desc: 'يُبرز الكاشير الأوفلاين والفاتورة الإلكترونية والمطبخ فقط.',
+                      allowed: resolved.canPos,
+                    },
+                  ].map((modeOpt) => {
+                    const active = resolved.effectiveMode === modeOpt.id;
+                    const disabled = !modeOpt.allowed || isSavingPaymentConfig;
+                    return (
+                      <button
+                        key={modeOpt.id}
+                        type="button"
+                        disabled={disabled}
+                        onClick={() =>
+                          handleQuickSaveVisibility({
+                            landing_showcase_mode: modeOpt.id,
+                            ...(modeOpt.id === 'full' ? { show_upcoming_phase_teaser: false } : {}),
+                          })
+                        }
+                        className={`p-4 rounded-2xl border text-right transition flex flex-col justify-between gap-2 ${
+                          active
+                            ? 'bg-amber-500/15 border-amber-400 text-white shadow-lg shadow-amber-500/10'
+                            : !modeOpt.allowed
+                            ? 'bg-slate-950/40 border-slate-800/60 text-slate-500 opacity-55 cursor-not-allowed'
+                            : 'bg-slate-950/80 border-slate-800 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-black">{modeOpt.title}</span>
+                          {active ? (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-black">
+                              النشط ✓
+                            </span>
+                          ) : !modeOpt.allowed ? (
+                            <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 text-[10px] font-bold flex items-center gap-1">
+                              <Lock className="w-2.5 h-2.5" />
+                              مقفل بالرخصة
+                            </span>
+                          ) : null}
+                        </div>
+                        <p className="text-[11px] text-slate-400 leading-relaxed">{modeOpt.desc}</p>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Optional Phase 2 Teaser Toggle (Full License + Phased Rollout) */}
+                {hasFullLicense && resolved.effectiveMode !== 'full' && (
+                  <div className="p-4 rounded-2xl bg-slate-950/80 border border-slate-800 flex items-center justify-between gap-3">
+                    <div>
+                      <h5 className="text-xs font-black text-white">
+                        إظهار شريط «قريباً — المرحلة الثانية» أسفل صفحة الهبوط
+                      </h5>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        يطمئن التاجر بأن النظام التكميلي ({resolved.effectiveMode === 'loyalty' ? 'الكاشير والفاتورة' : 'محفظة الولاء الرقمية'}) سيُفعّل له لاحقاً بنفس الحساب دون نقل بيانات.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isSavingPaymentConfig}
+                      onClick={() =>
+                        handleQuickSaveVisibility({
+                          show_upcoming_phase_teaser: !platformPaymentConfig.show_upcoming_phase_teaser,
+                        })
+                      }
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ${
+                        platformPaymentConfig.show_upcoming_phase_teaser ? 'bg-emerald-500' : 'bg-slate-700'
+                      }`}
+                    >
+                      <span
+                        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition duration-200 ${
+                          platformPaymentConfig.show_upcoming_phase_teaser ? 'translate-x-0' : '-translate-x-5'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                )}
+
+                {/* Campaign Smart Focus Links for Full-Licensed Agencies */}
+                {hasFullLicense && (
+                  <div className="p-4 rounded-2xl bg-slate-950/70 border border-slate-800/90 space-y-2.5">
+                    <div className="text-xs font-black text-slate-200">
+                      🎯 روابط الحملات الإعلانية المخصّصة (تفتح تلقائياً بالتركيز المطلوب):
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {[
+                        { key: 'all' as const, label: 'الرابط العام للوكالة', suffix: '/join' },
+                        { key: 'loyalty' as const, label: 'رابط حملة الولاء فقط', suffix: '/join?focus=loyalty' },
+                        { key: 'pos' as const, label: 'رابط حملة الكاشير فقط', suffix: '/join?focus=pos' },
+                      ].map((lnk) => (
+                        <button
+                          key={lnk.key}
+                          type="button"
+                          onClick={() => copyCampaignLink(lnk.key)}
+                          className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 hover:border-amber-500/40 text-right flex items-center justify-between gap-2 transition"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-bold text-white truncate">{lnk.label}</div>
+                            <div className="text-[10px] font-mono text-amber-400/90 truncate" dir="ltr">
+                              {lnk.suffix}
+                            </div>
+                          </div>
+                          {copiedCampaignFocus === lnk.key ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Plans Grid */}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -1948,7 +2233,7 @@ export const SuperAdminBillingConsole: React.FC<SuperAdminBillingConsoleProps> =
                       }`}
                     >
                       <span className={`w-1.5 h-1.5 rounded-full ${plan.active !== false ? 'bg-emerald-400' : 'bg-slate-500'}`}></span>
-                      <span>{plan.active !== false ? 'نشطة' : 'متوقفة'}</span>
+                      <span>{plan.active !== false ? 'ظاهرة للعملاء' : 'مخفية عن العملاء'}</span>
                     </span>
                   </div>
 
@@ -2014,7 +2299,7 @@ export const SuperAdminBillingConsole: React.FC<SuperAdminBillingConsoleProps> =
                     }`}
                   >
                     <Power className="w-3.5 h-3.5" />
-                    <span>{plan.active !== false ? 'إيقاف الخطة' : 'تفعيل الخطة'}</span>
+                    <span>{plan.active !== false ? 'إخفاء الباقة' : 'إظهار الباقة'}</span>
                   </button>
 
                   <button
@@ -2053,7 +2338,7 @@ export const SuperAdminBillingConsole: React.FC<SuperAdminBillingConsoleProps> =
               <div>
                 <div className="flex items-center gap-2 flex-wrap">
                   <h4 className="text-base sm:text-lg font-black text-white">
-                    بوابات الدفع الإلكتروني وتحصيل اشتراكات رادار
+                    بوابات الدفع الإلكتروني وتحصيل اشتراكات {getActiveTenantConfig().brandName}
                   </h4>
                   <span className={`text-xs font-bold px-3 py-0.5 rounded-full border ${
                     platformPaymentConfig.enabled
@@ -2088,6 +2373,132 @@ export const SuperAdminBillingConsole: React.FC<SuperAdminBillingConsoleProps> =
           </div>
 
           <form onSubmit={handleSavePlatformPaymentConfig} className="space-y-6">
+            {/* 0. Exclusive Owner Control: Subscription Payment Mode & Trial Policy */}
+            <div className="bg-slate-900 border-2 border-amber-500/30 rounded-3xl p-5 sm:p-6 shadow-xl space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
+                <div>
+                  <h5 className="text-sm font-black text-white flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-amber-400" />
+                    <span>اختيار طريقة اشتراك ودفع الباقات (خاص بلوحة المالك)</span>
+                  </h5>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    حدد آلية الاشتراك الظاهرة للزوار في صفحة الهبوط وللتجار داخل لوحتهم عند الضغط على أي باقة.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <button
+                  type="button"
+                  onClick={() => setPlatformPaymentConfig({ ...platformPaymentConfig, subscription_payment_mode: 'online' })}
+                  className={`p-5 rounded-2xl border-2 text-right transition-all space-y-2 ${
+                    (platformPaymentConfig.subscription_payment_mode || 'online') === 'online'
+                      ? 'bg-emerald-500/10 border-emerald-500 shadow-lg ring-1 ring-emerald-500/30'
+                      : 'bg-slate-950/70 border-slate-800 hover:border-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-black text-white flex items-center gap-2">
+                      <span>💳</span>
+                      <span>الدفع الإلكتروني المباشر (أونلاين)</span>
+                    </span>
+                    {(platformPaymentConfig.subscription_payment_mode || 'online') === 'online' && (
+                      <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    يسجل التاجر ويدفع أونلاين عبر بوابة الدفع المعتمدة، وتتفعل الباقة وتُحسب عمولة الشريك تلقائياً.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setPlatformPaymentConfig({ ...platformPaymentConfig, subscription_payment_mode: 'whatsapp_transfer' })}
+                  className={`p-5 rounded-2xl border-2 text-right transition-all space-y-2 ${
+                    platformPaymentConfig.subscription_payment_mode === 'whatsapp_transfer'
+                      ? 'bg-amber-500/10 border-amber-500 shadow-lg ring-1 ring-amber-500/30'
+                      : 'bg-slate-950/70 border-slate-800 hover:border-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-black text-white flex items-center gap-2">
+                      <span>💬🏦</span>
+                      <span>التحويل البنكي والتواصل عبر الواتساب</span>
+                    </span>
+                    {platformPaymentConfig.subscription_payment_mode === 'whatsapp_transfer' && (
+                      <CheckCircle2 className="w-5 h-5 text-amber-400 shrink-0" />
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    عند ضغط التاجر أو الزائر على زر الاشتراك يُحوّل مباشرة إلى واتساب {getActiveTenantConfig().brandName} بالباقة المطلوبة وكود الشريك، وتفعّله أنت يدوياً من لوحة المالك.
+                  </p>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
+                <div>
+                  <label className="text-xs text-slate-300 font-bold block mb-1.5">
+                    رقم واتساب استقبال طلبات الاشتراك والتحويل:
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    placeholder={getActiveTenantConfig().supportWhatsapp || '966500000000'}
+                    value={platformPaymentConfig.subscription_whatsapp || ''}
+                    onChange={(e) => setPlatformPaymentConfig({ ...platformPaymentConfig, subscription_whatsapp: e.target.value.replace(/[^0-9+]/g, '') })}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-xs text-emerald-400 font-mono outline-none focus:border-emerald-500 text-right"
+                  />
+                  <span className="text-[10px] text-slate-500 mt-1 block">
+                    صيغة دولية بدون أصفار بادئة (مثال: 9665XXXXXXXX). يُترك فارغاً لاستخدام رقم دعم الوكيل الافتراضي.
+                  </span>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="text-xs text-slate-300 font-bold">
+                      المدة المجانية الافتراضية للمتاجر الجديدة (0 إلى 30 يوماً):
+                    </label>
+                    <span className="text-xs font-mono font-black text-amber-400">
+                      {platformPaymentConfig.default_trial_days ?? 7} يوم
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={0}
+                      max={30}
+                      value={platformPaymentConfig.default_trial_days ?? 7}
+                      onChange={(e) => {
+                        const raw = e.target.value === '' ? 0 : Number(e.target.value);
+                        const clamped = Math.min(30, Math.max(0, Math.round(raw)));
+                        setPlatformPaymentConfig({ ...platformPaymentConfig, default_trial_days: clamped });
+                      }}
+                      className="w-24 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-amber-400 font-mono font-bold text-center outline-none focus:border-amber-500"
+                    />
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {[0, 7, 14, 30].map((d) => (
+                        <button
+                          key={d}
+                          type="button"
+                          onClick={() => setPlatformPaymentConfig({ ...platformPaymentConfig, default_trial_days: d })}
+                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition ${
+                            (platformPaymentConfig.default_trial_days ?? 7) === d
+                              ? 'bg-amber-500 text-slate-950 border-amber-400'
+                              : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white'
+                          }`}
+                        >
+                          {d === 0 ? 'بدون (0)' : `${d} يوم`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <span className="text-[10px] text-slate-500 mt-1 block">
+                    الافتراضي المعتمد 7 أيام، ويمكنك تعديله يدوياً لكل متجر وقت التأسيس من 0 إلى 30 يوماً.
+                  </span>
+                </div>
+              </div>
+            </div>
+
             {/* 1. Master Online Collection Toggle */}
             <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 sm:p-6 shadow-xl flex items-center justify-between gap-4">
               <div className="flex items-center space-x-3.5 rtl:space-x-reverse">
@@ -2231,7 +2642,7 @@ export const SuperAdminBillingConsole: React.FC<SuperAdminBillingConsoleProps> =
                   <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-xs flex items-center gap-3">
                     <CheckCircle2 className="w-5 h-5 text-amber-400 shrink-0" />
                     <span className="leading-relaxed">
-                      البيئة التجريبية (Sandbox) مدمجة في نظام رادار. يمكنك أنت والتجار تجربة سداد الاشتراكات باستخدام أي بطاقة اختبار مدى أو فيزا أو أبل باي بشكل وهمي فوراً دون الحاجة لإدخال مفاتيح API.
+                      البيئة التجريبية (Sandbox) مدمجة في نظام {getActiveTenantConfig().brandName}. يمكنك أنت والتجار تجربة سداد الاشتراكات باستخدام أي بطاقة اختبار مدى أو فيزا أو أبل باي بشكل وهمي فوراً دون الحاجة لإدخال مفاتيح API.
                     </span>
                   </div>
                 ) : (
@@ -2370,7 +2781,7 @@ export const SuperAdminBillingConsole: React.FC<SuperAdminBillingConsoleProps> =
                       </div>
                       <div>
                         <h6 className="text-xs font-black text-white">التحويل البنكي المباشر (Bank Wire)</h6>
-                        <span className="text-[10px] text-slate-400">تحويل لحساب مؤسسة رادار الرسمي</span>
+                        <span className="text-[10px] text-slate-400">تحويل لحساب {getActiveTenantConfig().brandName} الرسمي</span>
                       </div>
                     </div>
                     <button
@@ -2420,7 +2831,7 @@ export const SuperAdminBillingConsole: React.FC<SuperAdminBillingConsoleProps> =
                       <label className="text-[11px] text-slate-400 font-bold block mb-1">اسم صاحب الحساب:</label>
                       <input
                         type="text"
-                        placeholder="مثال: مؤسسة رادار الرقمية"
+                        placeholder={`مثال: ${getActiveTenantConfig().brandName}`}
                         value={platformPaymentConfig.bank_details?.account_name || ''}
                         onChange={(e) => setPlatformPaymentConfig({
                           ...platformPaymentConfig,
@@ -3065,13 +3476,21 @@ export const SuperAdminBillingConsole: React.FC<SuperAdminBillingConsoleProps> =
               </div>
 
               <div>
-                <label className="text-slate-400 font-bold block mb-1.5">أيام التجربة المجانية:</label>
+                <label className="text-slate-400 font-bold block mb-1.5">أيام التجربة المجانية (0 إلى 30 يوماً):</label>
                 <input
                   type="number"
                   min="0"
+                  max="30"
                   dir="ltr"
                   value={planTrialDays}
-                  onChange={(e) => setPlanTrialDays(e.target.value ? Number(e.target.value) : '')}
+                  onChange={(e) => {
+                    if (e.target.value === '') {
+                      setPlanTrialDays('');
+                      return;
+                    }
+                    const clamped = Math.min(30, Math.max(0, Number(e.target.value)));
+                    setPlanTrialDays(clamped);
+                  }}
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2 text-white font-mono outline-none focus:border-amber-500 text-right"
                 />
               </div>

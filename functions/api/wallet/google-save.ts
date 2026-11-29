@@ -1,6 +1,10 @@
 // ماكينة حفظ بطاقات Google Wallet الرسمية (Cloudflare Pages Function)
 // المسار: POST /api/wallet/google-save
 // تستقبل: { store_id: string, customer_id?: string, payload?: any }
+import {
+  buildStampStripPublicUrl,
+  ensureReadablePassColors,
+} from '../../../src/lib/walletStampStripPng';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -65,9 +69,9 @@ function getSecureLogoUrl(url?: string | null): string {
           ? `https://sdeemalathr.com${trimmed}`
           : '';
   if (!httpsUrl) return fallback;
-  // Convert WebP store logos to PNG URL automatically for Google Wallet compatibility
-  if (lower.includes('.webp')) {
-    return `https://wsrv.nl/?url=${encodeURIComponent(httpsUrl)}&output=png&w=256&h=256`;
+  // Ensure PNG logo with safe contain framing so Google Wallet circle mask never clips edges
+  if (lower.includes('.webp') || !lower.includes('wsrv.nl')) {
+    return `https://wsrv.nl/?url=${encodeURIComponent(httpsUrl)}&output=png&w=256&h=256&fit=contain&cbg=ffffff`;
   }
   return httpsUrl;
 }
@@ -178,17 +182,37 @@ export async function onRequestPost(context: any): Promise<Response> {
     const privateKey = (platformData?.google_private_key || '').trim();
     const isGoogleEnabled = Boolean(platformData?.google_wallet_enabled);
 
-    const rawStoreName = store?.name || 'متجر رادار';
-    const storeName = cleanTextNoEmoji(rawStoreName) || 'متجر رادار';
-    const bgColor = walletConfig?.background_color || store?.primary_color || '#110E05';
+    const rawStoreName = store?.name || 'متجر الولاء';
+    const storeName = cleanTextNoEmoji(rawStoreName) || 'متجر الولاء';
+    const rawBgColor = walletConfig?.background_color || store?.primary_color || '#110E05';
+    const readable = ensureReadablePassColors(
+      rawBgColor,
+      walletConfig?.foreground_color,
+      walletConfig?.label_color || store?.secondary_color
+    );
+    const bgColor = readable.bgHex;
     const customerPhone = customer?.phone || 'VIP';
     const customerName = cleanTextNoEmoji(customer?.name || 'عميل مميز') || 'عميل مميز';
     const balance = Number(customer?.points_balance ?? customer?.wallet_balance ?? 0);
 
     const loyaltyMode = walletConfig?.loyalty_mode || 'points';
     const isStamps = loyaltyMode === 'stamps';
-    const stampsTarget = walletConfig?.stamps_target || 6;
+    const stampsTarget = Math.min(12, Math.max(2, Number(walletConfig?.stamps_target || 6)));
     const currentStamps = balance > 0 && balance % stampsTarget === 0 ? stampsTarget : (balance % stampsTarget);
+    const remainingStamps = Math.max(0, stampsTarget - currentStamps);
+    const rewardTitle = cleanTextNoEmoji(walletConfig?.stamps_reward_title || 'مكافأة خاصة') || 'مكافأة خاصة';
+
+    const heroStripUrl = isStamps
+      ? buildStampStripPublicUrl({
+          origin: 'https://sdeemalathr.com',
+          filled: currentStamps,
+          total: stampsTarget,
+          icon: walletConfig?.stamps_icon,
+          bgHex: readable.bgHex,
+          accentHex: readable.accentHex,
+          version: balance,
+        })
+      : null;
 
     const logoUrl = getSecureLogoUrl(store?.logo_url || store?.fulfillment_settings?.logo_url);
 
@@ -249,6 +273,7 @@ export async function onRequestPost(context: any): Promise<Response> {
             'https://sdeemalathr.com',
             'https://myradar.sarl',
             'https://sadim-alathir.pages.dev',
+            'https://radar.taeybsalah.workers.dev',
           ],
           payload: {
             loyaltyClasses: [
@@ -279,6 +304,37 @@ export async function onRequestPost(context: any): Promise<Response> {
                 accountId: customerPhone,
                 accountName: customerName,
                 loyaltyPoints: loyaltyPointsPayload,
+                ...(isStamps
+                  ? {
+                      secondaryLoyaltyPoints: {
+                        label: 'الهدية القادمة',
+                        balance: { string: rewardTitle },
+                      },
+                      heroImage: {
+                        sourceUri: { uri: heroStripUrl },
+                        contentDescription: {
+                          defaultValue: {
+                            language: 'ar',
+                            value: `شريط الأختام (${currentStamps} من ${stampsTarget})`,
+                          },
+                        },
+                      },
+                      textModulesData: [
+                        {
+                          id: 'stamps_remaining',
+                          header: 'المتبقي للهدية',
+                          body:
+                            remainingStamps === 0
+                              ? 'هديتك جاهزة للاستلام الان!'
+                              : remainingStamps === 1
+                              ? 'ختم واحد فقط وتستلم هديتك'
+                              : remainingStamps === 2
+                              ? 'ختمان فقط وتستلم هديتك'
+                              : `${remainingStamps} أختام للحصول على ${rewardTitle}`,
+                        },
+                      ],
+                    }
+                  : {}),
                 barcode: {
                   type: 'QR_CODE',
                   value: qrData,

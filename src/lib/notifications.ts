@@ -65,11 +65,19 @@ export interface SendNotificationOptions {
   tag?: string;
   soundType?: 'notification' | 'commission' | 'success' | 'redeem' | 'error' | 'pos_order_alert';
   requireInteraction?: boolean;
+  playSound?: boolean;
+}
+
+/**
+ * Checks whether the browser supports Notifications and hasn't decided permission yet.
+ */
+export function isNotificationPermissionPromptable(): boolean {
+  return typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default';
 }
 
 /**
  * Dispatches notification:
- * - Plays high-fidelity sound cue in-app.
+ * - Plays high-fidelity sound cue in-app (unless playSound === false).
  * - Shows OS / Lock-screen notification via ServiceWorker or Notification API.
  */
 export async function sendPortalNotification(options: SendNotificationOptions): Promise<void> {
@@ -82,17 +90,20 @@ export async function sendPortalNotification(options: SendNotificationOptions): 
     body,
     icon = defaultIcon,
     badge = defaultBadge,
-    url = window.location.href,
+    url = typeof window !== 'undefined' ? window.location.href : '/',
     tag = 'loyalty-alert',
     soundType = 'notification',
     requireInteraction = false,
+    playSound = true,
   } = options;
 
   // 1. Play Audio Cue
-  try {
-    playBeepSound(soundType);
-  } catch (e) {
-    // Ignore audio context autoplay restrictions
+  if (playSound) {
+    try {
+      playBeepSound(soundType);
+    } catch {
+      // Ignore audio context autoplay restrictions
+    }
   }
 
   // 2. Dispatch System / Lock-screen Push Notification if supported and permitted
@@ -487,4 +498,54 @@ export function subscribeToInboxUpdates(
     window.removeEventListener(INBOX_EVENT_NAME, handler);
     window.removeEventListener('storage', storageHandler);
   };
+}
+
+/**
+ * Merges cloud-persisted portal_notifications records into the scoped local inbox,
+ * deduplicating by id and preserving local read flags for shared broadcasts.
+ */
+export function mergeCloudNotificationsIntoInbox(
+  cloudItems: InboxNotification[],
+  scope?: NotificationScope | string
+): InboxNotification[] {
+  if (typeof window === 'undefined' || !Array.isArray(cloudItems)) {
+    return getInboxNotifications(scope);
+  }
+  const storageKey = getScopedStorageKey(scope);
+  const current = getInboxNotifications(scope);
+  const byId = new Map<string, InboxNotification>();
+
+  for (const localItem of current) {
+    if (localItem && localItem.id) {
+      byId.set(localItem.id, localItem);
+    }
+  }
+
+  for (const cloudItem of cloudItems) {
+    if (!cloudItem || !cloudItem.id) continue;
+    const existing = byId.get(cloudItem.id);
+    if (existing) {
+      byId.set(cloudItem.id, {
+        ...cloudItem,
+        read: Boolean(existing.read || cloudItem.read),
+      });
+    } else {
+      byId.set(cloudItem.id, cloudItem);
+    }
+  }
+
+  const merged = Array.from(byId.values())
+    .sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime())
+    .slice(0, 80);
+
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(merged));
+    window.dispatchEvent(
+      new CustomEvent(INBOX_EVENT_NAME, {
+        detail: { list: merged, key: storageKey, scope },
+      })
+    );
+  } catch {}
+
+  return merged;
 }

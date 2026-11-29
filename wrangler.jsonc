@@ -5,14 +5,28 @@
   "compatibility_date": "2026-09-30",
   "assets": {
     "directory": "./dist",
-    "not_found_handling": "single-page-application"
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": true
   },
   "observability": {
     "enabled": true
   },
+  "mtls_certificates": [
+    {
+      "binding": "APNS_CERT",
+      "certificate_id": "739b287b-cb05-4ffb-800d-fe02ab18f7a1"
+    }
+  ],
   "env": {
     "production": {
-      "name": "radar"
+      "name": "radar",
+      "mtls_certificates": [
+        {
+          "binding": "APNS_CERT",
+          "certificate_id": "739b287b-cb05-4ffb-800d-fe02ab18f7a1"
+        }
+      ]
     },
     "staging": {
       "name": "radar-staging"

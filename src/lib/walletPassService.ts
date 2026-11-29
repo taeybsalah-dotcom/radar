@@ -1,4 +1,4 @@
-import { Store, Customer, Tier, StoreBranch, StoreWalletPassConfig, ProximityDistanceResult, WalletDeviceRegistration, SpinWheelPrize } from '../types';
+import { Store, Customer, Tier, StoreBranch, StoreWalletPassConfig, ProximityDistanceResult, WalletDeviceRegistration, SpinWheelPrize, PassLoyaltyMode } from '../types';
 import { getSupabaseClient, LoyaltyService } from './supabase';
 import { uploadImageBlob } from './imageCompressor';
 import { LoyaltyEvents, CLIENT_INSTANCE_ID } from './events';
@@ -13,12 +13,32 @@ const DEFAULT_FALLBACK_BRANCHES: { name: string; lat: number; lng: number }[] = 
   { name: 'فرع بوليفارد سيتي', lat: 24.770853, lng: 46.602511 }, // Boulevard Riyadh
 ];
 
-export const DEFAULT_SPIN_WHEEL_PRIZES: SpinWheelPrize[] = [
-  { id: 'p1', label: 'خصم 15% على طلبك القادم', reward_type: 'discount_percent', reward_value: 15, probability_weight: 35, color: '#F59E0B' },
-  { id: 'p2', label: 'مشروب أو حلى مجاني 🍩', reward_type: 'free_item', reward_value: 'حلى مجاني', probability_weight: 20, color: '#10B981' },
-  { id: 'p3', label: '50 نقطة مكافأة إضافية ⭐', reward_type: 'points', reward_value: 50, probability_weight: 25, color: '#6366F1' },
-  { id: 'p4', label: 'حظ أوفر في زيارتك القادمة 🎯', reward_type: 'no_luck', reward_value: 0, probability_weight: 20, color: '#64748B' },
-];
+export function getDefaultSpinWheelPrizes(loyaltyMode?: PassLoyaltyMode): SpinWheelPrize[] {
+  if (loyaltyMode === 'stamps') {
+    return [
+      { id: 'p1', label: 'خصم 15% على زيارتك القادمة 🏷️', reward_type: 'discount_percent', reward_value: 15, probability_weight: 35, color: '#F59E0B' },
+      { id: 'p2', label: 'هدية مجانية من المتجر 🎁', reward_type: 'free_item', reward_value: 'هدية مجانية', probability_weight: 20, color: '#10B981' },
+      { id: 'p3', label: 'ختم إضافي مجاني 💮', reward_type: 'stamps' as any, reward_value: 1, probability_weight: 25, color: '#6366F1' },
+      { id: 'p4', label: 'حظ أوفر في زيارتك القادمة 🎯', reward_type: 'no_luck', reward_value: 0, probability_weight: 20, color: '#64748B' },
+    ];
+  }
+  if (loyaltyMode === 'cashback') {
+    return [
+      { id: 'p1', label: 'خصم 15% على طلبك القادم 🏷️', reward_type: 'discount_percent', reward_value: 15, probability_weight: 35, color: '#F59E0B' },
+      { id: 'p2', label: 'هدية مجانية من المتجر 🎁', reward_type: 'free_item', reward_value: 'هدية مجانية', probability_weight: 20, color: '#10B981' },
+      { id: 'p3', label: '10 ر.س كاش باك إضافي 💰', reward_type: 'points', reward_value: 10, probability_weight: 25, color: '#6366F1' },
+      { id: 'p4', label: 'حظ أوفر في زيارتك القادمة 🎯', reward_type: 'no_luck', reward_value: 0, probability_weight: 20, color: '#64748B' },
+    ];
+  }
+  return [
+    { id: 'p1', label: 'خصم 15% على طلبك القادم 🏷️', reward_type: 'discount_percent', reward_value: 15, probability_weight: 35, color: '#F59E0B' },
+    { id: 'p2', label: 'هدية مجانية من المتجر 🎁', reward_type: 'free_item', reward_value: 'هدية مجانية', probability_weight: 20, color: '#10B981' },
+    { id: 'p3', label: '50 نقطة مكافأة إضافية ⭐', reward_type: 'points', reward_value: 50, probability_weight: 25, color: '#6366F1' },
+    { id: 'p4', label: 'حظ أوفر في زيارتك القادمة 🎯', reward_type: 'no_luck', reward_value: 0, probability_weight: 20, color: '#64748B' },
+  ];
+}
+
+export const DEFAULT_SPIN_WHEEL_PRIZES: SpinWheelPrize[] = getDefaultSpinWheelPrizes('points');
 
 /**
  * تحويل شعار المتجر إلى صيغة PNG نقية لضمان قبولها في Apple PassKit
@@ -85,34 +105,75 @@ export class WalletPassService {
     const masterApplePassId = platformWallet.apple_pass_type_id || `pass.com.sdeemalathr.loyalty`;
     const masterGoogleIssuerId = platformWallet.google_issuer_id || `sdeem_${store.slug || store.id}`;
 
+    const normalizeConfig = (src: any): StoreWalletPassConfig => {
+      const resolvedMode: PassLoyaltyMode = src.loyalty_mode || (isCafe ? 'stamps' : 'points');
+      const rawPrizes = Array.isArray(src.spin_wheel_prizes) && src.spin_wheel_prizes.length >= 2
+        ? src.spin_wheel_prizes.map((p: any) => {
+            if (
+              resolvedMode === 'stamps' &&
+              p?.id === 'p3' &&
+              p?.reward_type === 'points' &&
+              /50\s*نقطة/i.test(String(p?.label || ''))
+            ) {
+              return { ...p, label: 'ختم إضافي مجاني 💮', reward_type: 'stamps' as any, reward_value: 1 };
+            }
+            return p;
+          })
+        : getDefaultSpinWheelPrizes(resolvedMode);
+
+      return {
+      enabled: src.enabled ?? true,
+      loyalty_mode: resolvedMode,
+      stamps_target: src.stamps_target || 6,
+      stamps_reward_title: src.stamps_reward_title || 'قهوة مجانية من اختيارك ☕',
+      stamps_reward_privilege_id: src.stamps_reward_privilege_id || undefined,
+      stamps_completion_mode: src.stamps_completion_mode || 'coupon',
+      stamps_icon: src.stamps_icon || '☕',
+      max_stamps_per_24h: Math.max(0, Number(src.max_stamps_per_24h || 0)),
+      block_staff_self_stamping: src.block_staff_self_stamping !== false,
+      enable_spin_wheel: Boolean(src.enable_spin_wheel),
+      spin_wheel_prizes: rawPrizes,
+      spin_wheel_trigger_min_spend: src.spin_wheel_trigger_min_spend || 0,
+      spin_wheel_trigger_stamps: src.spin_wheel_trigger_stamps || undefined,
+      game_event_name: src.game_event_name || undefined,
+      enable_scratch_card: Boolean(src.enable_scratch_card),
+      scratch_card_reward_title: src.scratch_card_reward_title || 'قسيمة خصم 20% بمناسبة يوم التأسيس 🇸🇦',
+      scratch_card_privilege_id: src.scratch_card_privilege_id || undefined,
+      scratch_card_trigger_min_spend: src.scratch_card_trigger_min_spend || undefined,
+      scratch_card_trigger_stamps: src.scratch_card_trigger_stamps || undefined,
+      enable_streaks: Boolean(src.enable_streaks),
+      streak_target_days: src.streak_target_days || 3,
+      streak_reward_title: src.streak_reward_title || 'مشروب مجاني لإكمال السلسلة 🔥',
+      background_color: src.background_color || bg,
+      foreground_color: src.foreground_color || '#FFFFFF',
+      label_color: src.label_color || defaultColor,
+      lockscreen_message_template: src.lockscreen_message_template || 'أهلاً بك بالقرب من {store}! لديك {points} نقطة ومكافآت بانتظارك ☕🎁',
+      proximity_radius_meters: src.proximity_radius_meters || 300,
+      apple_pass_type_id: src.apple_pass_type_id || masterApplePassId,
+      google_issuer_id: src.google_issuer_id || masterGoogleIssuerId,
+      // 🤝 Customer-to-Customer Referral Stamps ("عميل من طرفي")
+      enable_customer_referrals: Boolean(src.enable_customer_referrals),
+      stamps_earn_source: src.stamps_earn_source || 'both',
+      referral_referrer_reward_amount:
+        src.referral_referrer_reward_amount !== undefined
+          ? Math.max(1, Number(src.referral_referrer_reward_amount) || 1)
+          : undefined,
+      referral_friend_gift_enabled: Boolean(src.referral_friend_gift_enabled),
+      referral_friend_gift_title: src.referral_friend_gift_title || undefined,
+      referral_share_message: src.referral_share_message || undefined,
+      // 🛡️ Digital Warranty Passes ("بطاقات الضمان الرقمية")
+      enable_warranty_cards: Boolean(src.enable_warranty_cards),
+      warranty_item_label: src.warranty_item_label || undefined,
+      warranty_default_terms: src.warranty_default_terms || undefined,
+      warranty_presets: Array.isArray(src.warranty_presets) ? src.warranty_presets : undefined,
+      updated_at: src.updated_at || undefined,
+    };
+    };
+
     // 1. Check embedded store fulfillment settings
     const embedded = (store as any)?.fulfillment_settings?.wallet_pass_config;
     if (embedded && typeof embedded === 'object') {
-      return {
-        enabled: embedded.enabled ?? true,
-        loyalty_mode: embedded.loyalty_mode || (isCafe ? 'stamps' : 'points'),
-        stamps_target: embedded.stamps_target || 6,
-        stamps_reward_title: embedded.stamps_reward_title || 'قهوة مجانية من اختيارك ☕',
-        stamps_reward_privilege_id: embedded.stamps_reward_privilege_id || undefined,
-        stamps_completion_mode: embedded.stamps_completion_mode || 'coupon',
-        stamps_icon: embedded.stamps_icon || '☕',
-        enable_spin_wheel: Boolean(embedded.enable_spin_wheel),
-        spin_wheel_prizes: embedded.spin_wheel_prizes?.length ? embedded.spin_wheel_prizes : DEFAULT_SPIN_WHEEL_PRIZES,
-        spin_wheel_trigger_min_spend: embedded.spin_wheel_trigger_min_spend || 0,
-        enable_scratch_card: Boolean(embedded.enable_scratch_card),
-        scratch_card_reward_title: embedded.scratch_card_reward_title || 'قسيمة خصم 20% بمناسبة يوم التأسيس 🇸🇦',
-        scratch_card_privilege_id: embedded.scratch_card_privilege_id || undefined,
-        enable_streaks: Boolean(embedded.enable_streaks),
-        streak_target_days: embedded.streak_target_days || 3,
-        streak_reward_title: embedded.streak_reward_title || 'مشروب مجاني لإكمال السلسلة 🔥',
-        background_color: embedded.background_color || bg,
-        foreground_color: embedded.foreground_color || '#FFFFFF',
-        label_color: embedded.label_color || defaultColor,
-        lockscreen_message_template: embedded.lockscreen_message_template || 'أهلاً بك بالقرب من {store}! لديك {points} نقطة ومكافآت بانتظارك ☕🎁',
-        proximity_radius_meters: embedded.proximity_radius_meters || 300,
-        apple_pass_type_id: embedded.apple_pass_type_id || masterApplePassId,
-        google_issuer_id: embedded.google_issuer_id || masterGoogleIssuerId,
-      };
+      return normalizeConfig(embedded);
     }
 
     // 2. Check localStorage cache
@@ -121,31 +182,7 @@ export class WalletPassService {
       const raw = localStorage.getItem(key);
       if (raw) {
         const parsed = JSON.parse(raw);
-        return {
-          enabled: parsed.enabled ?? true,
-          loyalty_mode: parsed.loyalty_mode || (isCafe ? 'stamps' : 'points'),
-          stamps_target: parsed.stamps_target || 6,
-          stamps_reward_title: parsed.stamps_reward_title || 'قهوة مجانية من اختيارك ☕',
-          stamps_reward_privilege_id: parsed.stamps_reward_privilege_id || undefined,
-          stamps_completion_mode: parsed.stamps_completion_mode || 'coupon',
-          stamps_icon: parsed.stamps_icon || '☕',
-          enable_spin_wheel: Boolean(parsed.enable_spin_wheel),
-          spin_wheel_prizes: parsed.spin_wheel_prizes?.length ? parsed.spin_wheel_prizes : DEFAULT_SPIN_WHEEL_PRIZES,
-          spin_wheel_trigger_min_spend: parsed.spin_wheel_trigger_min_spend || 0,
-          enable_scratch_card: Boolean(parsed.enable_scratch_card),
-          scratch_card_reward_title: parsed.scratch_card_reward_title || 'قسيمة خصم 20% بمناسبة يوم التأسيس 🇸🇦',
-          scratch_card_privilege_id: parsed.scratch_card_privilege_id || undefined,
-          enable_streaks: Boolean(parsed.enable_streaks),
-          streak_target_days: parsed.streak_target_days || 3,
-          streak_reward_title: parsed.streak_reward_title || 'مشروب مجاني لإكمال السلسلة 🔥',
-          background_color: parsed.background_color || bg,
-          foreground_color: parsed.foreground_color || '#FFFFFF',
-          label_color: parsed.label_color || defaultColor,
-          lockscreen_message_template: parsed.lockscreen_message_template || 'أهلاً بك بالقرب من {store}! لديك {points} نقطة ومكافآت بانتظارك ☕🎁',
-          proximity_radius_meters: parsed.proximity_radius_meters || 300,
-          apple_pass_type_id: parsed.apple_pass_type_id || masterApplePassId,
-          google_issuer_id: parsed.google_issuer_id || masterGoogleIssuerId,
-        };
+        return normalizeConfig(parsed);
       }
     } catch {}
 
@@ -156,8 +193,10 @@ export class WalletPassService {
       stamps_target: 6,
       stamps_reward_title: 'قهوة مجانية من اختيارك ☕',
       stamps_icon: '☕',
+      max_stamps_per_24h: 0,
+      block_staff_self_stamping: true,
       enable_spin_wheel: false,
-      spin_wheel_prizes: DEFAULT_SPIN_WHEEL_PRIZES,
+      spin_wheel_prizes: getDefaultSpinWheelPrizes(isCafe ? 'stamps' : 'points'),
       spin_wheel_trigger_min_spend: 0,
       enable_scratch_card: false,
       scratch_card_reward_title: 'قسيمة خصم 20% بمناسبة يوم التأسيس 🇸🇦',
@@ -171,6 +210,10 @@ export class WalletPassService {
       proximity_radius_meters: 300,
       apple_pass_type_id: masterApplePassId,
       google_issuer_id: masterGoogleIssuerId,
+      enable_customer_referrals: false,
+      stamps_earn_source: 'both',
+      referral_friend_gift_enabled: false,
+      enable_warranty_cards: false,
     };
   }
 
@@ -180,7 +223,8 @@ export class WalletPassService {
   static saveWalletConfig(
     storeOrId: Store | string,
     partial: Partial<StoreWalletPassConfig>,
-    existingConfig?: StoreWalletPassConfig
+    existingConfig?: StoreWalletPassConfig,
+    onError?: (errMsg: string, previousConfig: StoreWalletPassConfig) => void
   ): StoreWalletPassConfig {
     const storeId = typeof storeOrId === 'string' ? storeOrId : storeOrId?.id;
     const storeSlug = typeof storeOrId === 'object' ? storeOrId?.slug : undefined;
@@ -193,39 +237,45 @@ export class WalletPassService {
       updated_at: new Date().toISOString(),
     };
 
-    // 1. Fast synchronous local storage update (both ID and Slug keys, and radar_stores cache)
-    try {
-      if (storeId) localStorage.setItem(`${WALLET_CONFIG_STORAGE_KEY_PREFIX}${storeId}`, JSON.stringify(updated));
-      if (storeSlug) localStorage.setItem(`${WALLET_CONFIG_STORAGE_KEY_PREFIX}${storeSlug}`, JSON.stringify(updated));
+    const persistLocal = (cfg: StoreWalletPassConfig) => {
+      try {
+        if (storeId) localStorage.setItem(`${WALLET_CONFIG_STORAGE_KEY_PREFIX}${storeId}`, JSON.stringify(cfg));
+        if (storeSlug) localStorage.setItem(`${WALLET_CONFIG_STORAGE_KEY_PREFIX}${storeSlug}`, JSON.stringify(cfg));
 
-      const rawStores = localStorage.getItem('radar_stores');
-      if (rawStores) {
-        const localStores = JSON.parse(rawStores);
-        if (Array.isArray(localStores)) {
-          const idx = localStores.findIndex(
-            (s: any) => (storeId && s.id === storeId) || (storeSlug && s.slug === storeSlug)
-          );
-          if (idx >= 0) {
-            localStores[idx].fulfillment_settings = {
-              ...(localStores[idx].fulfillment_settings || {}),
-              wallet_pass_config: updated,
-            };
-            localStorage.setItem('radar_stores', JSON.stringify(localStores));
+        const rawStores = localStorage.getItem('radar_stores');
+        if (rawStores) {
+          const localStores = JSON.parse(rawStores);
+          if (Array.isArray(localStores)) {
+            const idx = localStores.findIndex(
+              (s: any) => (storeId && s.id === storeId) || (storeSlug && s.slug === storeSlug)
+            );
+            if (idx >= 0) {
+              localStores[idx].fulfillment_settings = {
+                ...(localStores[idx].fulfillment_settings || {}),
+                wallet_pass_config: cfg,
+              };
+              localStorage.setItem('radar_stores', JSON.stringify(localStores));
+            }
           }
         }
+      } catch (e) {
+        console.warn('Failed to save wallet pass config locally:', e);
       }
-    } catch (e) {
-      console.warn('Failed to save wallet pass config locally:', e);
-    }
+    };
+
+    // 1. Fast synchronous local storage update (reverted automatically if cloud rejects e.g. LOYALTY_MODE_LOCKED)
+    persistLocal(updated);
 
     // 2. Asynchronous Cloud Sync with Supabase via secure RPC, then broadcast to other devices
     const supabase = getSupabaseClient();
     const targetKey = storeId || storeSlug;
     if (supabase && targetKey) {
+      const staffTok = LoyaltyService.getStaffToken(targetKey, 'any');
       (supabase as any)
         .rpc('update_store_fulfillment_settings', {
           p_store_id: targetKey,
           p_fulfillment_settings: { wallet_pass_config: updated },
+          ...(staffTok ? { p_staff_token: staffTok } : {}),
         })
         .then(({ error }: any) => {
           if (!error) {
@@ -237,10 +287,17 @@ export class WalletPassService {
               client_id: CLIENT_INSTANCE_ID,
             });
           } else {
+            const errMsg = String(error?.message || '').replace(/^LOYALTY_MODE_LOCKED:\s*/i, '');
+            if (/LOYALTY_MODE_LOCKED|لا يمكن تغيير نظام الولاء/i.test(String(error?.message || ''))) {
+              persistLocal(current);
+            }
+            if (onError) onError(errMsg, current);
             console.warn('update_store_fulfillment_settings error:', error);
           }
         })
         .catch((rpcErr: any) => {
+          const errMsg = String(rpcErr?.message || '');
+          if (onError) onError(errMsg, current);
           console.warn('update_store_fulfillment_settings error:', rpcErr);
         });
     }
@@ -311,6 +368,24 @@ export class WalletPassService {
         }))
       : DEFAULT_FALLBACK_BRANCHES.map((d, i) => ({ id: `br_${i}`, ...d }));
 
+    const isStampsCfg = config.loyalty_mode === 'stamps';
+    const stampsTarget = Math.max(2, config.stamps_target || 6);
+    const currentStamps =
+      customerPoints > 0 && customerPoints % stampsTarget === 0
+        ? stampsTarget
+        : customerPoints % stampsTarget;
+    let rawLockTpl = config.lockscreen_message_template || '';
+    if (isStampsCfg && (!rawLockTpl || (rawLockTpl.includes('{points}') && !rawLockTpl.includes('{stamps}')))) {
+      rawLockTpl = 'أهلاً بك بالقرب من {store}! لديك {stamps} من {target} أختام ومكافأتك بانتظارك 🎁';
+    }
+    const formatLockMsg = (tpl: string) =>
+      tpl
+        .replace('{store}', store.name)
+        .replace('{points}', String(customerPoints))
+        .replace('{stamps}', String(currentStamps))
+        .replace('{target}', String(stampsTarget))
+        .replace('{reward}', config.stamps_reward_title || 'مكافأة خاصة 🎁');
+
     // If customer didn't allow GPS yet, return smart demo proximity (near main branch)
     if (!customerCoords) {
       const nearest = branches[0];
@@ -321,9 +396,7 @@ export class WalletPassService {
         distanceMeters: simulatedDistance,
         formattedDistance: '140 متر 🚶 (محاكاة القرب)',
         isWithinProximity: true,
-        suggestedLockscreenMessage: config.lockscreen_message_template
-          .replace('{store}', store.name)
-          .replace('{points}', String(customerPoints)),
+        suggestedLockscreenMessage: formatLockMsg(rawLockTpl),
       };
     }
 
@@ -354,9 +427,7 @@ export class WalletPassService {
     }
 
     const isWithin = minDistance <= radius;
-    const msg = config.lockscreen_message_template
-      .replace('{store}', store.name)
-      .replace('{points}', String(customerPoints));
+    const msg = formatLockMsg(rawLockTpl);
 
     return {
       nearestBranchName: closestBranch.name,
@@ -393,21 +464,27 @@ export class WalletPassService {
       : `${storeCode}-VIP-${customer.id.slice(0, 6)}`;
     const qrData = `${storeCode}:LOYALTY:${store.id}:${customer.id}:${customer.phone || 'GUEST'}:${Date.now()}`;
 
+    const isStamps = config.loyalty_mode === 'stamps';
+    const stampsTarget = Math.max(2, config.stamps_target || 6);
+    const rawBalance = customer.wallet_balance || 0;
+    const currentStamps = rawBalance > 0 && rawBalance % stampsTarget === 0 ? stampsTarget : (rawBalance % stampsTarget);
+    const stampsIcon = config.stamps_icon || '☕';
+    let lockTpl = config.lockscreen_message_template || '';
+    if (isStamps && (!lockTpl || (lockTpl.includes('{points}') && !lockTpl.includes('{stamps}')))) {
+      lockTpl = 'أهلاً بك بالقرب من {store}! لديك {stamps} من {target} أختام ومكافأتك بانتظارك 🎁';
+    }
+
     // Geofencing Locations array (Up to 10 GPS spots supported natively by Apple Wallet)
     const locations = (storeBranches.length > 0 ? storeBranches : DEFAULT_FALLBACK_BRANCHES).slice(0, 10).map((b: any) => ({
       latitude: b.latitude || b.lat || 24.700346,
       longitude: b.longitude || b.lng || 46.685324,
-      relevantText: config.lockscreen_message_template
+      relevantText: lockTpl
         .replace('{store}', store.name)
-        .replace('{points}', String(customer.wallet_balance || 0)),
+        .replace('{points}', String(customer.wallet_balance || 0))
+        .replace('{stamps}', String(currentStamps))
+        .replace('{target}', String(stampsTarget))
+        .replace('{reward}', config.stamps_reward_title || 'مكافأة خاصة 🎁'),
     }));
-
-    // Calculate primary & header fields depending on loyalty mode
-    const isStamps = config.loyalty_mode === 'stamps';
-    const stampsTarget = config.stamps_target || 6;
-    const rawBalance = customer.wallet_balance || 0;
-    const currentStamps = rawBalance > 0 && rawBalance % stampsTarget === 0 ? stampsTarget : (rawBalance % stampsTarget);
-    const stampsIcon = config.stamps_icon || '☕';
 
     const headerFields = isStamps
       ? [
@@ -431,7 +508,7 @@ export class WalletPassService {
             key: 'stamps',
             label: 'الأختام المجمعة',
             value: `${currentStamps} من ${stampsTarget} ${stampsIcon}`,
-            changeMessage: 'تم إضافة ختم جديد إلى بطاقتك! %@ 🎉',
+            changeMessage: `تم تحديث أختامك في ${store.name} إلى %@ 🎉`,
           },
         ]
       : [

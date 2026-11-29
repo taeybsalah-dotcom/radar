@@ -1,8 +1,9 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { X, Sparkles, Trophy, Gift, Flame, RotateCw, CheckCircle2 } from 'lucide-react';
 import confetti from 'canvas-confetti';
-import { SpinWheelPrize, Store, Customer } from '../types';
+import { SpinWheelPrize, Store, Customer, PassLoyaltyMode } from '../types';
 import { playBeepSound } from '../lib/sound';
+import { getDefaultSpinWheelPrizes } from '../lib/walletPassService';
 
 // ==============================================================================
 // 🎡 1. عجلة الحظ التفاعلية (Interactive Spin Wheel Modal)
@@ -14,6 +15,9 @@ interface SpinWheelModalProps {
   prizes: SpinWheelPrize[];
   store: Store;
   customer: Customer | null;
+  loyaltyMode?: PassLoyaltyMode;
+  excludeNoLuck?: boolean;
+  onGoToTickets?: () => void;
   onPrizeWon?: (prize: SpinWheelPrize) => void;
 }
 
@@ -23,6 +27,9 @@ export const SpinWheelModal: React.FC<SpinWheelModalProps> = ({
   prizes = [],
   store,
   customer,
+  loyaltyMode,
+  excludeNoLuck = false,
+  onGoToTickets,
   onPrizeWon,
 }) => {
   const [isSpinning, setIsSpinning] = useState(false);
@@ -30,13 +37,20 @@ export const SpinWheelModal: React.FC<SpinWheelModalProps> = ({
   const [wonPrize, setWonPrize] = useState<SpinWheelPrize | null>(null);
   const [hasSpun, setHasSpun] = useState(false);
 
-  // Fallback default prizes if none configured
-  const effectivePrizes: SpinWheelPrize[] = prizes && prizes.length >= 2 ? prizes : [
-    { id: 'p1', label: 'خصم 15% على طلبك 🏷️', reward_type: 'discount_percent', reward_value: 15, probability_weight: 35, color: '#F59E0B' },
-    { id: 'p2', label: 'حلى مجاني 🍩', reward_type: 'free_item', reward_value: 'حلى مجاني', probability_weight: 20, color: '#10B981' },
-    { id: 'p3', label: '50 نقطة إضافية ⭐', reward_type: 'points', reward_value: 50, probability_weight: 25, color: '#6366F1' },
-    { id: 'p4', label: 'حظ أوفر المرة القادمة 🎯', reward_type: 'no_luck', reward_value: 0, probability_weight: 20, color: '#64748B' },
-  ];
+  useEffect(() => {
+    if (isOpen) {
+      setIsSpinning(false);
+      setWonPrize(null);
+      setHasSpun(false);
+    }
+  }, [isOpen]);
+
+  // Fallback default prizes adapted to store loyalty mode
+  const basePrizes: SpinWheelPrize[] =
+    prizes && prizes.length >= 2 ? prizes : getDefaultSpinWheelPrizes(loyaltyMode);
+  const nonEmptyPrizes = basePrizes.filter((p) => p.reward_type !== 'no_luck');
+  const effectivePrizes: SpinWheelPrize[] =
+    excludeNoLuck && nonEmptyPrizes.length >= 1 ? nonEmptyPrizes : basePrizes;
 
   const totalSlices = effectivePrizes.length;
   const sliceAngle = 360 / totalSlices;
@@ -229,13 +243,21 @@ export const SpinWheelModal: React.FC<SpinWheelModalProps> = ({
             >
               {isSpinning ? 'العجلة تدور الآن...' : 'دوّر العجلة الآن 🎡'}
             </button>
+          ) : wonPrize && wonPrize.reward_type !== 'no_luck' ? (
+            <button
+              type="button"
+              onClick={onGoToTickets ? onGoToTickets : onClose}
+              className="w-full py-3 px-4 rounded-2xl font-black text-sm bg-emerald-500 hover:bg-emerald-400 text-slate-950 transition active:scale-95 shadow-lg shadow-emerald-500/20"
+            >
+              عرض هديتي في حصرياتي 🎁
+            </button>
           ) : (
             <button
               type="button"
               onClick={onClose}
               className="w-full py-3 px-4 rounded-2xl font-bold text-sm bg-slate-800 hover:bg-slate-700 text-white transition active:scale-95"
             >
-              إغلاق ومتابعة التسوق
+              حسناً، إغلاق
             </button>
           )}
         </div>
@@ -512,6 +534,7 @@ export const EmbeddedCardBackGamification: React.FC<EmbeddedCardBackGamification
   store,
   scratchRewardTitle,
   enableSpinWheel,
+  enableScratchCard,
   enableStreaks,
   currentStreak,
   streakTargetDays,
@@ -531,6 +554,7 @@ export const EmbeddedCardBackGamification: React.FC<EmbeddedCardBackGamification
   const isDrawingRef = useRef(false);
 
   const initCanvas = useCallback(() => {
+    if (!enableScratchCard) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -555,9 +579,13 @@ export const EmbeddedCardBackGamification: React.FC<EmbeddedCardBackGamification
     ctx.font = 'bold 11px sans-serif';
     ctx.fillStyle = '#78350F';
     ctx.fillText('امسح بإصبعك أو الماوس للكشف عن هديتك', 140, 76);
-  }, []);
+  }, [enableScratchCard]);
 
   useEffect(() => {
+    if (!enableScratchCard) {
+      setIsRevealed(false);
+      return;
+    }
     if (wonScratchCouponCode) {
       setIsRevealed(true);
       return;
@@ -565,10 +593,10 @@ export const EmbeddedCardBackGamification: React.FC<EmbeddedCardBackGamification
     setIsRevealed(false);
     const t = setTimeout(initCanvas, 60);
     return () => clearTimeout(t);
-  }, [initCanvas, wonScratchCouponCode]);
+  }, [enableScratchCard, initCanvas, wonScratchCouponCode]);
 
   const checkCompletion = () => {
-    if (isRevealed) return;
+    if (!enableScratchCard || isRevealed) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -594,12 +622,12 @@ export const EmbeddedCardBackGamification: React.FC<EmbeddedCardBackGamification
           origin: { y: 0.6 },
         });
       } catch {}
-      if (onRewardRevealed) onRewardRevealed();
+      if (enableScratchCard && onRewardRevealed) onRewardRevealed();
     }
   };
 
   const scratch = (clientX: number, clientY: number) => {
-    if (isRevealed) return;
+    if (!enableScratchCard || isRevealed) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -622,6 +650,16 @@ export const EmbeddedCardBackGamification: React.FC<EmbeddedCardBackGamification
   };
 
   const resolvedLogo = store.logo_url || (store as any)?.fulfillment_settings?.logo_url;
+  const subtitleText =
+    enableScratchCard && enableSpinWheel
+      ? 'منطقة الألعاب التفاعلية واكشط واربح'
+      : enableScratchCard
+      ? 'بطاقة اكشط واربح التفاعلية'
+      : enableSpinWheel
+      ? 'عجلة الحظ التفاعلية'
+      : enableStreaks
+      ? 'تحدي سلسلة الزيارات'
+      : 'بطاقة العضوية والمكافآت';
 
   return (
     <div className="relative z-10 space-y-3 animate-fadeIn text-right" dir="rtl">
@@ -640,7 +678,7 @@ export const EmbeddedCardBackGamification: React.FC<EmbeddedCardBackGamification
               خلفية بطاقة {store.name} 🎰
             </h4>
             <p className="text-[10px] text-amber-300 font-bold">
-              منطقة الألعاب التفاعلية واكشط واربح
+              {subtitleText}
             </p>
           </div>
         </div>
@@ -655,106 +693,116 @@ export const EmbeddedCardBackGamification: React.FC<EmbeddedCardBackGamification
         </button>
       </div>
 
-      {activeGameInviteTitle && (
+      {activeGameInviteTitle && (enableScratchCard || enableSpinWheel) && (
         <div className="px-3 py-2 rounded-xl bg-amber-500/20 border border-amber-400/50 text-amber-200 text-[11px] font-black flex items-center justify-between gap-2 animate-pulse">
           <span>🎁 هدية خاصة من الإدارة: {activeGameInviteTitle}</span>
           <span className="px-2 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[9px] font-black">مفتوحة لك الآن!</span>
         </div>
       )}
 
-      {/* Embedded Scratch & Win Canvas Directly on Card Back */}
-      <div className="space-y-1.5">
-        <div className="flex items-center justify-between text-[11px]">
-          <span className="font-black text-amber-300 flex items-center gap-1">
-            <Gift className="w-3.5 h-3.5" />
-            <span>بطاقة اكشط واربح المدمجة:</span>
-          </span>
-          {(isRevealed || wonScratchCouponCode) && (
-            <span className="text-[10px] text-emerald-300 font-black">
-              ✅ محفوظ في «حصرياتي» (يُصرف لمرة واحدة)
+      {/* Embedded Scratch & Win Canvas Directly on Card Back — strictly gated by enableScratchCard */}
+      {enableScratchCard && (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="font-black text-amber-300 flex items-center gap-1">
+              <Gift className="w-3.5 h-3.5" />
+              <span>بطاقة اكشط واربح المدمجة:</span>
             </span>
-          )}
-        </div>
-
-        <div className="relative w-full max-w-[280px] h-[115px] mx-auto rounded-2xl overflow-hidden shadow-xl border-2 border-amber-400/50 select-none">
-          {/* Secret Prize Under Foil */}
-          <div className="absolute inset-0 bg-gradient-to-br from-emerald-950 via-slate-900 to-emerald-900 flex flex-col items-center justify-center p-3 text-center">
-            <Trophy className="w-5 h-5 text-amber-400 mb-0.5" />
-            <div className="text-amber-300 text-[10px] font-bold">🎉 مبارك! هديتك الفورية:</div>
-            <div className="text-white font-black text-xs mt-0.5 line-clamp-1">
-              {scratchRewardTitle || 'هدية أو خصم خاص من المتجر 🎁'}
-            </div>
-            {wonScratchCouponCode ? (
-              <div className="mt-1 px-2.5 py-0.5 rounded-lg bg-black/50 border border-emerald-400/40 text-emerald-300 font-mono font-black text-[10px] tracking-wider">
-                {wonScratchCouponCode}
-              </div>
-            ) : (
-              <div className="text-emerald-400 text-[9px] font-bold mt-1">
-                تم حفظ الكوبون في تبويب «حصرياتي» للصرف عند الكاشير ✓
-              </div>
+            {(isRevealed || wonScratchCouponCode) && (
+              <span className="text-[10px] text-emerald-300 font-black">
+                ✅ محفوظ في «حصرياتي» (يُصرف لمرة واحدة)
+              </span>
             )}
           </div>
 
-          {/* Lock Overlay if condition not met */}
-          {!canPlayScratch && !isRevealed && !wonScratchCouponCode ? (
-            <div className="absolute inset-0 z-20 bg-slate-950/90 backdrop-blur-sm flex flex-col items-center justify-center p-3 text-center">
-              <div className="w-8 h-8 rounded-full bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-amber-300 mb-1">
-                🔒
+          <div className="relative w-full max-w-[280px] h-[115px] mx-auto rounded-2xl overflow-hidden shadow-xl border-2 border-amber-400/50 select-none">
+            {/* Secret Prize Under Foil */}
+            <div className="absolute inset-0 bg-gradient-to-br from-emerald-950 via-slate-900 to-emerald-900 flex flex-col items-center justify-center p-3 text-center">
+              <Trophy className="w-5 h-5 text-amber-400 mb-0.5" />
+              <div className="text-amber-300 text-[10px] font-bold">🎉 مبارك! هديتك الفورية:</div>
+              <div className="text-white font-black text-xs mt-0.5 line-clamp-1">
+                {scratchRewardTitle || 'هدية أو خصم خاص من المتجر 🎁'}
               </div>
-              <div className="text-white font-black text-[11px]">بطاقة اكشط واربح مقفلة حالياً</div>
-              <div className="text-amber-300/90 font-bold text-[10px] mt-0.5">
-                {scratchLockMessage || 'أكمل شرط المتجر أو انتظر هدية خاصة من المتجر لفتح البطاقة!'}
-              </div>
+              {wonScratchCouponCode ? (
+                <div className="mt-1 px-2.5 py-0.5 rounded-lg bg-black/50 border border-emerald-400/40 text-emerald-300 font-mono font-black text-[10px] tracking-wider">
+                  {wonScratchCouponCode}
+                </div>
+              ) : (
+                <div className="text-emerald-400 text-[9px] font-bold mt-1">
+                  تم حفظ الكوبون في تبويب «حصرياتي» للصرف عند الكاشير ✓
+                </div>
+              )}
             </div>
-          ) : (
-            /* Interactive Gold Scratch Foil */
-            !isRevealed &&
-            !wonScratchCouponCode && (
-              <canvas
-                ref={canvasRef}
-                className="absolute inset-0 w-full h-full z-10 cursor-pointer touch-none"
-                onMouseDown={() => (isDrawingRef.current = true)}
-                onMouseUp={() => (isDrawingRef.current = false)}
-                onMouseMove={(e) => {
-                  if (isDrawingRef.current) scratch(e.clientX, e.clientY);
-                }}
-                onTouchStart={() => (isDrawingRef.current = true)}
-                onTouchEnd={() => (isDrawingRef.current = false)}
-                onTouchMove={(e) => {
-                  if (e.touches[0]) scratch(e.touches[0].clientX, e.touches[0].clientY);
-                }}
-              />
-            )
-          )}
+
+            {/* Lock Overlay if condition not met */}
+            {!canPlayScratch && !isRevealed && !wonScratchCouponCode ? (
+              <div className="absolute inset-0 z-20 bg-slate-950/90 backdrop-blur-sm flex flex-col items-center justify-center p-3 text-center">
+                <div className="w-8 h-8 rounded-full bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-amber-300 mb-1">
+                  🔒
+                </div>
+                <div className="text-white font-black text-[11px]">بطاقة اكشط واربح مقفلة حالياً</div>
+                <div className="text-amber-300/90 font-bold text-[10px] mt-0.5">
+                  {scratchLockMessage || 'أكمل شرط المتجر أو انتظر هدية خاصة من المتجر لفتح البطاقة!'}
+                </div>
+              </div>
+            ) : (
+              /* Interactive Gold Scratch Foil */
+              !isRevealed &&
+              !wonScratchCouponCode && (
+                <canvas
+                  ref={canvasRef}
+                  className="absolute inset-0 w-full h-full z-10 cursor-pointer touch-none"
+                  onMouseDown={() => (isDrawingRef.current = true)}
+                  onMouseUp={() => (isDrawingRef.current = false)}
+                  onMouseMove={(e) => {
+                    if (isDrawingRef.current) scratch(e.clientX, e.clientY);
+                  }}
+                  onTouchStart={() => (isDrawingRef.current = true)}
+                  onTouchEnd={() => (isDrawingRef.current = false)}
+                  onTouchMove={(e) => {
+                    if (e.touches[0]) scratch(e.touches[0].clientX, e.touches[0].clientY);
+                  }}
+                />
+              )
+            )}
+          </div>
         </div>
-      </div>
+      )}
+
+      {!enableScratchCard && !enableSpinWheel && !enableStreaks && (
+        <div className="p-4 rounded-2xl bg-slate-950/40 border border-white/10 text-center space-y-1.5">
+          <div className="text-xs font-black text-white">لا توجد ألعاب تفاعلية نشطة حالياً</div>
+          <p className="text-[11px] text-white/75">تابع تقدم بطاقتك وعروضك الحصرية من وجه البطاقة.</p>
+        </div>
+      )}
 
       {/* Spin Wheel & Streaks Row on Card Back */}
       <div className="space-y-2 pt-1">
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={onOpenSpinWheel}
-            className={`flex-1 py-2.5 px-3 rounded-xl font-black text-xs flex items-center justify-center gap-1.5 shadow-lg transition active:scale-95 ${
-              canPlaySpinWheel
-                ? 'bg-gradient-to-r from-amber-500 to-amber-400 hover:brightness-110 text-slate-950'
-                : 'bg-white/10 border border-white/20 text-amber-200 hover:bg-white/15'
-            }`}
-          >
-            <Sparkles className="w-4 h-4" />
-            <span>
-              {canPlaySpinWheel
-                ? enableSpinWheel
+          {enableSpinWheel && (
+            <button
+              type="button"
+              onClick={onOpenSpinWheel}
+              disabled={!canPlaySpinWheel}
+              className={`flex-1 py-2.5 px-3 rounded-xl font-black text-xs flex items-center justify-center gap-1.5 shadow-lg transition ${
+                canPlaySpinWheel
+                  ? 'bg-gradient-to-r from-amber-500 to-amber-400 hover:brightness-110 text-slate-950 active:scale-95'
+                  : 'bg-white/10 border border-white/20 text-amber-200/80 opacity-75 cursor-not-allowed'
+              }`}
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>
+                {canPlaySpinWheel
                   ? 'تدوير عجلة الحظ 🎡'
-                  : 'تشغيل عجلة الحظ 🎡'
-                : `🔒 عجلة الحظ (${spinWheelLockMessage || 'بشرط المتجر'})`}
-            </span>
-          </button>
+                  : `🔒 عجلة الحظ (${spinWheelLockMessage || 'بشرط المتجر'})`}
+              </span>
+            </button>
+          )}
 
           <button
             type="button"
             onClick={onFlipBack}
-            className="py-2.5 px-3.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 text-white font-bold text-xs transition active:scale-95"
+            className={`${enableSpinWheel ? '' : 'w-full '}py-2.5 px-3.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 text-white font-bold text-xs transition active:scale-95`}
           >
             العودة للباركود 📱
           </button>

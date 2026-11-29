@@ -81,15 +81,16 @@ export const SandboxPaymentModal: React.FC<SandboxPaymentModalProps> = ({
   gatewayMode = 'sandbox',
   onProcessPayment,
 }) => {
+  const isSandboxSimulation = gatewayMode !== 'live' || provider === 'sandbox';
   const [selectedCardType, setSelectedCardType] = useState<'mada' | 'visa' | 'mastercard'>('mada');
-  const [cardNumber, setCardNumber] = useState(TEST_CARDS[0].number);
-  const [cardholderName, setCardholderName] = useState(TEST_CARDS[0].cardholder);
-  const [expiryDate, setExpiryDate] = useState(TEST_CARDS[0].expiry);
-  const [cvv, setCvv] = useState(TEST_CARDS[0].cvv);
+  const [cardNumber, setCardNumber] = useState(isSandboxSimulation ? TEST_CARDS[0].number : '');
+  const [cardholderName, setCardholderName] = useState(isSandboxSimulation ? TEST_CARDS[0].cardholder : '');
+  const [expiryDate, setExpiryDate] = useState(isSandboxSimulation ? TEST_CARDS[0].expiry : '');
+  const [cvv, setCvv] = useState(isSandboxSimulation ? TEST_CARDS[0].cvv : '');
 
   // OTP Step Simulation
   const [step, setStep] = useState<'CARD_DETAILS' | 'OTP_VERIFICATION' | 'PROCESSING'>('CARD_DETAILS');
-  const [otpCode, setOtpCode] = useState('1234');
+  const [otpCode, setOtpCode] = useState(isSandboxSimulation ? '1234' : '');
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -135,8 +136,12 @@ export const SandboxPaymentModal: React.FC<SandboxPaymentModalProps> = ({
   };
 
   const handleConfirmOtp = async () => {
-    if (otpCode !== '1234' && otpCode !== '123456') {
+    if (isSandboxSimulation && otpCode !== '1234' && otpCode !== '123456') {
       setErrorMsg('رمز التحقق غير صحيح. استخدم الرمز التجريبي المعتمد (1234)');
+      return;
+    }
+    if (!isSandboxSimulation && otpCode.trim().length < 4) {
+      setErrorMsg('يرجى إدخال رمز التحقق البنكي (4 أرقام على الأقل)');
       return;
     }
 
@@ -268,14 +273,15 @@ export const SandboxPaymentModal: React.FC<SandboxPaymentModalProps> = ({
 
           {step === 'CARD_DETAILS' && (
             <form onSubmit={handleSubmitCard} className="space-y-4">
-              {/* Test Cards Quick Selection Bar */}
+              {/* Test Cards Quick Selection Bar (Sandbox only) */}
+              {isSandboxSimulation && (
               <div className="space-y-2">
                 <label className="text-xs font-bold text-slate-300 flex items-center justify-between">
                   <span>أرقام بطاقات الاختبار الجاهزة (ضغطة واحدة للتعبئة):</span>
                   <Sparkles className="w-3.5 h-3.5 text-amber-400" />
                 </label>
                 <div className="grid grid-cols-3 gap-2">
-                  {TEST_CARDS.map((card, idx) => (
+                  {TEST_CARDS.map((card) => (
                     <button
                       key={card.id}
                       type="button"
@@ -299,6 +305,7 @@ export const SandboxPaymentModal: React.FC<SandboxPaymentModalProps> = ({
                   ))}
                 </div>
               </div>
+              )}
 
               {/* Luxury Virtual Card Preview */}
               <div className="relative p-5 rounded-2xl bg-gradient-to-tr from-slate-950 via-slate-900 to-slate-800 border border-slate-700 shadow-xl overflow-hidden">
@@ -402,7 +409,10 @@ export const SandboxPaymentModal: React.FC<SandboxPaymentModalProps> = ({
                 className="w-full py-4 rounded-2xl bg-gradient-to-r from-amber-500 via-amber-400 to-amber-500 hover:from-amber-400 hover:to-amber-300 text-slate-950 font-black text-sm transition shadow-lg shadow-amber-500/20 flex items-center justify-center space-x-2 rtl:space-x-reverse"
               >
                 <Lock className="w-4 h-4" />
-                <span>متابعة للتحقق وسداد {amount.toLocaleString('ar-SA')} {currency} (Sandbox) 🚀</span>
+                <span>
+                  متابعة للتحقق وسداد {amount.toLocaleString('ar-SA')} {currency}
+                  {isSandboxSimulation ? ' (Sandbox)' : ''} 🚀
+                </span>
               </button>
             </form>
           )}
@@ -415,11 +425,15 @@ export const SandboxPaymentModal: React.FC<SandboxPaymentModalProps> = ({
                 </div>
                 <h4 className="text-sm font-bold text-white">التحقق الأمني المالي (3D Secure OTP)</h4>
                 <p className="text-xs text-slate-400 leading-relaxed max-w-sm mx-auto">
-                  تم إرسال رمز تحقق تجريبي إلى هاتفك المسجل لدى المشغل البنكي.
+                  {isSandboxSimulation
+                    ? 'تم إرسال رمز تحقق تجريبي إلى هاتفك المسجل لدى المشغل البنكي.'
+                    : 'أدخل رمز التحقق (OTP) المرسل إلى جوالك من البنك لإتمام الدفع.'}
                 </p>
-                <div className="inline-block px-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs font-mono font-bold">
-                  رمز التحقق التجريبي المعتمد: 1234
-                </div>
+                {isSandboxSimulation && (
+                  <div className="inline-block px-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs font-mono font-bold">
+                    رمز التحقق التجريبي المعتمد: 1234
+                  </div>
+                )}
               </div>
 
               <div className="space-y-2">
@@ -460,7 +474,9 @@ export const SandboxPaymentModal: React.FC<SandboxPaymentModalProps> = ({
             <div className="py-10 text-center space-y-4 animate-fadeIn">
               <div className="w-14 h-14 mx-auto rounded-full border-4 border-amber-500/30 border-t-amber-400 animate-spin flex items-center justify-center" />
               <div className="space-y-1">
-                <h4 className="text-sm font-bold text-white">جاري معالجة الدفع عبر بوابة Moyasar Sandbox...</h4>
+                <h4 className="text-sm font-bold text-white">
+                  جاري معالجة الدفع عبر بوابة {provider === 'moyasar' ? 'Moyasar' : provider === 'geidea' ? 'Geidea' : provider === 'tap' ? 'Tap' : 'Sandbox'}{isSandboxSimulation ? ' (تجريبي)' : ''}...
+                </h4>
                 <p className="text-xs text-slate-400">يتم الآن تسجيل الفاتورة وتفعيل الاشتراك وتحديث رصيد العمولات ⚡</p>
               </div>
             </div>

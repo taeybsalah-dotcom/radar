@@ -59,9 +59,24 @@ function getInitialAuthSync(): { user: AuthUser | null; role: UserRole | null; i
         if (parsed && parsed.role && parsed.id) {
           // 🛡️ SECURITY GATE: Super Admin role CANNOT be established from localStorage!
           if (parsed.role !== 'super_admin') {
-            // 🛡️ Store Isolation: Check if URL explicitly requests a specific store
+            // 🛡️ Store Isolation: Check clean pathname slug FIRST (stripping /t/:tenant prefix), then fallback to ?store=
             const params = new URLSearchParams(window.location.search);
-            const urlStore = (params.get('store') || '').toLowerCase().trim();
+            const AUTH_RESERVED = new Set([
+              '', 'join', 'admin', 'login', 'logout', 'clean', 'api', 'assets', 'sounds',
+              'partner', 'merchant', 'cashier', 'kds', 'kitchen', 'driver', 'dashboard',
+              'app', 'super-admin', 'superadmin', 'pos', 'scan', 'scanner', 'track',
+              'onboarding', 'owner', 'store', 'store-admin', 't'
+            ]);
+            const strippedPath = window.location.pathname.replace(/^\/t\/[^/]+/i, '') || '/';
+            const segs = strippedPath.toLowerCase().split('/').filter(Boolean);
+            let urlStore = '';
+            if (segs.length >= 2 && ['app', 'cashier', 'pos', 'scan', 'scanner', 'admin', 'merchant', 'store', 'kds', 'kitchen', 'driver'].includes(segs[0])) {
+              urlStore = decodeURIComponent(segs[1]);
+            } else if (segs.length >= 1 && !AUTH_RESERVED.has(segs[0])) {
+              urlStore = decodeURIComponent(segs[0]);
+            } else {
+              urlStore = (params.get('store') || '').toLowerCase().trim();
+            }
             if (urlStore && parsed.storeSlug && parsed.storeSlug.toLowerCase() !== urlStore && parsed.storeId !== urlStore) {
               // Current URL belongs to a different store -> do not bleed old store session into new store
               return { user: null, role: null, isAuthenticated: false };
