@@ -235,12 +235,38 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   const [authenticatedAdmin, setAuthenticatedAdmin] = useState<StoreStaff | null>(() => {
     if (!currentStore?.id) return null;
     const existing = LoyaltyService.getStaffSession(currentStore.id, 'admin', currentStore.slug);
-    if (existing) return existing;
+    if (existing) {
+      if (isSuperAdminSession || LoyaltyService.getStaffToken(currentStore.id, 'admin', currentStore.slug)) {
+        return existing;
+      }
+      LoyaltyService.clearStaffSession(currentStore.id, 'admin', currentStore.slug);
+    }
     if (isSuperAdminSession) {
       return buildSuperAdminStaff(currentStore.id);
     }
     return null;
   });
+
+  // Guard against stale localStorage session without an active server admin token (e.g. mobile tab switch / expired token)
+  useEffect(() => {
+    if (!store?.id || isSuperAdminSession) return;
+    const checkTokenSync = () => {
+      const hasToken = Boolean(LoyaltyService.getStaffToken(store.id, 'admin', store.slug));
+      if (authenticatedAdmin && !hasToken) {
+        LoyaltyService.clearStaffSession(store.id, 'admin', store.slug);
+        setAuthenticatedAdmin(null);
+      }
+    };
+    window.addEventListener('focus', checkTokenSync);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') checkTokenSync();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', checkTokenSync);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [store?.id, store?.slug, authenticatedAdmin, isSuperAdminSession]);
 
   // 🔄 Synchronize StoreAdmin state whenever initialStore prop changes
   useEffect(() => {
@@ -262,12 +288,14 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
         setStoreLogoUrl(initialStore.logo_url || '');
 
         const existing = LoyaltyService.getStaffSession(initialStore.id, 'admin', initialStore.slug);
-        if (existing) {
+        const hasToken = Boolean(LoyaltyService.getStaffToken(initialStore.id, 'admin', initialStore.slug));
+        if (existing && (isSuperAdminSession || hasToken)) {
           setAuthenticatedAdmin(existing);
-        } else if (isSuperAdminSession) {
-          setAuthenticatedAdmin(buildSuperAdminStaff(initialStore.id));
         } else {
-          setAuthenticatedAdmin(null);
+          if (existing && !hasToken) {
+            LoyaltyService.clearStaffSession(initialStore.id, 'admin', initialStore.slug);
+          }
+          setAuthenticatedAdmin(isSuperAdminSession ? buildSuperAdminStaff(initialStore.id) : null);
         }
       } else if (!authenticatedAdmin && isSuperAdminSession) {
         setAuthenticatedAdmin(buildSuperAdminStaff(initialStore.id));
@@ -975,6 +1003,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   const [newStaffRole, setNewStaffRole] = useState<'cashier' | 'admin'>('cashier');
   const [newStaffPin, setNewStaffPin] = useState('1234');
   const [newStaffCanManual, setNewStaffCanManual] = useState(false); // مسح إجباري بالكاميرا افتراضياً
+  const [isAddingStaff, setIsAddingStaff] = useState(false);
+  const [addStaffError, setAddStaffError] = useState<string | null>(null);
   const [staffActionSuccess, setStaffActionSuccess] = useState<string | null>(null);
   const [copiedLinkKey, setCopiedLinkKey] = useState<string | null>(null);
 
@@ -3628,6 +3658,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       return;
     }
 
+    setIsAddingStaff(true);
+    setAddStaffError(null);
     try {
       const created = await LoyaltyService.addStoreStaff({
         store_id: store.id,
@@ -3641,6 +3673,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
       setStaffList([...staffList, created]);
       setIsAddStaffOpen(false);
+      setAddStaffError(null);
       setNewStaffName('');
       setNewStaffPhone('');
       setNewStaffPin('1234');
@@ -3649,7 +3682,16 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       setTimeout(() => setStaffActionSuccess(null), 4000);
     } catch (err: any) {
       console.error(err);
-      alert(err?.message || 'تعذر إضافة الموظف — يرجى إعادة تسجيل الدخول والمحاولة مرة أخرى');
+      const errMsg = err?.message || 'تعذر إضافة الموظف — يرجى إعادة تسجيل الدخول والمحاولة مرة أخرى';
+      setAddStaffError(errMsg);
+      if (errMsg.includes('جلسة المدير')) {
+        setTimeout(() => {
+          setIsAddStaffOpen(false);
+          setAuthenticatedAdmin(null);
+        }, 1200);
+      }
+    } finally {
+      setIsAddingStaff(false);
     }
   };
 
@@ -14608,10 +14650,11 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
       {/* ➕ Modal: Add New Staff Member */}
       {isAddStaffOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-          <div className="max-w-md w-full rounded-3xl p-6 sm:p-8 bg-slate-900 border border-slate-800 relative shadow-2xl">
+        <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-md animate-fade-in overflow-y-auto">
+          <div className="max-w-md w-full max-h-[90dvh] overflow-y-auto rounded-3xl p-5 sm:p-8 bg-slate-900 border border-slate-800 relative shadow-2xl">
             <button
-              onClick={() => setIsAddStaffOpen(false)}
+              type="button"
+              onClick={() => { setIsAddStaffOpen(false); setAddStaffError(null); }}
               className="absolute top-5 left-5 p-2 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition"
             >
               <X className="w-5 h-5" />
@@ -14742,16 +14785,23 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 />
               </div>
 
-              <div className="pt-2 flex items-center space-x-3 rtl:space-x-reverse">
+              {addStaffError && (
+                <div className="p-3 rounded-2xl bg-rose-950/90 border border-rose-500/50 text-rose-200 text-xs font-bold leading-relaxed">
+                  ❌ {addStaffError}
+                </div>
+              )}
+
+              <div className="sticky bottom-0 bg-slate-900 pt-3 pb-1 border-t border-slate-800 flex items-center space-x-3 rtl:space-x-reverse">
                 <button
                   type="submit"
-                  className="flex-1 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-sm transition shadow-md"
+                  disabled={isAddingStaff}
+                  className="flex-1 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-sm transition shadow-md disabled:opacity-50"
                 >
-                  حفظ وإضافة الموظف
+                  {isAddingStaff ? 'جاري الحفظ...' : 'حفظ وإضافة الموظف'}
                 </button>
                 <button
                   type="button"
-                  onClick={() => setIsAddStaffOpen(false)}
+                  onClick={() => { setIsAddStaffOpen(false); setAddStaffError(null); }}
                   className="px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-400 text-xs font-semibold"
                 >
                   إلغاء

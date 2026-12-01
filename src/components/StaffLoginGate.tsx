@@ -172,16 +172,15 @@ export const StaffLoginGate: React.FC<StaffLoginGateProps> = ({
         } catch {}
       }
 
-      // 🛡️ تنظيف وتفريغ أي جلسة سابقة أو بيانات مخزنة مرتبطة بالكاشير أو المدير تماماً قبل حفظ بيانات الجلسة الجديدة
-      LoyaltyService.clearStaffSession(store.id, 'cashier', store.slug);
-      LoyaltyService.clearStaffSession(store.id, 'admin', store.slug);
+      // 🛡️ تنظيف الجلسة السابقة لنفس البوابة فقط (عدم مسح جلسة المدير عند دخول الكاشير على نفس الجوال والعكس)
+      const targetBucket: 'admin' | 'cashier' = staff.role === 'admin' ? 'admin' : 'cashier';
+      LoyaltyService.clearStaffSession(store.id, targetBucket, store.slug);
       try {
         localStorage.removeItem('radar_unified_auth_user');
-        localStorage.removeItem(`radar_stoken_${store.id}_cashier`);
-        localStorage.removeItem(`radar_stoken_${store.id}_admin`);
+        localStorage.removeItem(`radar_stoken_${store.id}_${targetBucket}`);
         if (store.slug) {
-          localStorage.removeItem(`radar_session_${store.slug}_cashier`);
-          localStorage.removeItem(`radar_session_${store.slug}_admin`);
+          localStorage.removeItem(`radar_session_${store.slug}_${targetBucket}`);
+          localStorage.removeItem(`radar_stoken_${store.slug}_${targetBucket}`);
         }
       } catch {}
 

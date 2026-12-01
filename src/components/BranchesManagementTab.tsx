@@ -321,16 +321,25 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
     setActionError(null);
     setModalError(null);
     try {
+      const nextOverride = selectedHoursBranch.manual_override !== 'auto' ? 'auto' : selectedHoursBranch.manual_override;
       const updated = await LoyaltyService.updateStoreBranch(
         selectedHoursBranch.id,
-        { working_hours: editingSchedule },
+        {
+          working_hours: editingSchedule,
+          ...(selectedHoursBranch.manual_override !== 'auto' ? { manual_override: 'auto' } : {}),
+        },
         store.id
       );
       if (updated) {
+        const savedHours = updated.working_hours || editingSchedule;
         setBranches((prev) =>
-          prev.map((b) => (b.id === selectedHoursBranch.id ? { ...b, working_hours: editingSchedule } : b))
+          prev.map((b) =>
+            b.id === selectedHoursBranch.id
+              ? { ...b, working_hours: savedHours, manual_override: updated.manual_override || nextOverride }
+              : b
+          )
         );
-        notifySuccess('تم حفظ جدول أوقات العمل للفرع بنجاح!');
+        notifySuccess('تم حفظ جدول أوقات العمل للفرع بنجاح وتفعيله تلقائياً!');
         setModalError(null);
         setIsHoursModalOpen(false);
       } else {
@@ -1077,8 +1086,8 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
       {/* ⏰ MODAL: محرر أوقات العمل الأسبوعية للفرع (7 Days Schedule) */}
       {/* ======================================================== */}
       {isHoursModalOpen && selectedHoursBranch && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-          <div className="w-full max-w-2xl bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-5 shadow-2xl max-h-[90vh] overflow-y-auto">
+        <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-md animate-fade-in">
+          <div className="w-full max-w-2xl bg-slate-900 border border-slate-800 rounded-3xl p-5 sm:p-6 space-y-4 shadow-2xl max-h-[88dvh] overflow-y-auto">
             {/* Modal Header */}
             <div className="flex items-center justify-between pb-4 border-b border-slate-800">
               <div className="flex items-center gap-3">
@@ -1196,11 +1205,11 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
             )}
 
             {/* Modal Actions */}
-            <div className="pt-4 border-t border-slate-800 flex items-center justify-end gap-2.5">
+            <div className="sticky bottom-0 bg-slate-900 pt-3 pb-1 border-t border-slate-800 z-10 flex items-center justify-end gap-2.5">
               <button
                 type="button"
                 onClick={() => setIsHoursModalOpen(false)}
-                className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 hover:text-white text-xs font-bold transition"
+                className="px-4 py-2.5 rounded-xl bg-slate-800 text-slate-300 hover:text-white text-xs font-bold transition"
               >
                 إلغاء
               </button>
@@ -1208,7 +1217,7 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
                 type="button"
                 disabled={isSavingHours}
                 onClick={handleSaveWorkingHours}
-                className="px-5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs transition flex items-center gap-1.5 shadow-lg shadow-amber-500/20 disabled:opacity-50"
+                className="flex-1 sm:flex-none px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs transition flex items-center justify-center gap-1.5 shadow-lg shadow-amber-500/20 disabled:opacity-50"
               >
                 <Save className="w-4 h-4" />
                 <span>{isSavingHours ? 'جاري الحفظ...' : 'حفظ الجدول الأسبوعي 💾'}</span>
@@ -1222,8 +1231,8 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
       {/* 🏢 MODAL: إضافة / تعديل بيانات الفرع */}
       {/* ======================================================== */}
       {isAddEditModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-          <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-5 shadow-2xl">
+        <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-md animate-fade-in">
+          <div className="w-full max-w-md max-h-[88dvh] overflow-y-auto bg-slate-900 border border-slate-800 rounded-3xl p-5 sm:p-6 space-y-5 shadow-2xl">
             <div className="flex items-center justify-between pb-4 border-b border-slate-800">
               <h3 className="text-sm sm:text-base font-black text-white flex items-center gap-2">
                 <Building2 className="w-5 h-5 text-amber-400" />
@@ -1331,8 +1340,8 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
       {/* 🛵 MODAL: إعدادات نطاق وأسعار التوصيل وموقع الفرع الجغرافي */}
       {/* ======================================================== */}
       {isDeliveryModalOpen && selectedDeliveryBranch && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-          <div className="w-full max-w-2xl bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-5 shadow-2xl max-h-[90vh] overflow-y-auto">
+        <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-md animate-fade-in">
+          <div className="w-full max-w-2xl bg-slate-900 border border-slate-800 rounded-3xl p-5 sm:p-6 space-y-5 shadow-2xl max-h-[88dvh] overflow-y-auto">
             {/* Modal Header */}
             <div className="flex items-center justify-between pb-4 border-b border-slate-800">
               <div className="flex items-center gap-3">

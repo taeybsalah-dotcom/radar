@@ -1507,7 +1507,12 @@ export default {
         let html = await response.text();
         const safeTitle = escapeHtmlAttr(meta.manifestShortName);
         const safeManifestHref = escapeHtmlAttr(meta.manifestHref);
-        const safeIcon = escapeHtmlAttr(meta.iconUrl);
+        const bgHex = String(meta.bgColor || '#0F172A').replace('#', '') || '0F172A';
+        const appleTouchUrl =
+          meta.iconUrl.startsWith('https://') || meta.iconUrl.startsWith('http://')
+            ? `${url.origin}/api/pwa-icon?size=192&bg=${encodeURIComponent(bgHex)}&url=${encodeURIComponent(meta.iconUrl)}`
+            : `${url.origin}/icon-192.png`;
+        const safeAppleIcon = escapeHtmlAttr(appleTouchUrl);
 
         html = html.replace(/<title>[\s\S]*?<\/title>/i, () => `<title>${safeTitle}</title>`);
         html = html.replace(
@@ -1516,8 +1521,19 @@ export default {
         );
         html = html.replace(
           /<link\s+rel="manifest"\s+href="[^"]*"\s+id="app-manifest"\s*\/?>/i,
-          () => `<link rel="manifest" href="${safeManifestHref}" id="app-manifest" />\n    <link rel="apple-touch-icon" href="${safeIcon}" />`
+          () => `<link rel="manifest" href="${safeManifestHref}" id="app-manifest" />`
         );
+        if (/<link\s+rel="apple-touch-icon"[^>]*>/i.test(html)) {
+          html = html.replace(
+            /<link\s+rel="apple-touch-icon"[^>]*>/i,
+            () => `<link rel="apple-touch-icon" sizes="180x180" href="${safeAppleIcon}" />`
+          );
+        } else {
+          html = html.replace(
+            /<link\s+rel="manifest"[^>]*>/i,
+            (m) => `${m}\n    <link rel="apple-touch-icon" sizes="180x180" href="${safeAppleIcon}" />`
+          );
+        }
 
         headers.delete('content-length');
         return new Response(html, {

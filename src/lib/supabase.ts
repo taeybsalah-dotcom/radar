@@ -3531,10 +3531,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       throw new Error('تعذر الاتصال بقاعدة البيانات السحابية لإضافة الموظف');
     }
 
-    const staffToken =
-      this.getStaffToken(resolvedStoreId, 'admin') ||
-      this.getStaffToken(resolvedStoreId, 'any') ||
-      getActiveStaffToken();
+    const staffToken = this.getStaffToken(resolvedStoreId, 'admin');
 
     const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc('create_store_staff_secure', {
       p_store_id: resolvedStoreId,
@@ -3544,7 +3541,8 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
 
     if (rpcErr || !rpcRes || rpcRes.success === false || !rpcRes.staff) {
       if (rpcRes?.error === 'UNAUTHORIZED_ADMIN') {
-        this.revokeStaffToken(resolvedStoreId, 'admin');
+        this.clearStaffSession(resolvedStoreId, 'admin');
+        throw new Error('انتهت صلاحية جلسة المدير — يرجى تسجيل الدخول بالرمز السري (PIN) مرة أخرى ثم إعادة الحفظ');
       }
       throw new Error(rpcRes?.message || rpcErr?.message || 'تعذر حفظ الموظف في السحابة');
     }
@@ -3585,10 +3583,9 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
         throw new Error('معرف الموظف غير صالح أو تعذر الاتصال بالسحابة');
       }
 
-      const staffToken =
-        (effectiveStoreId
-          ? this.getStaffToken(effectiveStoreId, 'admin') || this.getStaffToken(effectiveStoreId, 'any')
-          : null) || getActiveStaffToken();
+      const staffToken = effectiveStoreId
+        ? this.getStaffToken(effectiveStoreId, 'admin')
+        : getActiveStaffToken();
 
       const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc('update_store_staff_secure', {
         p_staff_id: staffId,
@@ -3598,7 +3595,8 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
 
       if (rpcErr || !rpcRes || rpcRes.success === false || !rpcRes.staff) {
         if (rpcRes?.error === 'UNAUTHORIZED_ADMIN' && effectiveStoreId) {
-          this.revokeStaffToken(effectiveStoreId, 'admin');
+          this.clearStaffSession(effectiveStoreId, 'admin');
+          throw new Error('انتهت صلاحية جلسة المدير — يرجى تسجيل الدخول بالرمز السري (PIN) مرة أخرى ثم إعادة الحفظ');
         }
         throw new Error(rpcRes?.message || rpcErr?.message || 'تعذر تحديث بيانات الموظف في السحابة');
       }
@@ -3687,10 +3685,9 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       throw new Error('معرف الموظف غير صالح أو تعذر الاتصال بالسحابة');
     }
 
-    const staffToken =
-      (resolvedStoreId
-        ? this.getStaffToken(resolvedStoreId, 'admin') || this.getStaffToken(resolvedStoreId, 'any')
-        : null) || getActiveStaffToken();
+    const staffToken = resolvedStoreId
+      ? this.getStaffToken(resolvedStoreId, 'admin')
+      : getActiveStaffToken();
 
     const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc('delete_store_staff_secure', {
       p_staff_id: staffId,
@@ -3699,7 +3696,8 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
 
     if (rpcErr || !rpcRes || rpcRes.success === false) {
       if (rpcRes?.error === 'UNAUTHORIZED_ADMIN' && resolvedStoreId) {
-        this.revokeStaffToken(resolvedStoreId, 'admin');
+        this.clearStaffSession(resolvedStoreId, 'admin');
+        throw new Error('انتهت صلاحية جلسة المدير — يرجى تسجيل الدخول بالرمز السري (PIN) مرة أخرى ثم إعادة الحفظ');
       }
       throw new Error(rpcRes?.message || rpcErr?.message || 'تعذر حذف الموظف من السحابة');
     }
@@ -4025,17 +4023,23 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     }
   },
 
-  getStaffToken(storeId?: string, role: 'admin' | 'cashier' | 'any' = 'any'): string | null {
+  getStaffToken(storeId?: string, role: 'admin' | 'cashier' | 'any' = 'any', storeSlug?: string): string | null {
     try {
       const roles: Array<'admin' | 'cashier'> = role === 'any' ? ['admin', 'cashier'] : [role];
-      if (storeId) {
+      if (storeId || storeSlug) {
         for (const r of roles) {
-          const t = localStorage.getItem(`radar_stoken_${storeId}_${r}`);
-          if (t) return t;
+          if (storeId) {
+            const t = localStorage.getItem(`radar_stoken_${storeId}_${r}`);
+            if (t) return t;
+          }
+          if (storeSlug) {
+            const tSlug = localStorage.getItem(`radar_stoken_${storeSlug}_${r}`);
+            if (tSlug) return tSlug;
+          }
         }
+        return null;
       }
-      // معرف المتجر غير معروف أو مسجل تحت المعرف البديل (UUID مقابل Slug):
-      // الفحص التلقائي لجميع المفاتيح الصالحة لهذا الدور
+      // في حال عدم تحديد متجر، ابحث في المفاتيح النشطة لهذا الدور
       for (const r of roles) {
         for (let i = 0; i < localStorage.length; i++) {
           const k = localStorage.key(i);
@@ -12990,10 +12994,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       throw new Error('تعذر الاتصال بقاعدة البيانات السحابية لإضافة الفرع');
     }
 
-    const staffToken =
-      this.getStaffToken(resolvedStoreId, 'admin') ||
-      this.getStaffToken(resolvedStoreId, 'any') ||
-      getActiveStaffToken();
+    const staffToken = this.getStaffToken(resolvedStoreId, 'admin');
 
     const { data, error } = await (supabase as any).rpc('create_store_branch_secure', {
       p_store_id: resolvedStoreId,
@@ -13002,6 +13003,10 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     });
 
     if (error) {
+      if (/UNAUTHORIZED/i.test(String(error.message || ''))) {
+        this.clearStaffSession(resolvedStoreId, 'admin');
+        throw new Error('انتهت صلاحية جلسة المدير — يرجى تسجيل الدخول بالرمز السري (PIN) مرة أخرى ثم إعادة الحفظ');
+      }
       throw new Error(error.message || 'تعذر إضافة الفرع في السحابة');
     }
     if (!data || !data.success || !data.branch) {
@@ -13026,10 +13031,9 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     }
 
     const resolvedStoreId = storeId ? await this.resolveStoreId(storeId) : undefined;
-    const staffToken =
-      (resolvedStoreId
-        ? this.getStaffToken(resolvedStoreId, 'admin') || this.getStaffToken(resolvedStoreId, 'any')
-        : null) || getActiveStaffToken();
+    const staffToken = resolvedStoreId
+      ? this.getStaffToken(resolvedStoreId, 'admin')
+      : getActiveStaffToken();
 
     const { data, error } = await (supabase as any).rpc('update_store_branch_secure', {
       p_branch_id: cleanId,
@@ -13038,6 +13042,10 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     });
 
     if (error) {
+      if (/UNAUTHORIZED/i.test(String(error.message || ''))) {
+        if (resolvedStoreId) this.clearStaffSession(resolvedStoreId, 'admin');
+        throw new Error('انتهت صلاحية جلسة المدير — يرجى تسجيل الدخول بالرمز السري (PIN) مرة أخرى ثم إعادة الحفظ');
+      }
       throw new Error(error.message || 'تعذر حفظ تعديلات الفرع في السحابة');
     }
     if (!data || !data.success || !data.branch) {
@@ -13058,10 +13066,9 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     }
 
     const resolvedStoreId = storeId ? await this.resolveStoreId(storeId) : undefined;
-    const staffToken =
-      (resolvedStoreId
-        ? this.getStaffToken(resolvedStoreId, 'admin') || this.getStaffToken(resolvedStoreId, 'any')
-        : null) || getActiveStaffToken();
+    const staffToken = resolvedStoreId
+      ? this.getStaffToken(resolvedStoreId, 'admin')
+      : getActiveStaffToken();
 
     const { data, error } = await (supabase as any).rpc('delete_store_branch_secure', {
       p_branch_id: cleanId,
@@ -13069,6 +13076,10 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     });
 
     if (error) {
+      if (/UNAUTHORIZED/i.test(String(error.message || ''))) {
+        if (resolvedStoreId) this.clearStaffSession(resolvedStoreId, 'admin');
+        throw new Error('انتهت صلاحية جلسة المدير — يرجى تسجيل الدخول بالرمز السري (PIN) مرة أخرى ثم إعادة الحفظ');
+      }
       throw new Error(error.message || 'تعذر حذف الفرع في السحابة');
     }
     if (!data || !data.success) {

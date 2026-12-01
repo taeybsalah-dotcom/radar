@@ -279,14 +279,19 @@ export function updateDynamicPWA(store: Store | null, portal: string = 'customer
     console.warn('Dynamic manifest link error:', e);
   }
 
-  // 3. Apple Touch Icon
+  // 3. Apple Touch Icon (strictly opaque PNG via same-origin proxy for iOS Safari)
   let appleTouchIcon = document.querySelector('link[rel="apple-touch-icon"]') as HTMLLinkElement;
   if (!appleTouchIcon) {
     appleTouchIcon = document.createElement('link');
     appleTouchIcon.rel = 'apple-touch-icon';
+    appleTouchIcon.setAttribute('sizes', '180x180');
     document.head.appendChild(appleTouchIcon);
   }
-  appleTouchIcon.href = storeIconUrl;
+  const appleBgHex = primaryColor.replace('#', '') || '0F172A';
+  appleTouchIcon.href =
+    storeIconUrl.startsWith('https://') || storeIconUrl.startsWith('http://')
+      ? `/api/pwa-icon?size=192&bg=${encodeURIComponent(appleBgHex)}&url=${encodeURIComponent(storeIconUrl)}`
+      : '/icon-192.png';
 
   // 4. Favicon - Strictly sets the tab icon to a perfectly circular logo (like Apple & Google)!
   setCircularFavicon(storeIconUrl);

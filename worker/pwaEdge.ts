@@ -652,9 +652,24 @@ export function injectPwaHtmlMeta(html: string, meta: DynamicPwaMetadata): strin
   out = replaceOrAppendMeta(out, 'property', 'og:image', meta.iconUrl);
 
   // 3. Icons & Manifest
+  const origin = (() => {
+    try {
+      return new URL(meta.startUrl).origin;
+    } catch {
+      return '';
+    }
+  })();
+  const bgHex = String(meta.backgroundColor || '#0F172A').replace('#', '') || '0F172A';
+  const appleIconUrl =
+    origin && (meta.iconUrl.startsWith('https://') || meta.iconUrl.startsWith('http://'))
+      ? `${origin}/api/pwa-icon?size=192&bg=${encodeURIComponent(bgHex)}&url=${encodeURIComponent(meta.iconUrl)}`
+      : origin
+        ? `${origin}/icon-192.png`
+        : '/icon-192.png';
+
   out = replaceOrAppendLink(out, 'icon', meta.iconUrl, `type="${escapeHtmlAttr(meta.iconMimeType)}"`);
   out = replaceOrAppendLink(out, 'shortcut icon', meta.iconUrl, `type="${escapeHtmlAttr(meta.iconMimeType)}"`);
-  out = replaceOrAppendLink(out, 'apple-touch-icon', meta.iconUrl);
+  out = replaceOrAppendLink(out, 'apple-touch-icon', appleIconUrl, 'sizes="180x180"');
   out = replaceOrAppendLink(out, 'manifest', meta.manifestHref, 'id="app-manifest"');
 
   return out;
