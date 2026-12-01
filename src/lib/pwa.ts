@@ -223,8 +223,18 @@ export function updateDynamicPWA(store: Store | null, portal: string = 'customer
 
   const buildCleanStartUrl = () => {
     if (slug) {
-      if (portal === 'cashier') return `/${slug}/cashier`;
-      if (portal === 'scanner') return `/${slug}/scan`;
+      const currentPathLower = window.location.pathname.toLowerCase();
+      if (portal === 'cashier' || portal === 'scanner') {
+        if (
+          currentPathLower === `/${slug.toLowerCase()}/pos` ||
+          currentPathLower === `/${slug.toLowerCase()}/cashier` ||
+          currentPathLower === `/${slug.toLowerCase()}/scan` ||
+          currentPathLower === `/${slug.toLowerCase()}/scanner`
+        ) {
+          return window.location.pathname;
+        }
+        return portal === 'scanner' ? `/${slug}/scan` : `/${slug}/cashier`;
+      }
       if (portal === 'admin') return `/${slug}/admin`;
       if (portal === 'kds') return `/${slug}/kds`;
       if (portal === 'driver') return `/${slug}/driver`;

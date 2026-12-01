@@ -1,5 +1,5 @@
 // 🔔 Radar Loyalty Engine — Web Push & Background Notification Service Worker
-const CACHE_NAME = 'radar-sw-v1';
+const CACHE_NAME = 'radar-sw-v2';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -11,6 +11,12 @@ self.addEventListener('activate', (event) => {
       console.log('[Radar SW] Service Worker active and controlling clients');
     })
   );
+});
+
+// Required by Android Chrome WebAPK installability check (network pass-through for navigations)
+self.addEventListener('fetch', (event) => {
+  if (event.request.method !== 'GET' || event.request.mode !== 'navigate') return;
+  event.respondWith(fetch(event.request));
 });
 
 // Handle Push Events (when browser/screen is closed)

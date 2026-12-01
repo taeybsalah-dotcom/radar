@@ -457,7 +457,9 @@ export async function resolveDynamicPwaMetadata(
       const storeName = String(store.name || store.slug || storeSlug).trim();
       const canonicalSlug = String(store.slug || storeSlug).trim().toLowerCase();
       const canonicalPath = buildCanonicalStorePath(canonicalSlug, portal);
-      const { title, shortName, description } = getStorePortalTitle(storeName, portal);
+      const isLoyaltyOnly = store.fulfillment_settings?.enable_pos === false;
+      const effectivePortal = portal === 'cashier' && isLoyaltyOnly ? 'scan' : portal;
+      const { title, shortName, description } = getStorePortalTitle(storeName, effectivePortal);
       const iconUrl = resolveAbsoluteIconUrl(store.logo_url, url.origin);
       const themeColor = String(store.primary_color || '#0F172A').trim();
 
@@ -467,7 +469,7 @@ export async function resolveDynamicPwaMetadata(
       return {
         kind: 'store',
         storeSlug: canonicalSlug,
-        portal,
+        portal: effectivePortal,
         title,
         shortName,
         description,
@@ -476,7 +478,7 @@ export async function resolveDynamicPwaMetadata(
         iconUrl,
         iconMimeType: detectIconMimeType(iconUrl),
         startUrl: `${url.origin}${canonicalPath}`,
-        scope: `${url.origin}${canonicalPath}`,
+        scope: `${url.origin}/${encodeURIComponent(canonicalSlug)}`,
         manifestId: canonicalPath,
         manifestHref: `/api/manifest?${manifestParams.toString()}`,
       };
@@ -544,6 +546,21 @@ export async function resolveDynamicPwaMetadata(
 }
 
 export function buildManifestJson(meta: DynamicPwaMetadata): Record<string, unknown> {
+  const origin = (() => {
+    try {
+      return new URL(meta.startUrl).origin;
+    } catch {
+      return '';
+    }
+  })();
+  const bgHex = String(meta.backgroundColor || '#0F172A').replace('#', '') || '0F172A';
+  const buildIconSrc = (size: 192 | 512, maskable = false) => {
+    if (origin && (meta.iconUrl.startsWith('https://') || meta.iconUrl.startsWith('http://'))) {
+      return `${origin}/api/pwa-icon?size=${size}&bg=${encodeURIComponent(bgHex)}&url=${encodeURIComponent(meta.iconUrl)}${maskable ? '&maskable=1' : ''}`;
+    }
+    return origin ? `${origin}/icon-${size}.png` : `/icon-${size}.png`;
+  };
+
   return {
     id: meta.manifestId,
     name: meta.kind === 'store' ? meta.title : meta.shortName,
@@ -557,15 +574,21 @@ export function buildManifestJson(meta: DynamicPwaMetadata): Record<string, unkn
     theme_color: meta.themeColor,
     icons: [
       {
-        src: meta.iconUrl,
-        sizes: '192x192 512x512',
-        type: meta.iconMimeType,
+        src: buildIconSrc(192),
+        sizes: '192x192',
+        type: 'image/png',
         purpose: 'any',
       },
       {
-        src: meta.iconUrl,
+        src: buildIconSrc(512),
         sizes: '512x512',
-        type: meta.iconMimeType,
+        type: 'image/png',
+        purpose: 'any',
+      },
+      {
+        src: buildIconSrc(512, true),
+        sizes: '512x512',
+        type: 'image/png',
         purpose: 'maskable',
       },
     ],

@@ -854,7 +854,9 @@ async function resolveDynamicPwaMetadata(url: URL, env: Env, requestHeaders?: He
       const parsedStart = new URL(rawStartUrl, url.origin);
       if (parsedStart.origin === url.origin) {
         resolvedStartUrl = parsedStart.href;
-        resolvedScope = `${url.origin}${parsedStart.pathname}`;
+        resolvedScope = storeSlug
+          ? `${url.origin}/${encodeURIComponent(storeSlug)}`
+          : `${url.origin}${parsedStart.pathname}`;
         resolvedId = parsedStart.pathname;
       }
     } catch {}
@@ -883,17 +885,25 @@ async function resolveDynamicPwaMetadata(url: URL, env: Env, requestHeaders?: He
         storeResolved = true;
         const sName = String(s.name).trim();
         const sLogo = s.logo_url || s.fulfillment_settings?.logo_url || '';
+        const isLoyaltyOnly = s.fulfillment_settings?.enable_pos === false;
         themeColor = s.secondary_color || '#F59E0B';
         bgColor = s.primary_color || '#0F172A';
 
         canonicalPath = buildCanonicalStorePath(storeSlug, portal);
-        resolvedStartUrl = `${url.origin}${canonicalPath}`;
-        resolvedScope = `${url.origin}${canonicalPath}`;
-        resolvedId = canonicalPath;
+        if (!rawStartUrl) {
+          resolvedStartUrl = `${url.origin}${canonicalPath}`;
+          resolvedId = canonicalPath;
+        }
+        resolvedScope = `${url.origin}/${encodeURIComponent(storeSlug)}`;
 
         if (portal === 'cashier') {
-          manifestName = `${sName} - الكاشير`;
-          manifestShortName = `${sName} POS`;
+          if (isLoyaltyOnly) {
+            manifestName = `${sName} - ماسح الولاء`;
+            manifestShortName = `${sName} ماسح`;
+          } else {
+            manifestName = `${sName} - الكاشير`;
+            manifestShortName = `${sName} POS`;
+          }
         } else if (portal === 'admin') {
           manifestName = `${sName} - الإدارة`;
           manifestShortName = `${sName} إدارة`;
@@ -1351,10 +1361,50 @@ export default {
       return fetch(proxyRequest);
     }
 
+    // 4.5 Exact-Dimension Same-Origin PNG PWA Icon Proxy (for Android WebAPK installability)
+    if (url.pathname === '/api/pwa-icon' && request.method === 'GET') {
+      const size = url.searchParams.get('size') === '512' ? 512 : 192;
+      const bg = (url.searchParams.get('bg') || '0F172A').replace(/[^0-9a-fA-F]/g, '').slice(0, 6) || '0F172A';
+      const srcUrl = (url.searchParams.get('url') || '').trim();
+
+      if (srcUrl.startsWith('https://') || srcUrl.startsWith('http://')) {
+        try {
+          const resizeUrl = `https://wsrv.nl/?url=${encodeURIComponent(srcUrl)}&output=png&w=${size}&h=${size}&fit=contain&cbg=${bg}`;
+          const res = await fetch(resizeUrl, { cf: { cacheTtl: 86400 } } as any);
+          if (res.ok && (res.headers.get('content-type') || '').toLowerCase().includes('image/png')) {
+            return new Response(res.body, {
+              status: 200,
+              headers: {
+                'Content-Type': 'image/png',
+                'Cache-Control': 'public, max-age=86400',
+                ...CORS_HEADERS,
+              },
+            });
+          }
+        } catch {}
+      }
+
+      const fallbackRes = await env.ASSETS.fetch(new Request(new URL(`/icon-${size}.png`, url.origin).toString()));
+      return new Response(fallbackRes.body, {
+        status: fallbackRes.status,
+        headers: {
+          'Content-Type': 'image/png',
+          'Cache-Control': 'public, max-age=86400',
+          ...CORS_HEADERS,
+        },
+      });
+    }
+
     // 5. Dynamic Web App Manifest Route (Store-aware & Tenant-aware)
     if (url.pathname === '/api/manifest' || url.pathname === '/manifest.webmanifest' || url.pathname === '/manifest.json') {
       const meta = await resolveDynamicPwaMetadata(url, env, request.headers);
-      const iconMime = detectIconMimeType(meta.iconUrl);
+      const bgHex = String(meta.bgColor || '#0F172A').replace('#', '') || '0F172A';
+      const buildIconSrc = (size: 192 | 512, maskable = false) => {
+        if (meta.iconUrl.startsWith('https://') || meta.iconUrl.startsWith('http://')) {
+          return `${url.origin}/api/pwa-icon?size=${size}&bg=${encodeURIComponent(bgHex)}&url=${encodeURIComponent(meta.iconUrl)}${maskable ? '&maskable=1' : ''}`;
+        }
+        return `${url.origin}/icon-${size}.png`;
+      };
 
       const manifest = {
         id: meta.resolvedId,
@@ -1369,16 +1419,22 @@ export default {
         orientation: 'portrait',
         icons: [
           {
-            src: meta.iconUrl,
-            sizes: '192x192 512x512',
-            type: iconMime,
-            purpose: 'any maskable',
+            src: buildIconSrc(192),
+            sizes: '192x192',
+            type: 'image/png',
+            purpose: 'any',
           },
           {
-            src: meta.iconUrl,
-            sizes: '192x192',
-            type: iconMime,
+            src: buildIconSrc(512),
+            sizes: '512x512',
+            type: 'image/png',
             purpose: 'any',
+          },
+          {
+            src: buildIconSrc(512, true),
+            sizes: '512x512',
+            type: 'image/png',
+            purpose: 'maskable',
           },
         ],
       };
