@@ -34,17 +34,20 @@ import { TablesManagementView } from './merchant/TablesManagementView';
 import { DriversManagementView } from './merchant/DriversManagementView';
 import { SubTabsHubGrid } from './merchant/SubTabsHubGrid';
 import { SubSectionFocusedHeader } from './merchant/SubSectionFocusedHeader';
+import { TimePicker12h, formatTimeRange12hAr } from './common/TimePicker12h';
 
 interface BranchesManagementTabProps {
   store: Store;
   staffList: StoreStaff[];
   onStaffUpdated?: () => void;
+  onBranchesUpdated?: (branches: StoreBranch[]) => void;
 }
 
 export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
   store,
   staffList,
   onStaffUpdated,
+  onBranchesUpdated,
 }) => {
   const activeModules = useMemo(() => getStoreActiveModules(store), [store]);
   const hasDeliveryFeature = activeModules.orders || activeModules.drivers;
@@ -117,6 +120,8 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
   const [mapUrlInput, setMapUrlInput] = useState<string>('');
   const [isLocatingGPS, setIsLocatingGPS] = useState(false);
   const [isSavingDeliverySettings, setIsSavingDeliverySettings] = useState(false);
+  const [hasLoadedBranches, setHasLoadedBranches] = useState(false);
+  const [assigningStaffBranchId, setAssigningStaffBranchId] = useState<string | null>(null);
 
   const loadBranches = async () => {
     if (!store?.id) return;
@@ -124,6 +129,8 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
     try {
       const data = await LoyaltyService.getStoreBranches(store.id);
       setBranches(data);
+      setHasLoadedBranches(true);
+      onBranchesUpdated?.(data);
     } catch (e: any) {
       setActionError('تعذر تحميل بيانات الفروع.');
     } finally {
@@ -134,6 +141,12 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
   useEffect(() => {
     loadBranches();
   }, [store?.id]);
+
+  useEffect(() => {
+    if (hasLoadedBranches && onBranchesUpdated) {
+      onBranchesUpdated(branches);
+    }
+  }, [branches, hasLoadedBranches]);
 
   const notifySuccess = (msg: string) => {
     setSuccessMessage(msg);
@@ -317,6 +330,18 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
   // Save Working Hours
   const handleSaveWorkingHours = async () => {
     if (!selectedHoursBranch) return;
+    const invalidDay = editingSchedule.find(
+      (d) =>
+        d.is_open &&
+        (!/^\d{2}:\d{2}$/.test(String(d.open_time || '').trim()) ||
+          !/^\d{2}:\d{2}$/.test(String(d.close_time || '').trim()))
+    );
+    if (invalidDay) {
+      const errMsg = `يرجى تحديد وقت فتح وإغلاق صحيح ليوم (${invalidDay.day_ar})`;
+      setModalError(errMsg);
+      return;
+    }
+
     setIsSavingHours(true);
     setActionError(null);
     setModalError(null);
@@ -359,29 +384,41 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
 
   // Assign Staff to Branch
   const handleAssignStaff = async (branchId: string, staffId: string) => {
-    if (!staffId) return;
+    if (!staffId || assigningStaffBranchId === branchId) return;
+    setAssigningStaffBranchId(branchId);
+    setActionError(null);
     try {
-      const ok = await LoyaltyService.assignStaffBranch(staffId, branchId);
+      const ok = await LoyaltyService.assignStaffBranch(staffId, branchId, store.id);
       if (ok) {
         notifySuccess('تم تعيين الموظف للفرع بنجاح!');
         if (onStaffUpdated) onStaffUpdated();
+      } else {
+        setActionError('تعذر تعيين الموظف للفرع.');
       }
-    } catch (e) {
-      setActionError('تعذر تعيين الموظف للفرع.');
+    } catch (e: any) {
+      setActionError(e?.message || 'تعذر تعيين الموظف للفرع.');
+    } finally {
+      setAssigningStaffBranchId(null);
     }
   };
 
   // Unassign Staff from Branch
   const handleUnassignStaff = async (branchId: string, staffId: string) => {
-    if (!staffId) return;
+    if (!staffId || assigningStaffBranchId === branchId) return;
+    setAssigningStaffBranchId(branchId);
+    setActionError(null);
     try {
-      const ok = await LoyaltyService.unassignStaffBranch(staffId, branchId);
+      const ok = await LoyaltyService.unassignStaffBranch(staffId, branchId, store.id);
       if (ok) {
         notifySuccess('تم إلغاء تعيين الموظف من هذا الفرع بنجاح!');
         if (onStaffUpdated) onStaffUpdated();
+      } else {
+        setActionError('تعذر إلغاء تعيين الموظف من الفرع.');
       }
-    } catch (e) {
-      setActionError('تعذر إلغاء تعيين الموظف من الفرع.');
+    } catch (e: any) {
+      setActionError(e?.message || 'تعذر إلغاء تعيين الموظف من الفرع.');
+    } finally {
+      setAssigningStaffBranchId(null);
     }
   };
 
@@ -888,6 +925,23 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
                         <span>إغلاق مؤقت</span>
                       </button>
                     </div>
+
+                    {(() => {
+                      const hrsList = Array.isArray(branch.working_hours) && branch.working_hours.length > 0
+                        ? branch.working_hours
+                        : DEFAULT_BRANCH_SCHEDULE;
+                      const todayIdx = new Date().getDay();
+                      const todaySchedule = hrsList.find((d) => Number(d.day) === todayIdx) || hrsList[0];
+                      const hoursSummary = todaySchedule?.is_open
+                        ? formatTimeRange12hAr(todaySchedule.open_time, todaySchedule.close_time)
+                        : 'مغلق اليوم حسب الجدول';
+                      return (
+                        <div className="flex items-center justify-between text-[11px] pt-1 text-slate-400">
+                          <span>⏰ دوام اليوم ({todaySchedule?.day_ar || 'اليوم'}):</span>
+                          <span className="font-bold text-amber-300">{hoursSummary}</span>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* Assigned Staff Preview with Badges, Unassign (X) and Add Dropdown */}
@@ -900,13 +954,16 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
 
                       {candidateStaff.length > 0 && (
                         <select
-                          className="bg-slate-900 border border-slate-700 hover:border-amber-500 rounded-xl px-2.5 py-1 text-[11px] text-amber-300 font-bold outline-none transition"
+                          disabled={assigningStaffBranchId === branch.id}
+                          className="bg-slate-900 border border-slate-700 hover:border-amber-500 rounded-xl px-2.5 py-1.5 text-[11px] text-amber-300 font-bold outline-none transition disabled:opacity-50"
                           onChange={(e) => {
                             if (e.target.value) handleAssignStaff(branch.id, e.target.value);
                             e.target.value = '';
                           }}
                         >
-                          <option value="">+ إضافة موظف للفرع</option>
+                          <option value="">
+                            {assigningStaffBranchId === branch.id ? 'جاري التعيين...' : '+ إضافة موظف للفرع'}
+                          </option>
                           {candidateStaff.map((st) => (
                             <option key={st.id} value={st.id}>
                               + {st.name} ({st.role === 'admin' ? 'مدير' : activeModules.pos ? 'كاشير' : 'موظف مسح ولاء'})
@@ -935,8 +992,9 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
                             </span>
                             <button
                               type="button"
+                              disabled={assigningStaffBranchId === branch.id}
                               onClick={() => handleUnassignStaff(branch.id, st.id)}
-                              className="p-0.5 rounded-md hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 transition"
+                              className="p-0.5 rounded-md hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 transition disabled:opacity-40"
                               title={`إلغاء تعيين ${st.name} من هذا الفرع`}
                             >
                               <X className="w-3.5 h-3.5" />
@@ -1116,31 +1174,31 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
             </div>
 
             {/* Quick Batch Setup Bar */}
-            <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 space-y-2">
-              <span className="text-xs font-bold text-slate-300 block">⚡ تعميم توقيت موحد سريع:</span>
-              <div className="flex items-center gap-2 flex-wrap">
+            <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 space-y-2.5">
+              <span className="text-xs font-bold text-slate-300 block">⚡ تعميم توقيت موحد سريع (نظام 12 ساعة):</span>
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 flex-wrap">
                 <div className="flex items-center gap-1.5 text-xs text-slate-400">
-                  <span>من:</span>
-                  <input
-                    type="time"
+                  <span className="shrink-0">من:</span>
+                  <TimePicker12h
                     value={batchOpenTime}
-                    onChange={(e) => setBatchOpenTime(e.target.value)}
-                    className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white"
+                    onChange={setBatchOpenTime}
+                    allowClear={false}
+                    defaultPeriod="AM"
                   />
                 </div>
                 <div className="flex items-center gap-1.5 text-xs text-slate-400">
-                  <span>إلى:</span>
-                  <input
-                    type="time"
+                  <span className="shrink-0">إلى:</span>
+                  <TimePicker12h
                     value={batchCloseTime}
-                    onChange={(e) => setBatchCloseTime(e.target.value)}
-                    className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white"
+                    onChange={setBatchCloseTime}
+                    allowClear={false}
+                    defaultPeriod="PM"
                   />
                 </div>
                 <button
                   type="button"
                   onClick={handleApplyBatchHours}
-                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 border border-amber-500/30 text-xs font-bold transition"
+                  className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-400 border border-amber-500/30 text-xs font-bold transition"
                 >
                   تطبيق على الكل
                 </button>
@@ -1152,13 +1210,13 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
               {editingSchedule.map((dayItem, idx) => (
                 <div
                   key={dayItem.day}
-                  className={`p-3 rounded-2xl border transition flex items-center justify-between gap-3 flex-wrap ${
+                  className={`p-3 rounded-2xl border transition flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
                     dayItem.is_open
                       ? 'bg-slate-950/90 border-slate-800'
                       : 'bg-slate-950/40 border-slate-800/40 opacity-60'
                   }`}
                 >
-                  <div className="flex items-center gap-3 w-32">
+                  <div className="flex items-center gap-3 sm:w-32">
                     <button
                       type="button"
                       onClick={() => handleToggleDay(idx)}
@@ -1174,21 +1232,25 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
                   </div>
 
                   {dayItem.is_open ? (
-                    <div className="flex items-center gap-2 text-xs">
-                      <span className="text-slate-400 text-[11px]">يفتح:</span>
-                      <input
-                        type="time"
-                        value={dayItem.open_time}
-                        onChange={(e) => handleTimeChange(idx, 'open_time', e.target.value)}
-                        className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1 text-xs text-white outline-none"
-                      />
-                      <span className="text-slate-400 text-[11px]">يغلق:</span>
-                      <input
-                        type="time"
-                        value={dayItem.close_time}
-                        onChange={(e) => handleTimeChange(idx, 'close_time', e.target.value)}
-                        className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1 text-xs text-white outline-none"
-                      />
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2 text-xs">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-slate-400 text-[11px] w-10 shrink-0">يفتح:</span>
+                        <TimePicker12h
+                          value={dayItem.open_time}
+                          onChange={(val) => handleTimeChange(idx, 'open_time', val)}
+                          allowClear={false}
+                          defaultPeriod="AM"
+                        />
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-slate-400 text-[11px] w-10 shrink-0">يغلق:</span>
+                        <TimePicker12h
+                          value={dayItem.close_time}
+                          onChange={(val) => handleTimeChange(idx, 'close_time', val)}
+                          allowClear={false}
+                          defaultPeriod="PM"
+                        />
+                      </div>
                     </div>
                   ) : (
                     <span className="text-xs font-bold text-rose-400">مغلق طوال اليوم</span>

@@ -340,8 +340,8 @@ export const TablesManagementView: React.FC<TablesManagementViewProps> = ({
       {/* ✏️ MODAL: ADD / EDIT DINING TABLE                        */}
       {/* ======================================================== */}
       {isEditModalOpen && editingTable && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in text-right" dir="rtl">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 w-full max-w-md shadow-2xl space-y-4">
+        <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-sm animate-fade-in text-right" dir="rtl">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 sm:p-6 w-full max-w-md max-h-[88dvh] overflow-y-auto shadow-2xl space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-slate-800">
               <h3 className="text-base font-black text-white flex items-center gap-2">
                 <Utensils className="w-5 h-5 text-amber-400" />

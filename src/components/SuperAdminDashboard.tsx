@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { StoreVatModeSection } from './merchant/StoreVatModeSection';
 import { Store, StoreOnboardingPayload, MerchantLead, LeadStatus, StoreInvoice, UnifiedLifecycleStage, UnifiedStageInfo, resolveUnifiedStage, getStoreUnifiedStage, getStoreActiveModules } from '../types';
 import { LoyaltyService, normalizePhone, getSupabaseClient, invalidateAdminStoresCache } from '../lib/supabase';
 import { getActiveTenantConfig, subscribeTenantBranding } from '../config/tenant';
@@ -4095,6 +4096,17 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                           </div>
                         </div>
                       </div>
+
+                      {/* الوضع الضريبي للمنشأة: بضريبة 15% أو بدون ضريبة (تحكم الوكيل) */}
+                      {editingStore && (
+                        <StoreVatModeSection
+                          store={editingStore}
+                          onSaved={(updated) => {
+                            setEditingStore(updated);
+                            setStores((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+                          }}
+                        />
+                      )}
 
                       {/* Pillar 2: موديولات العمليات والتشغيل اللوجستي (Operations & Kitchen & Fleet) */}
                       <div className="space-y-2 pt-1">

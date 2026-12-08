@@ -1,5 +1,5 @@
 import { InventoryItem, CatalogItemRecipe, ScannedSupplierInvoice, ScannedSupplierInvoiceItem, StockUnit, CatalogItem } from '../types';
-import { getSupabaseClient, isUUID } from './supabase';
+import { getSupabaseClient, isUUID, LoyaltyService } from './supabase';
 import { LoyaltyEvents } from './events';
 
 const INVENTORY_STORAGE_KEY_PREFIX = 'radar_inventory_items_';
@@ -8,6 +8,11 @@ const INVOICES_STORAGE_KEY_PREFIX = 'radar_supplier_invoices_';
 
 // Debounce tracker for background Supabase sync
 const lastInventorySyncMap = new Map<string, number>();
+
+function isDemoStoreKey(id: string): boolean {
+  const s = String(id || '').trim().toLowerCase();
+  return !s || s === 'default' || s === 'demo' || s === 'demo-cafe' || s === 'c0a80101-cafe-4000-8000-000000000001';
+}
 
 async function resolveStoreUUID(storeId: string): Promise<string> {
   if (!storeId || storeId === 'default') return storeId;
@@ -28,7 +33,7 @@ async function resolveStoreUUID(storeId: string): Promise<string> {
 
 /**
  * دالة مساعدة لحفظ بيانات المستودع (المخزون، الوصفات، الفواتير) مباشرة في عمود
- * fulfillment_settings (JSONB) داخل جدول stores الحي في قاعدة بيانات Supabase
+ * fulfillment_settings (JSONB) عبر RPC المؤمنة
  */
 async function persistWarehouseToStoreCloud(
   storeId: string,
@@ -43,32 +48,12 @@ async function persistWarehouseToStoreCloud(
     const supabase = getSupabaseClient();
     if (!supabase || !isUUID(resolvedStoreId)) return;
 
-    const { data: storeRow, error: fetchErr } = await (supabase as any)
-      .from('stores')
-      .select('fulfillment_settings')
-      .eq('id', resolvedStoreId)
-      .maybeSingle();
-
-    if (fetchErr) return;
-
-    const currentSettings =
-      storeRow?.fulfillment_settings && typeof storeRow.fulfillment_settings === 'object'
-        ? storeRow.fulfillment_settings
-        : {};
-
-    const nextSettings = {
-      ...currentSettings,
-      ...updates,
-      warehouse_updated_at: new Date().toISOString(),
-    };
-
-    await (supabase as any)
-      .from('stores')
-      .update({
-        fulfillment_settings: nextSettings,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', resolvedStoreId);
+    await LoyaltyService.updateStoreSettings(resolvedStoreId, {
+      fulfillment_settings: {
+        ...updates,
+        warehouse_updated_at: new Date().toISOString(),
+      } as any,
+    });
   } catch (err) {
     console.warn('persistWarehouseToStoreCloud warning:', err);
   }
@@ -231,13 +216,12 @@ export class InventoryService {
               : {};
 
           // 1. Sync Raw Materials (warehouse_inventory)
-          if (Array.isArray(fs.warehouse_inventory) && fs.warehouse_inventory.length > 0) {
+          if (Array.isArray(fs.warehouse_inventory)) {
             localStorage.setItem(`${INVENTORY_STORAGE_KEY_PREFIX}${cleanStoreId}`, JSON.stringify(fs.warehouse_inventory));
             if (resolvedStoreId !== cleanStoreId) {
               localStorage.setItem(`${INVENTORY_STORAGE_KEY_PREFIX}${resolvedStoreId}`, JSON.stringify(fs.warehouse_inventory));
             }
-          } else {
-            // Seed current inventory into Supabase stores.fulfillment_settings so cloud DB has it immediately
+          } else if (isDemoStoreKey(cleanStoreId)) {
             const currentLocal = this.getInventory(cleanStoreId);
             await persistWarehouseToStoreCloud(resolvedStoreId, {
               warehouse_inventory: currentLocal,
@@ -289,11 +273,15 @@ export class InventoryService {
       const raw = localStorage.getItem(key);
       let list: InventoryItem[];
       if (!raw) {
-        list = INITIAL_DEMO_INVENTORY.map((item) => ({
-          ...item,
-          store_id: cleanStoreId,
-        }));
-        localStorage.setItem(key, JSON.stringify(list));
+        if (isDemoStoreKey(cleanStoreId)) {
+          list = INITIAL_DEMO_INVENTORY.map((item) => ({
+            ...item,
+            store_id: cleanStoreId,
+          }));
+          localStorage.setItem(key, JSON.stringify(list));
+        } else {
+          list = [];
+        }
       } else {
         list = JSON.parse(raw);
       }
@@ -608,35 +596,6 @@ export class InventoryService {
         total_price: total,
       });
     });
-
-    if (extracted.length === 0) {
-      extracted.push(
-        {
-          raw_text: 'لحم أنجوس مفروم 20 كجم 38',
-          item_name: 'لحم أنجوس مفروم فاخر',
-          quantity: 20,
-          unit: 'kg',
-          unit_price: 38.0,
-          total_price: 760.0,
-        },
-        {
-          raw_text: 'حليب كامل الدسم 24 لتر 5.5',
-          item_name: 'حليب كامل الدسم مبستر',
-          quantity: 24,
-          unit: 'liter',
-          unit_price: 5.5,
-          total_price: 132.0,
-        },
-        {
-          raw_text: 'خبز بريوش طازج 60 حبة 1.25',
-          item_name: 'خبز بريوش طازج محمص',
-          quantity: 60,
-          unit: 'piece',
-          unit_price: 1.25,
-          total_price: 75.0,
-        }
-      );
-    }
 
     return extracted;
   }

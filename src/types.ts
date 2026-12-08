@@ -142,10 +142,15 @@ export function resolveUnifiedStage(
   }
 
   const it = item as any;
+  const isDirectStoreObject =
+    it.setup_fee_paid !== undefined ||
+    it.subscription_status !== undefined ||
+    it.subscription_end_date !== undefined;
 
-  // فحص المتجر المرتبط إذا كان العنصر عبارة عن Lead
+  // فحص المتجر المرتبط فقط إذا كان العنصر عبارة عن Lead وليس كائن متجر مكتمل من السيرفر
+  // (لمنع كاش المتصفح القديم في radar_local_stores من طغيان بيانات الاشتراك الحية على الأندرويد وغيره)
   let matchedStore: any = null;
-  if (typeof window !== 'undefined') {
+  if (!isDirectStoreObject && typeof window !== 'undefined') {
     try {
       const rawStores = localStorage.getItem('radar_local_stores');
       if (rawStores) {
@@ -403,7 +408,8 @@ export interface Store {
   slug: string;
   name: string;
   store_code?: string; // كود العرض المختصر للمتجر مثل RD-1001 للتعريف السريع
-  tax_number?: string; // الرقم الضريبي للمتجر لدى هيئة الزكاة والضريبة والجمارك (ZATCA)
+  tax_number?: string | null; // الرقم الضريبي للمتجر لدى هيئة الزكاة والضريبة والجمارك (ZATCA) - من fulfillment_settings
+  vat_enabled?: boolean; // true = فاتورة ضريبية 15%، false = فاتورة مبيعات بدون ضريبة (من fulfillment_settings.vat_enabled)
   vat_number?: string;
   cr_number?: string; // رقم السجل التجاري (10 أرقام)
   phone?: string;
@@ -672,6 +678,8 @@ export interface CatalogItem {
   duration_minutes?: number; // مدة الخدمة بالدقائق (إن وجدت)
   modifier_groups?: CatalogModifierGroup[];
   is_available: boolean; // متاح / نفد مؤقتاً
+  show_in_pos?: boolean; // الظهور في شاشة الكاشير (POS)
+  show_in_web?: boolean; // الظهور في تطبيق الويب / المنيو للعميل
   sort_order?: number;
   created_at?: string;
 }
@@ -763,6 +771,7 @@ export interface StoreFulfillmentSettings {
   dining_tables?: DiningTable[];
   cr_number?: string;
   tax_number?: string;
+  vat_enabled?: boolean;
   vat_number?: string;
   theme_mode?: string;
   background_color?: string;
@@ -914,6 +923,7 @@ export interface StoreStaff {
   phone?: string; // رقم الجوال الخاص بالموظف/المدير
   role: 'admin' | 'cashier';
   pin_code?: string;
+  has_revealable_pin?: boolean;
   is_active: boolean;
   can_manual_input_phone: boolean; // صلاحية خاصة بالموظف: هل مسموح له بإدخال الجوال يدوياً أم مسح إجباري فقط؟
   branch_id?: string | null; // الفرع الافتراضي المعين له الموظف
@@ -1806,6 +1816,7 @@ export interface StoreDriver {
   vehicle_type: DriverVehicleType;
   plate_number?: string;
   pin_code?: string; // رمز دخول سريع 4 أرقام
+  has_revealable_pin?: boolean;
   is_active: boolean;
   status: DriverWorkStatus; // حالة السائق الحالية
   auto_break_after_delivery?: boolean; // أخذ استراحة تلقائية بعد إنهاء المشوار الحالي

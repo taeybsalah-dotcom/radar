@@ -1579,10 +1579,12 @@ onClick={() => loadOperationsData()}            title="تحديث البيانا
                 <span>- إجمالي المرتجعات:</span>
                 <span>{Number(viewingShift.total_refunds || 0).toFixed(2)} ر.س</span>
               </div>
-              <div className="flex justify-between text-gray-700">
-                <span>- ضريبة القيمة المضافة (15%):</span>
-                <span>{Number(viewingShift.tax_amount || 0).toFixed(2)} ر.س</span>
-              </div>
+              {store.vat_enabled === true && (
+                <div className="flex justify-between text-gray-700">
+                  <span>- ضريبة القيمة المضافة (15%):</span>
+                  <span>{Number(viewingShift.tax_amount || 0).toFixed(2)} ر.س</span>
+                </div>
+              )}
             </div>
 
             <div className="py-2 border-b border-black text-[11px] space-y-1">

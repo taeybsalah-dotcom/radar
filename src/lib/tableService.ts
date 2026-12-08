@@ -1,9 +1,14 @@
 import { DiningTable, DiningTableZone } from '../types';
-import { getSupabaseClient, isUUID } from './supabase';
+import { getSupabaseClient, isUUID, LoyaltyService } from './supabase';
 import { LoyaltyEvents } from './events';
 
 const TABLES_STORAGE_KEY_PREFIX = 'radar_dining_tables_';
 const lastTablesSyncMap = new Map<string, number>();
+
+function isDemoStoreKey(id: string): boolean {
+  const s = String(id || '').trim().toLowerCase();
+  return !s || s === 'default' || s === 'demo' || s === 'demo-cafe' || s === 'c0a80101-cafe-4000-8000-000000000001';
+}
 
 async function resolveStoreUUID(storeId: string): Promise<string> {
   if (!storeId || storeId === 'default') return storeId;
@@ -28,31 +33,14 @@ async function persistTablesToStoreCloud(storeId: string, tables: DiningTable[])
     const supabase = getSupabaseClient();
     if (!supabase || !isUUID(resolvedStoreId)) return;
 
-    const { data: storeRow, error } = await (supabase as any)
-      .from('stores')
-      .select('fulfillment_settings')
-      .eq('id', resolvedStoreId)
-      .maybeSingle();
-
-    if (error) return;
-
-    const currentSettings =
-      storeRow?.fulfillment_settings && typeof storeRow.fulfillment_settings === 'object'
-        ? storeRow.fulfillment_settings
-        : {};
-
-    await (supabase as any)
-      .from('stores')
-      .update({
-        fulfillment_settings: {
-          ...currentSettings,
-          dining_tables: tables,
-        },
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', resolvedStoreId);
+    await LoyaltyService.updateStoreSettings(resolvedStoreId, {
+      fulfillment_settings: {
+        dining_tables: tables,
+      } as any,
+    });
   } catch (err) {
     console.warn('persistTablesToStoreCloud warning:', err);
+    throw err;
   }
 }
 
@@ -238,7 +226,7 @@ export class TableService {
               ? storeRow.fulfillment_settings
               : {};
 
-          if (Array.isArray(fs.dining_tables) && fs.dining_tables.length > 0) {
+          if (Array.isArray(fs.dining_tables)) {
             localStorage.setItem(`${TABLES_STORAGE_KEY_PREFIX}${cleanStoreId}`, JSON.stringify(fs.dining_tables));
             if (resolvedStoreId !== cleanStoreId) {
               localStorage.setItem(`${TABLES_STORAGE_KEY_PREFIX}${resolvedStoreId}`, JSON.stringify(fs.dining_tables));
@@ -248,9 +236,9 @@ export class TableService {
               storeId: cleanStoreId,
             });
             return fs.dining_tables;
-          } else {
+          } else if (isDemoStoreKey(cleanStoreId)) {
             const currentLocal = this.getTables(cleanStoreId);
-            await persistTablesToStoreCloud(resolvedStoreId, currentLocal);
+            await persistTablesToStoreCloud(resolvedStoreId, currentLocal).catch(() => {});
           }
         }
       }
@@ -271,13 +259,16 @@ export class TableService {
       let list: DiningTable[] = [];
 
       if (!raw) {
-        // Seed default tables for the store
-        list = INITIAL_DEMO_TABLES.map((t) => ({
-          ...t,
-          store_id: storeId,
-          branch_id: branchId || null,
-        }));
-        localStorage.setItem(key, JSON.stringify(list));
+        if (isDemoStoreKey(storeId)) {
+          list = INITIAL_DEMO_TABLES.map((t) => ({
+            ...t,
+            store_id: storeId,
+            branch_id: branchId || null,
+          }));
+          localStorage.setItem(key, JSON.stringify(list));
+        } else {
+          list = [];
+        }
       } else {
         list = JSON.parse(raw);
       }
@@ -334,7 +325,9 @@ export class TableService {
     }
 
     localStorage.setItem(`${TABLES_STORAGE_KEY_PREFIX}${storeId}`, JSON.stringify(list));
-    persistTablesToStoreCloud(storeId, list);
+    void persistTablesToStoreCloud(storeId, list).catch((err) => {
+      console.warn('TableService saveTable cloud sync failed:', err);
+    });
     return target;
   }
 
@@ -344,7 +337,9 @@ export class TableService {
   static deleteTable(storeId: string, tableId: string): void {
     const list = this.getTables(storeId).filter((t) => t.id !== tableId);
     localStorage.setItem(`${TABLES_STORAGE_KEY_PREFIX}${storeId}`, JSON.stringify(list));
-    persistTablesToStoreCloud(storeId, list);
+    void persistTablesToStoreCloud(storeId, list).catch((err) => {
+      console.warn('TableService deleteTable cloud sync failed:', err);
+    });
   }
 
   /**

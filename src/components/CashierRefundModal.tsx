@@ -196,9 +196,12 @@ export const CashierRefundModal: React.FC<CashierRefundModalProps> = ({
     return itemsToRefund.reduce((sum, item) => sum + item.total_price, 0);
   }, [itemsToRefund]);
 
+  const orderIsTaxed = Number((selectedOrder as any)?.tax_amount || 0) > 0;
+
   const taxAmount = useMemo(() => {
+    if (!orderIsTaxed) return 0;
     return Math.round((totalRefundAmount - totalRefundAmount / 1.15) * 100) / 100;
-  }, [totalRefundAmount]);
+  }, [totalRefundAmount, orderIsTaxed]);
 
   const subtotalBeforeTax = useMemo(() => {
     return Math.round((totalRefundAmount - taxAmount) * 100) / 100;
@@ -631,14 +634,23 @@ export const CashierRefundModal: React.FC<CashierRefundModalProps> = ({
 
               {/* Financial Calculation Summary Box */}
               <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/30 space-y-2">
-                <div className="flex justify-between text-xs text-slate-300">
-                  <span>المبلغ المسترد قبل الضريبة:</span>
-                  <span className="font-mono">{subtotalBeforeTax.toFixed(2)} ﷼</span>
-                </div>
-                <div className="flex justify-between text-xs text-slate-300">
-                  <span>ضريبة القيمة المضافة المستردة (15%):</span>
-                  <span className="font-mono">{taxAmount.toFixed(2)} ﷼</span>
-                </div>
+                {orderIsTaxed ? (
+                  <>
+                    <div className="flex justify-between text-xs text-slate-300">
+                      <span>المبلغ المسترد قبل الضريبة:</span>
+                      <span className="font-mono">{subtotalBeforeTax.toFixed(2)} ﷼</span>
+                    </div>
+                    <div className="flex justify-between text-xs text-slate-300">
+                      <span>ضريبة القيمة المضافة المستردة (15%):</span>
+                      <span className="font-mono">{taxAmount.toFixed(2)} ﷼</span>
+                    </div>
+                  </>
+                ) : (
+                  <div className="flex justify-between text-xs text-slate-300">
+                    <span>إجمالي المبلغ المسترد:</span>
+                    <span className="font-mono">{totalRefundAmount.toFixed(2)} ﷼</span>
+                  </div>
+                )}
 
                 {pointsToDeduct > 0 && (
                   <div className="flex justify-between text-xs text-amber-300 font-bold border-t border-rose-500/20 pt-1.5">
@@ -697,7 +709,7 @@ export const CashierRefundModal: React.FC<CashierRefundModalProps> = ({
               <div className="p-3 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs font-bold flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                  <span>تم استرجاع الفاتورة وإصدار الإشعار الدائن الضريبي بنجاح!</span>
+                  <span>{Number(processedRefund.tax_amount) > 0 ? 'تم استرجاع الفاتورة وإصدار الإشعار الدائن الضريبي بنجاح!' : 'تم استرجاع الفاتورة وإصدار الإشعار الدائن بنجاح!'}</span>
                 </div>
                 <span className="font-mono text-white text-xs">#{processedRefund.credit_note_number}</span>
               </div>
@@ -720,7 +732,7 @@ export const CashierRefundModal: React.FC<CashierRefundModalProps> = ({
                   {processedRefund.branch_name && (
                     <p className="text-[10px] text-slate-600">فرع: {processedRefund.branch_name}</p>
                   )}
-                  {store.tax_number && (
+                  {Number(processedRefund.tax_amount) > 0 && store.tax_number && (
                     <p className="text-[10px] text-slate-700 font-bold">الرقم الضريبي: {store.tax_number}</p>
                   )}
                 </div>
@@ -728,10 +740,10 @@ export const CashierRefundModal: React.FC<CashierRefundModalProps> = ({
                 {/* Credit Note Title */}
                 <div className="text-center bg-slate-100 py-1.5 px-2 rounded border border-slate-300">
                   <strong className="block text-black font-extrabold text-xs">
-                    إشعار دائن ضريبي مبسط
+                    {Number(processedRefund.tax_amount) > 0 ? 'إشعار دائن ضريبي مبسط' : 'إشعار دائن'}
                   </strong>
                   <span className="text-[9px] text-slate-600 font-bold uppercase tracking-wider block">
-                    Simplified Tax Credit Note
+                    {Number(processedRefund.tax_amount) > 0 ? 'Simplified Tax Credit Note' : '(إيصال مرتجع)'}
                   </span>
                 </div>
 
@@ -793,14 +805,18 @@ export const CashierRefundModal: React.FC<CashierRefundModalProps> = ({
 
                 {/* Financial Totals */}
                 <div className="space-y-1 text-[11px] pb-2 border-b border-dashed border-slate-300">
-                  <div className="flex justify-between text-slate-600">
-                    <span>المبلغ الخاضع للضريبة:</span>
-                    <span>{Number(processedRefund.subtotal).toFixed(2)} ﷼</span>
-                  </div>
-                  <div className="flex justify-between text-slate-600">
-                    <span>ضريبة القيمة المضافة (15%):</span>
-                    <span>{Number(processedRefund.tax_amount).toFixed(2)} ﷼</span>
-                  </div>
+                  {Number(processedRefund.tax_amount) > 0 && (
+                    <>
+                      <div className="flex justify-between text-slate-600">
+                        <span>المبلغ الخاضع للضريبة:</span>
+                        <span>{Number(processedRefund.subtotal).toFixed(2)} ﷼</span>
+                      </div>
+                      <div className="flex justify-between text-slate-600">
+                        <span>ضريبة القيمة المضافة (15%):</span>
+                        <span>{Number(processedRefund.tax_amount).toFixed(2)} ﷼</span>
+                      </div>
+                    </>
+                  )}
                   <div className="flex justify-between font-black text-black text-sm pt-1 border-t border-slate-300">
                     <span>المبلغ المسترد الإجمالي:</span>
                     <span>{Number(processedRefund.total_refunded).toFixed(2)} ﷼</span>
@@ -820,7 +836,7 @@ export const CashierRefundModal: React.FC<CashierRefundModalProps> = ({
                 </div>
 
                 {/* ZATCA QR Code */}
-                {processedRefund.zatca_qr && (
+                {Number(processedRefund.tax_amount) > 0 && processedRefund.zatca_qr && (
                   <div className="text-center pt-1 space-y-1">
                     <div className="bg-white p-2 rounded-xl inline-block border border-slate-200">
                       <QRCodeSVG

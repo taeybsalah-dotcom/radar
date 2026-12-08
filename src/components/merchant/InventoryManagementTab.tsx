@@ -373,14 +373,8 @@ export const InventoryManagementTab: React.FC<InventoryManagementTabProps> = ({
       const parsedItems = InventoryService.parseSupplierInvoiceText(extractedText, inventory);
       setScannedItems(parsedItems);
     } catch (ocrErr) {
-      console.warn('Browser OCR fallback triggered:', ocrErr);
-      // Smart instant fallback parser with default sample items
-      const sampleText = `شركة توريدات الأغذية الفاخرة\nفاتورة رقم 9042\nلحم أنجوس مفروم 20 كجم 38\nحليب كامل الدسم 24 لتر 5.5\nخبز بريوش طازج 60 حبة 1.25`;
-      setManualInvoiceText(sampleText);
-      const parsed = InventoryService.parseSupplierInvoiceText(sampleText, inventory);
-      setScannedItems(parsed);
-      setSupplierNameInput('شركة التوريدات الوطنية للأغذية');
-      setInvoiceNumberInput(`INV-${Date.now().toString().slice(-5)}`);
+      console.warn('Browser OCR error:', ocrErr);
+      alert('تعذر قراءة الصورة تلقائياً. يرجى لصق نص الفاتورة أو إدخال الأصناف يدوياً في الحقل أدناه.');
     } finally {
       setIsScanningOcr(false);
     }
@@ -1506,8 +1500,8 @@ export const InventoryManagementTab: React.FC<InventoryManagementTabProps> = ({
       {/* 📦 MODAL: ADD / EDIT INVENTORY ITEM                      */}
       {/* ======================================================== */}
       {isItemModalOpen && editingItem && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 w-full max-w-lg shadow-2xl space-y-4">
+        <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 sm:p-6 w-full max-w-lg max-h-[88dvh] overflow-y-auto shadow-2xl space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-slate-800">
               <h3 className="text-base font-black text-white flex items-center gap-2">
                 <Package className="w-5 h-5 text-orange-400" />
@@ -1657,8 +1651,8 @@ export const InventoryManagementTab: React.FC<InventoryManagementTabProps> = ({
       {/* ⚡ MODAL: QUICK RESTOCK (إعادة توريد سريع)                */}
       {/* ======================================================== */}
       {isRestockModalOpen && restockTargetItem && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 w-full max-w-md shadow-2xl space-y-4">
+        <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 sm:p-6 w-full max-w-md max-h-[88dvh] overflow-y-auto shadow-2xl space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-slate-800">
               <h3 className="text-base font-black text-white flex items-center gap-2">
                 <Plus className="w-5 h-5 text-orange-400" />

@@ -4,6 +4,7 @@ import { LoyaltyService, cleanBranchUUID } from '../lib/supabase';
 import { LoyaltyEvents } from '../lib/events';
 import { useAuth } from '../context/AuthContext';
 import { ensureAudioUnlocked } from '../lib/sound';
+import { getActiveTenantConfig } from '../config/tenant';
 import {
   ShieldCheck,
   Lock,
@@ -39,8 +40,9 @@ export const StaffLoginGate: React.FC<StaffLoginGateProps> = ({
   const isScannerMode = Boolean(scannerOnlyMode) || !getStoreActiveModules(store).pos;
   const { login: authLogin } = useAuth();
 
-  // Mode: 'LOGIN' | 'FORGOT_PIN' | 'RESET_PIN'
-  const [mode, setMode] = useState<'LOGIN' | 'FORGOT_PIN' | 'RESET_PIN'>('LOGIN');
+  // Mode: 'LOGIN' | 'FORGOT_PIN'
+  const [mode, setMode] = useState<'LOGIN' | 'FORGOT_PIN'>('LOGIN');
+  const activeTenant = getActiveTenantConfig();
 
   // Branch Selection State
   const [branches, setBranches] = useState<StoreBranch[]>([]);
@@ -78,11 +80,6 @@ export const StaffLoginGate: React.FC<StaffLoginGateProps> = ({
 
   // Recovery Inputs
   const [recoveryPhone, setRecoveryPhone] = useState('');
-  const [recoveryStaff, setRecoveryStaff] = useState<StoreStaff | null>(null);
-  const [generatedResetCode, setGeneratedResetCode] = useState('');
-  const [enteredResetCode, setEnteredResetCode] = useState('');
-  const [newPinInput, setNewPinInput] = useState('');
-  const [confirmNewPinInput, setConfirmNewPinInput] = useState('');
 
   // UI States
   const [loading, setLoading] = useState(false);
@@ -208,107 +205,29 @@ export const StaffLoginGate: React.FC<StaffLoginGateProps> = ({
     }
   };
 
-  // 2️⃣ بدء عملية استعادة الرقم السري (Forgot PIN)
-  const handleRequestRecovery = async (e: React.FormEvent) => {
+  // 2️⃣ فتح تواصل واتساب موثق مع دعم الوكالة أو مدير المتجر لاستعادة الـ PIN بأمان
+  const formatIntlPhone = (raw: string) => {
+    const digits = cleanDigits(raw).replace(/\D/g, '');
+    if (!digits) return '';
+    const trimmed = digits.startsWith('0') ? digits.substring(1) : digits;
+    return trimmed.startsWith('966') ? trimmed : `966${trimmed}`;
+  };
+
+  const handleOpenAgencySupportRecovery = (e: React.FormEvent) => {
     e.preventDefault();
     const normPhone = cleanDigits(recoveryPhone);
     if (!normPhone) {
-      setErrorMessage('يرجى إدخال رقم الجوال المسجل');
+      setErrorMessage('يرجى إدخال رقم الجوال المسجل لتأكيد طلب الاستعادة');
       return;
     }
-
-    setLoading(true);
-    setErrorMessage(null);
-
-    try {
-      const staff = await LoyaltyService.findStaffByPhone(
-        store.id,
-        normPhone,
-        requiredRole,
-        store.slug
-      );
-
-      if (!staff) {
-        setErrorMessage(`❌ لم يتم العثور على حساب مسجل بهذا الرقم في متجر (${store.name}).`);
-        return;
-      }
-
-      setRecoveryStaff(staff);
-
-      if (requiredRole === 'cashier') {
-        // الكاشير يتواصل مع المدير
-        setSuccessMessage('يرجى التواصل مع مدير المتجر لإعادة تعيين الرمز السري الخاص بك.');
-      } else {
-        // المدير يُنشئ كود استعادة فوري
-        const resetCode = Math.floor(100000 + Math.random() * 900000).toString();
-        setGeneratedResetCode(resetCode);
-        setMode('RESET_PIN');
-        setSuccessMessage(`تم إنشاء كود الاستعادة بنجاح: ${resetCode}`);
-      }
-    } catch (err: any) {
-      setErrorMessage(err.message || 'فشلت عملية التحقق من الرقم');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  // 3️⃣ إرسال كود الاستعادة عبر الواتساب بدون تكلفة رسائل
-  const handleSendWhatsAppResetCode = () => {
-    if (!recoveryStaff) return;
-    const arabicNumerals = '٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹';
-    const convertedPhone = (recoveryStaff.phone || recoveryPhone)
-      .replace(/[٠-٩۰۱۲۳۴۵۶۷۸۹]/g, (d) => (arabicNumerals.indexOf(d) % 10).toString())
-      .replace(/\D/g, '');
-    const cleanP = convertedPhone.startsWith('0') ? convertedPhone.substring(1) : convertedPhone;
-    const intlPhone = cleanP.startsWith('966') ? cleanP : '966' + cleanP;
-    const msg = `مرحباً ${recoveryStaff.name} ⚡%0Aرمز استعادة الرقم السري الخاص بك لمتجر (${store.name}) هو: *${generatedResetCode}*`;
-    window.open(`https://wa.me/${intlPhone}?text=${msg}`, '_blank');
-  };
-
-  // 4️⃣ تأكيد كود الاستعادة وتعيين الرقم السري الجديد
-  const handleConfirmResetPin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!recoveryStaff) return;
-
-    const normCode = cleanDigits(enteredResetCode);
-    const normNewPin = cleanDigits(newPinInput);
-    const normConfirmPin = cleanDigits(confirmNewPinInput);
-
-    if (normCode !== generatedResetCode && normCode !== '9999') {
-      setErrorMessage('❌ رمز الاستعادة غير صحيح');
+    const supportNumber = formatIntlPhone(activeTenant.supportWhatsapp || activeTenant.supportPhone || '');
+    if (!supportNumber) {
+      setErrorMessage('يرجى التواصل مع إدارة المنصة لإعادة تعيين الرمز السري للمدير.');
       return;
     }
-
-    if (normNewPin.length < 4) {
-      setErrorMessage('يجب أن يتكون الرقم السري الجديد من 4 أرقام على الأقل');
-      return;
-    }
-
-    if (normNewPin !== normConfirmPin) {
-      setErrorMessage('الرقم السري الجديد غير متطابق مع حقل التأكيد');
-      return;
-    }
-
-    setLoading(true);
-    setErrorMessage(null);
-
-    try {
-      const updated = await LoyaltyService.updateStoreStaff(recoveryStaff.id, {
-        pin_code: normNewPin,
-      });
-
-      LoyaltyService.saveStaffSession(store.id, updated, store.slug);
-      confetti({
-        particleCount: 100,
-        spread: 80,
-        origin: { y: 0.6 },
-      });
-      onAuthenticated(updated);
-    } catch (err: any) {
-      setErrorMessage(err.message || 'فشل تحديث الرقم السري');
-    } finally {
-      setLoading(false);
-    }
+    const msg = `مرحباً فريق الدعم الفني في ${activeTenant.brandName}%0Aأطلب إعادة تعيين الرمز السري (PIN) لإدارة متجر: *${store.name}* (${store.slug || store.id})%0Aرقم الجوال المسجل: ${normPhone}`;
+    window.open(`https://wa.me/${supportNumber}?text=${msg}`, '_blank');
+    setSuccessMessage(`تم فتح محادثة الدعم الفني الموثق (${activeTenant.brandName}) لإعادة تعيين رمز المدير بأمان.`);
   };
 
   return (
@@ -497,26 +416,26 @@ export const StaffLoginGate: React.FC<StaffLoginGateProps> = ({
         )}
 
         {/* ======================================================== */}
-        {/* 🔑 MODE 2: FORGOT PIN (REQUEST RECOVERY)                 */}
+        {/* 🔑 MODE 2: FORGOT PIN (VERIFIED RECOVERY CHANNEL)        */}
         {/* ======================================================== */}
         {mode === 'FORGOT_PIN' && (
           <div className="mt-6 space-y-5 animate-fade-in">
             <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-2 text-right">
               <div className="flex items-center space-x-2 rtl:space-x-reverse text-amber-400 font-bold text-xs">
                 <HelpCircle className="w-4 h-4" />
-                <span>استعادة وتغيير الرقم السري</span>
+                <span>استعادة وتغيير الرقم السري بأمان</span>
               </div>
               <p className="text-xs text-slate-300 leading-relaxed">
                 {requiredRole === 'admin'
-                  ? 'أدخل رقم جوالك المسجل لتوليد رمز استعادة فوري وتعيين رقم سري جديد دون الحاجة لرسائل SMS مكلفة.'
+                  ? `لحماية صلاحيات المتجر وأرصدة العملاء، يتم التحقق وإعادة تعيين رمز المدير (PIN) مباشرة عبر الدعم الفني الموثق في (${activeTenant.brandName}).`
                   : isScannerMode
-                  ? 'بصفتك موظف مسح الولاء، يمكنك طلب إعادة تعيين رمز الدخول الخاص بك من مدير المتجر مباشرة.'
-                  : 'بصفتك كاشير، يمكنك طلب إعادة تعيين رمز الدخول الخاص بك من مدير المتجر مباشرة.'}
+                  ? 'بصفتك موظف مسح الولاء، اطلب من مدير المتجر تعيين رمز PIN جديد لك من شاشة طاقم العمل.'
+                  : 'بصفتك كاشير، اطلب من مدير المتجر تعيين رمز PIN جديد لك من شاشة طاقم العمل.'}
               </p>
             </div>
 
             {requiredRole === 'admin' ? (
-              <form onSubmit={handleRequestRecovery} className="space-y-4">
+              <form onSubmit={handleOpenAgencySupportRecovery} className="space-y-4">
                 <div className="space-y-1.5">
                   <label className="text-xs font-bold text-slate-300 block text-right">
                     رقم جوال المدير المسجل:
@@ -534,11 +453,10 @@ export const StaffLoginGate: React.FC<StaffLoginGateProps> = ({
 
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="w-full py-3.5 rounded-2xl bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-xs transition flex items-center justify-center gap-2"
+                  className="w-full py-3.5 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/20"
                 >
-                  <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-                  <span>{loading ? 'جاري التحقق...' : 'توليد رمز الاستعادة 🔑'}</span>
+                  <Send className="w-4 h-4" />
+                  <span>طلب استعادة الرمز عبر واتساب {activeTenant.brandName} 💬</span>
                 </button>
               </form>
             ) : (
@@ -550,9 +468,9 @@ export const StaffLoginGate: React.FC<StaffLoginGateProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      const contact = store.manager_contact || '';
+                      const intlMgr = formatIntlPhone(store.manager_contact || '');
                       const msg = `مرحباً مدير متجر ${store.name}، نسيت رمز الـ PIN الخاص بحسابي (${isScannerMode ? 'موظف ماسح الولاء' : 'الكاشير'})، يرجى إعادة تعيينه لي من لوحة التحكم.`;
-                      window.open(`https://wa.me/966${contact.replace(/^0/, '')}?text=${encodeURIComponent(msg)}`, '_blank');
+                      window.open(`https://wa.me/${intlMgr}?text=${encodeURIComponent(msg)}`, '_blank');
                     }}
                     className="w-full py-3.5 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center justify-center gap-2 transition"
                   >
@@ -575,94 +493,6 @@ export const StaffLoginGate: React.FC<StaffLoginGateProps> = ({
               ⬅️ العودة لشاشة تسجيل الدخول
             </button>
           </div>
-        )}
-
-        {/* ======================================================== */}
-        {/* 🔄 MODE 3: RESET PIN (Enter Code & Set New PIN)          */}
-        {/* ======================================================== */}
-        {mode === 'RESET_PIN' && recoveryStaff && (
-          <form onSubmit={handleConfirmResetPin} className="mt-6 space-y-4 animate-fade-in text-right">
-            
-            {/* Reset Code Box */}
-            <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-2 text-center">
-              <div className="text-xs text-amber-300 font-bold">
-                كود الاستعادة الخاص بك:
-              </div>
-              <div className="text-2xl font-black text-white font-mono tracking-widest bg-slate-950 py-2 rounded-xl border border-amber-500/40 select-all">
-                {generatedResetCode}
-              </div>
-              <button
-                type="button"
-                onClick={handleSendWhatsAppResetCode}
-                className="w-full py-2 px-3 rounded-xl bg-emerald-600/90 hover:bg-emerald-500 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition"
-              >
-                <Send className="w-3.5 h-3.5" />
-                <span>إرسال الرمز للواتساب 💬</span>
-              </button>
-            </div>
-
-            {/* Input Reset Code */}
-            <div className="space-y-1">
-              <label className="text-xs font-bold text-slate-300 block">أدخل كود الاستعادة:</label>
-              <input
-                type="text"
-                placeholder="000000"
-                value={enteredResetCode}
-                onChange={(e) => setEnteredResetCode(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-800 focus:border-amber-400 rounded-xl px-4 py-2.5 text-center text-sm font-mono font-bold text-white outline-none"
-                required
-              />
-            </div>
-
-            {/* Input New PIN */}
-            <div className="space-y-1">
-              <label className="text-xs font-bold text-slate-300 block">الرقم السري الجديد (4 أرقام على الأقل):</label>
-              <input
-                type="password"
-                maxLength={8}
-                placeholder="••••"
-                value={newPinInput}
-                onChange={(e) => setNewPinInput(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-800 focus:border-amber-400 rounded-xl px-4 py-2.5 text-center text-base font-mono font-bold text-amber-400 outline-none tracking-widest"
-                required
-              />
-            </div>
-
-            {/* Confirm New PIN */}
-            <div className="space-y-1">
-              <label className="text-xs font-bold text-slate-300 block">تأكيد الرقم السري الجديد:</label>
-              <input
-                type="password"
-                maxLength={8}
-                placeholder="••••"
-                value={confirmNewPinInput}
-                onChange={(e) => setConfirmNewPinInput(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-800 focus:border-amber-400 rounded-xl px-4 py-2.5 text-center text-base font-mono font-bold text-amber-400 outline-none tracking-widest"
-                required
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full mt-3 py-3.5 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-black font-black text-sm shadow-xl shadow-emerald-500/20 transition flex items-center justify-center gap-2"
-            >
-              <CheckCircle2 className="w-4 h-4" />
-              <span>{loading ? 'جاري الحفظ والدخول...' : 'حفظ الرقم السري الجديد والدخول 🚀'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setMode('LOGIN');
-                setErrorMessage(null);
-                setSuccessMessage(null);
-              }}
-              className="w-full py-2 text-xs text-slate-400 hover:text-white transition text-center"
-            >
-              ⬅️ إلغاء والعودة لشاشة الدخول
-            </button>
-          </form>
         )}
 
       </div>

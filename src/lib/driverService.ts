@@ -8,6 +8,11 @@ const DRIVER_SETTLEMENTS_PREFIX = 'radar_driver_settlements_';
 const PRIMARY_ORDERS_KEY = 'radar_local_whatsapp_orders';
 const FALLBACK_ORDERS_KEY = 'radar_local_store_orders';
 
+function isDemoStoreKey(id: string): boolean {
+  const s = String(id || '').trim().toLowerCase();
+  return !s || s === 'default' || s === 'demo' || s === 'demo-cafe' || s === 'c0a80101-cafe-4000-8000-000000000001';
+}
+
 // In-flight sync debounce tracker
 const lastSyncTimestampMap = new Map<string, number>();
 const lastOrdersSyncTimestampMap = new Map<string, number>();
@@ -301,52 +306,58 @@ export class DriverService {
       const resolvedStoreId = await resolveStoreUUID(cleanStoreId);
       const supabase = getSupabaseClient();
       if (supabase && isUUID(resolvedStoreId)) {
-        const { data, error } = await (supabase as any)
-          .from('store_drivers')
-          .select('id, store_id, branch_id, branch_name, name, phone, vehicle_type, plate_number, is_active, status, auto_break_after_delivery, current_trip_orders_count, current_trip_order_ids, estimated_return_minutes, last_status_change_at, commission_per_order, notes, created_at, updated_at')
-          .eq('store_id', resolvedStoreId)
-          .order('created_at', { ascending: true });
+        const { data: rpcData, error: rpcErr } = await (supabase as any).rpc('get_store_drivers_secure', {
+          p_store_id: resolvedStoreId,
+        });
 
-        if (!error && Array.isArray(data)) {
-          if (data.length > 0) {
-            const list: StoreDriver[] = data.map((d: any) => ({
-              id: String(d.id),
-              store_id: String(d.store_id),
-              branch_id: d.branch_id || 'b1',
-              branch_name: d.branch_name || 'الفرع الرئيسي',
-              name: d.name,
-              phone: d.phone,
-              vehicle_type: d.vehicle_type || 'motorcycle',
-              plate_number: d.plate_number || '',
-              pin_code: '', // never fetched from server (hashed + column revoked)
-              is_active: d.is_active !== false,
-              status: d.status || 'available',
-              auto_break_after_delivery: !!d.auto_break_after_delivery,
-              current_trip_orders_count: Number(d.current_trip_orders_count) || 0,
-              current_trip_order_ids: Array.isArray(d.current_trip_order_ids) ? d.current_trip_order_ids : [],
-              estimated_return_minutes: Number(d.estimated_return_minutes) || 0,
-              last_status_change_at: d.last_status_change_at,
-              commission_per_order: Number(d.commission_per_order) || 0,
-              notes: d.notes || '',
-              created_at: d.created_at || new Date().toISOString(),
-              updated_at: d.updated_at || new Date().toISOString(),
-            }));
-
-            localStorage.setItem(`${DRIVERS_STORAGE_PREFIX}${cleanStoreId}`, JSON.stringify(list));
-            if (resolvedStoreId !== cleanStoreId) {
-              localStorage.setItem(`${DRIVERS_STORAGE_PREFIX}${resolvedStoreId}`, JSON.stringify(list));
-            }
-
-            LoyaltyEvents.emit({
-              type: 'DRIVERS_UPDATED',
-              storeId: cleanStoreId,
-            });
-
-            return list;
-          } else {
-            // Seed initial store drivers into Supabase if empty
-            
+        let data: any[] | null = !rpcErr && Array.isArray(rpcData) ? rpcData : null;
+        if (!data) {
+          const directRes = await (supabase as any)
+            .from('store_drivers')
+            .select('id, store_id, branch_id, branch_name, name, phone, vehicle_type, plate_number, is_active, status, auto_break_after_delivery, current_trip_orders_count, current_trip_order_ids, estimated_return_minutes, last_status_change_at, commission_per_order, notes, created_at, updated_at')
+            .eq('store_id', resolvedStoreId)
+            .order('created_at', { ascending: true });
+          if (!directRes.error && Array.isArray(directRes.data)) {
+            data = directRes.data;
           }
+        }
+
+        if (Array.isArray(data)) {
+          const list: StoreDriver[] = data.map((d: any) => ({
+            id: String(d.id),
+            store_id: String(d.store_id),
+            branch_id: d.branch_id || 'b1',
+            branch_name: d.branch_name || 'الفرع الرئيسي',
+            name: d.name,
+            phone: d.phone,
+            vehicle_type: d.vehicle_type || 'motorcycle',
+            plate_number: d.plate_number || '',
+            pin_code: '',
+            has_revealable_pin: Boolean(d.has_revealable_pin),
+            is_active: d.is_active !== false,
+            status: d.status || 'available',
+            auto_break_after_delivery: !!d.auto_break_after_delivery,
+            current_trip_orders_count: Number(d.current_trip_orders_count) || 0,
+            current_trip_order_ids: Array.isArray(d.current_trip_order_ids) ? d.current_trip_order_ids : [],
+            estimated_return_minutes: Number(d.estimated_return_minutes) || 0,
+            last_status_change_at: d.last_status_change_at,
+            commission_per_order: Number(d.commission_per_order) || 0,
+            notes: d.notes || '',
+            created_at: d.created_at || new Date().toISOString(),
+            updated_at: d.updated_at || new Date().toISOString(),
+          })) as StoreDriver[];
+
+          localStorage.setItem(`${DRIVERS_STORAGE_PREFIX}${cleanStoreId}`, JSON.stringify(list));
+          if (resolvedStoreId !== cleanStoreId) {
+            localStorage.setItem(`${DRIVERS_STORAGE_PREFIX}${resolvedStoreId}`, JSON.stringify(list));
+          }
+
+          LoyaltyEvents.emit({
+            type: 'DRIVERS_UPDATED',
+            storeId: cleanStoreId,
+          });
+
+          return list;
         }
       }
     } catch (err) {
@@ -368,16 +379,17 @@ export class DriverService {
       const raw = localStorage.getItem(key);
       if (raw) {
         list = JSON.parse(raw);
-      } else {
-        // تهيئة السائقين الافتراضيين
+      } else if (isDemoStoreKey(cleanStoreId)) {
         list = INITIAL_DEMO_DRIVERS.map((d) => ({
           ...d,
           store_id: cleanStoreId,
         }));
         localStorage.setItem(key, JSON.stringify(list));
+      } else {
+        list = [];
       }
     } catch {
-      list = INITIAL_DEMO_DRIVERS;
+      list = isDemoStoreKey(cleanStoreId) ? INITIAL_DEMO_DRIVERS : [];
     }
 
     // Trigger background sync if not synced recently
@@ -393,17 +405,57 @@ export class DriverService {
         return false;
       });
 
-      // If matches found for this specific branch, return them
       if (filtered.length > 0) {
         return filtered;
       }
 
-      // Smart Fallback: If no drivers explicitly matched branchId (e.g. branchId is UUID and drivers have demo 'b1' or vice versa),
-      // return all active drivers for this store so cashier and customers are never left with 0 drivers!
       return list.filter((d) => d.is_active !== false);
     }
 
     return list;
+  }
+
+  /**
+   * حفظ أو تعديل سائق بشكل موثوق عبر السيرفر (RPC المؤمنة)
+   */
+  static async saveDriverSecure(storeId: string, driverData: Partial<StoreDriver>): Promise<StoreDriver> {
+    const cleanStoreId = storeId || 'default';
+    const resolvedStoreId = await resolveStoreUUID(cleanStoreId);
+    const supabase = getSupabaseClient();
+    const list = this.getDrivers(cleanStoreId);
+
+    if (supabase && isUUID(resolvedStoreId)) {
+      const adminToken = LoyaltyService.getStaffToken(resolvedStoreId, 'admin');
+      const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc('save_store_driver_secure', {
+        p_store_id: resolvedStoreId,
+        p_payload: driverData,
+        p_staff_token: adminToken || null,
+      });
+
+      if (rpcErr || !rpcRes || rpcRes.success === false || !rpcRes.driver) {
+        if (rpcRes?.error === 'UNAUTHORIZED_ADMIN') {
+          LoyaltyService.clearStaffSession(resolvedStoreId, 'admin');
+          throw new Error('انتهت صلاحية جلسة المدير — يرجى تسجيل الدخول بالرمز السري (PIN) لحفظ السائق');
+        }
+        throw new Error(rpcRes?.message || rpcErr?.message || 'تعذر حفظ بيانات السائق في السحابة');
+      }
+
+      const saved = {
+        ...(rpcRes.driver as StoreDriver),
+        pin_code: '',
+        has_revealable_pin: Boolean(rpcRes.driver.has_revealable_pin),
+      };
+      const idx = list.findIndex((d) => d.id === saved.id);
+      const nextList = idx !== -1 ? list.map((d, i) => (i === idx ? saved : d)) : [...list, saved];
+      localStorage.setItem(`${DRIVERS_STORAGE_PREFIX}${cleanStoreId}`, JSON.stringify(nextList));
+      if (resolvedStoreId !== cleanStoreId) {
+        localStorage.setItem(`${DRIVERS_STORAGE_PREFIX}${resolvedStoreId}`, JSON.stringify(nextList));
+      }
+      LoyaltyEvents.emit({ type: 'DRIVERS_UPDATED', storeId: cleanStoreId });
+      return saved;
+    }
+
+    return this.saveDriver(cleanStoreId, driverData);
   }
 
   /**
@@ -434,7 +486,7 @@ export class DriverService {
         phone: (driverData.phone || '').trim(),
         vehicle_type: driverData.vehicle_type || 'motorcycle',
         plate_number: driverData.plate_number || '',
-        pin_code: driverData.pin_code || '1234',
+        pin_code: driverData.pin_code || '',
         is_active: driverData.is_active !== false,
         status: driverData.status || 'available',
         commission_per_order: Number(driverData.commission_per_order) || 0,
@@ -452,37 +504,17 @@ export class DriverService {
       storeId: cleanStoreId,
     });
 
-    // Asynchronously save to Supabase
     (async () => {
       try {
         const resolvedStoreId = await resolveStoreUUID(cleanStoreId);
         const supabase = getSupabaseClient();
         if (supabase && isUUID(resolvedStoreId)) {
-          const payload: any = {
-            id: target.id,
-            store_id: resolvedStoreId,
-            branch_id: target.branch_id,
-            branch_name: target.branch_name,
-            name: target.name,
-            phone: target.phone,
-            vehicle_type: target.vehicle_type,
-            plate_number: target.plate_number,
-            ...(target.pin_code && !String(target.pin_code).startsWith('$2') ? { pin_code: target.pin_code } : {}),
-            is_active: target.is_active,
-            status: target.status,
-            commission_per_order: target.commission_per_order,
-            notes: target.notes,
-            updated_at: nowIso,
-          };
-
-          if (existingIdx !== -1) {
-            await (supabase as any).from('store_drivers').update(payload).eq('id', target.id);
-          } else {
-            const { error: insErr } = await (supabase as any).from('store_drivers').insert([payload]);
-            if (insErr) {
-              await (supabase as any).from('store_drivers').update(payload).eq('id', target.id);
-            }
-          }
+          const adminToken = LoyaltyService.getStaffToken(resolvedStoreId, 'admin');
+          await (supabase as any).rpc('save_store_driver_secure', {
+            p_store_id: resolvedStoreId,
+            p_payload: driverData.id ? { ...driverData, id: target.id } : { ...target },
+            p_staff_token: adminToken || null,
+          });
         }
       } catch (e) {
         console.warn('DriverService.saveDriver Supabase sync error:', e);
@@ -493,32 +525,44 @@ export class DriverService {
   }
 
   /**
+   * حذف سائق بشكل موثوق عبر السيرفر (RPC المؤمنة)
+   */
+  static async deleteDriverSecure(storeId: string, driverId: string): Promise<void> {
+    const cleanStoreId = storeId || 'default';
+    const resolvedStoreId = await resolveStoreUUID(cleanStoreId);
+    const supabase = getSupabaseClient();
+
+    if (supabase && isUUID(resolvedStoreId)) {
+      const adminToken = LoyaltyService.getStaffToken(resolvedStoreId, 'admin');
+      const { data: rpcRes, error: rpcErr } = await (supabase as any).rpc('delete_store_driver_secure', {
+        p_store_id: resolvedStoreId,
+        p_driver_id: driverId,
+        p_staff_token: adminToken || null,
+      });
+      if (rpcErr || !rpcRes || rpcRes.success === false) {
+        if (rpcRes?.error === 'UNAUTHORIZED_ADMIN') {
+          LoyaltyService.clearStaffSession(resolvedStoreId, 'admin');
+          throw new Error('انتهت صلاحية جلسة المدير — يرجى تسجيل الدخول بالرمز السري (PIN) لحذف السائق');
+        }
+        throw new Error(rpcRes?.message || rpcErr?.message || 'تعذر حذف السائق من السحابة');
+      }
+    }
+
+    const list = this.getDrivers(cleanStoreId).filter((d) => d.id !== driverId);
+    localStorage.setItem(`${DRIVERS_STORAGE_PREFIX}${cleanStoreId}`, JSON.stringify(list));
+    if (resolvedStoreId !== cleanStoreId) {
+      localStorage.setItem(`${DRIVERS_STORAGE_PREFIX}${resolvedStoreId}`, JSON.stringify(list));
+    }
+    LoyaltyEvents.emit({ type: 'DRIVERS_UPDATED', storeId: cleanStoreId });
+  }
+
+  /**
    * حذف سائق من التخزين المحلي وقاعدة بيانات Supabase
    */
   static deleteDriver(storeId: string, driverId: string): void {
-    const cleanStoreId = storeId || 'default';
-    const list = this.getDrivers(cleanStoreId).filter((d) => d.id !== driverId);
-    localStorage.setItem(`${DRIVERS_STORAGE_PREFIX}${cleanStoreId}`, JSON.stringify(list));
-
-    LoyaltyEvents.emit({
-      type: 'DRIVERS_UPDATED',
-      storeId: cleanStoreId,
+    void this.deleteDriverSecure(storeId, driverId).catch((e) => {
+      console.warn('DriverService.deleteDriver error:', e);
     });
-
-    // Asynchronously delete from Supabase
-    (async () => {
-      try {
-        const supabase = getSupabaseClient();
-        if (supabase) {
-          await (supabase as any)
-            .from('store_drivers')
-            .delete()
-            .eq('id', driverId);
-        }
-      } catch (e) {
-        console.warn('DriverService.deleteDriver Supabase sync error:', e);
-      }
-    })();
   }
 
   /**
@@ -556,20 +600,19 @@ export class DriverService {
         orderData: { driver_id: driverId, status, ...extra } as any,
       });
 
-      // Asynchronously update Supabase
       (async () => {
         try {
+          const resolvedStoreId = await resolveStoreUUID(cleanStoreId);
           const supabase = getSupabaseClient();
-          if (supabase) {
-            await (supabase as any)
-              .from('store_drivers')
-              .update({
+          if (supabase && isUUID(resolvedStoreId)) {
+            await (supabase as any).rpc('update_store_driver_status_secure', {
+              p_store_id: resolvedStoreId,
+              p_driver_id: driverId,
+              p_updates: {
                 status,
-                last_status_change_at: nowIso,
-                updated_at: nowIso,
                 ...(extra || {}),
-              })
-              .eq('id', driverId);
+              },
+            });
           }
         } catch (e) {
           console.warn('DriverService.setDriverStatus Supabase sync error:', e);
@@ -592,15 +635,14 @@ export class DriverService {
 
       (async () => {
         try {
+          const resolvedStoreId = await resolveStoreUUID(cleanStoreId);
           const supabase = getSupabaseClient();
-          if (supabase) {
-            await (supabase as any)
-              .from('store_drivers')
-              .update({
-                auto_break_after_delivery: autoBreak,
-                updated_at: target.updated_at,
-              })
-              .eq('id', driverId);
+          if (supabase && isUUID(resolvedStoreId)) {
+            await (supabase as any).rpc('update_store_driver_status_secure', {
+              p_store_id: resolvedStoreId,
+              p_driver_id: driverId,
+              p_updates: { auto_break_after_delivery: autoBreak },
+            });
           }
         } catch {}
       })();
@@ -1183,17 +1225,14 @@ export class DriverService {
       const resolvedStoreId = await resolveStoreUUID(cleanStoreId);
       const supabase = getSupabaseClient();
       if (supabase && isUUID(resolvedStoreId)) {
-        const { data, error } = await (supabase as any)
-          .from('driver_settlements')
-          .select('*')
-          .eq('store_id', resolvedStoreId)
-          .eq('driver_id', driverId)
-          .eq('date', today)
-          .order('updated_at', { ascending: false })
-          .limit(1)
-          .maybeSingle();
+        const { data: rpcRows, error: rpcErr } = await (supabase as any).rpc('get_driver_settlements_secure', {
+          p_store_id: resolvedStoreId,
+          p_driver_id: driverId,
+          p_date: today,
+        });
+        const data = !rpcErr && Array.isArray(rpcRows) && rpcRows.length > 0 ? rpcRows[0] : null;
 
-        if (!error && data) {
+        if (data) {
           let prevLocal: Partial<DriverShiftSettlement> = {};
           try {
             const rawPrev = localStorage.getItem(key);
@@ -1361,8 +1400,8 @@ export class DriverService {
         const resolvedStoreId = await resolveStoreUUID(storeId);
         const supabase = getSupabaseClient();
         if (supabase && isUUID(resolvedStoreId)) {
+          const adminToken = LoyaltyService.getStaffToken(resolvedStoreId, 'any');
           const payload = {
-            store_id: resolvedStoreId,
             branch_id: settlement.branch_id || 'b1',
             driver_id: settlement.driver_id,
             driver_name: settlement.driver_name || 'السائق',
@@ -1374,28 +1413,13 @@ export class DriverService {
             total_delivery_fees: Number(settlement.total_delivery_fees) || 0,
             settled: Boolean(settlement.settled),
             settled_at: settlement.settled_at || null,
-            updated_at: new Date().toISOString(),
           };
 
-          const { data: existing } = await (supabase as any)
-            .from('driver_settlements')
-            .select('id')
-            .eq('store_id', resolvedStoreId)
-            .eq('driver_id', settlement.driver_id)
-            .eq('date', settlement.date)
-            .limit(1)
-            .maybeSingle();
-
-          if (existing?.id) {
-            await (supabase as any)
-              .from('driver_settlements')
-              .update(payload)
-              .eq('id', existing.id);
-          } else {
-            await (supabase as any)
-              .from('driver_settlements')
-              .insert(payload);
-          }
+          await (supabase as any).rpc('upsert_driver_settlement_secure', {
+            p_store_id: resolvedStoreId,
+            p_payload: payload,
+            p_staff_token: adminToken || null,
+          });
         }
       } catch (err) {
         console.warn('DriverService.persistSettlementToSupabase warning:', err);

@@ -34,6 +34,7 @@ import {
   StoreWalletPassConfig,
   SpinWheelPrize,
 } from '../types';
+import { StoreVatModeSection } from './merchant/StoreVatModeSection';
 import { LoyaltyService, normalizeStore, getSupabaseClient, getTenantStoreCodePrefix } from '../lib/supabase';
 import { getActiveTenantConfig, normalizeWhatsappPhone } from '../config/tenant';
 import { LoyaltyEvents, CLIENT_INSTANCE_ID } from '../lib/events';
@@ -206,6 +207,13 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     can_manual_input_phone: true,
   });
 
+  const activeTenant = getActiveTenantConfig();
+  const supportWaNumber = (() => {
+    const raw = (activeTenant.supportWhatsapp || activeTenant.supportPhone || '').replace(/\D/g, '');
+    if (!raw) return '';
+    const trimmed = raw.startsWith('0') ? raw.substring(1) : raw;
+    return trimmed.startsWith('966') ? trimmed : `966${trimmed}`;
+  })();
   const currentStore = initialStore || INITIAL_STORE;
   const [store, setStore] = useState<Store>(currentStore);
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -218,6 +226,13 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   const [storeWallet, setStoreWallet] = useState<StoreWallet | null>(null);
   const [telegramChatId, setTelegramChatId] = useState(store?.telegram_chat_id || '');
   const [showManualTelegram, setShowManualTelegram] = useState(false);
+  const [showTelegramChatId, setShowTelegramChatId] = useState(false);
+  const [showMetaAccessToken, setShowMetaAccessToken] = useState(false);
+  const [showPaymentPublicKey, setShowPaymentPublicKey] = useState(false);
+  const [showPaymentSecretKey, setShowPaymentSecretKey] = useState(false);
+  const [showSoftposApiKey, setShowSoftposApiKey] = useState(false);
+  const [revealedStaffPins, setRevealedStaffPins] = useState<Record<string, string>>({});
+  const [revealingStaffPinId, setRevealingStaffPinId] = useState<string | null>(null);
   const [publicIntegrations, setPublicIntegrations] = useState<PublicPlatformIntegrations | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -225,6 +240,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   const [activeTab, setActiveTab] = useState<AdminTab>('hub');
   const [catalogSection, setCatalogSection] = useState<'hub' | 'products' | 'services' | 'modifiers' | 'fulfillment'>('hub');
   const [loyaltySection, setLoyaltySection] = useState<'hub' | 'stamps_card' | 'perks' | 'tiers' | 'gamification' | 'coupons' | 'referrals' | 'warranties'>('hub');
+  const [isWelcomeSetupExpanded, setIsWelcomeSetupExpanded] = useState(false);
   const [customersSection, setCustomersSection] = useState<'hub' | 'crm' | 'logs'>('hub');
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('hub');
   const [showQuickLinks, setShowQuickLinks] = useState(false);
@@ -564,11 +580,14 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   const [welcomeOfferTitle, setWelcomeOfferTitle] = useState<string>(
     currentStore?.welcome_offer_title || ''
   );
-  const [adminPinCode, setAdminPinCode] = useState<string>(currentStore?.admin_pin || '9999');
+  const [adminPinCode, setAdminPinCode] = useState<string>(currentStore?.admin_pin || '');
   const [credPhone, setCredPhone] = useState<string>(currentStore?.manager_contact || '');
   const [credCurrentPin, setCredCurrentPin] = useState<string>('');
   const [credNewPin, setCredNewPin] = useState<string>('');
   const [credConfirmPin, setCredConfirmPin] = useState<string>('');
+  const [showCredCurrentPin, setShowCredCurrentPin] = useState(false);
+  const [showCredNewPin, setShowCredNewPin] = useState(false);
+  const [showCredConfirmPin, setShowCredConfirmPin] = useState(false);
   const [isSavingCreds, setIsSavingCreds] = useState(false);
   const [credError, setCredError] = useState<string | null>(null);
   const [credSuccess, setCredSuccess] = useState<string | null>(null);
@@ -595,6 +614,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   const [catImageUrlInput, setCatImageUrlInput] = useState('');
   const [catModifierGroups, setCatModifierGroups] = useState<CatalogModifierGroup[]>([]);
   const [catIsAvailable, setCatIsAvailable] = useState(true);
+  const [catShowInPos, setCatShowInPos] = useState(true);
+  const [catShowInWeb, setCatShowInWeb] = useState(true);
   const [catalogActionSuccess, setCatalogActionSuccess] = useState<string | null>(null);
   const [catalogActionError, setCatalogActionError] = useState<string | null>(null);
   const [isCatImageCompressing, setIsCatImageCompressing] = useState(false);
@@ -1001,7 +1022,10 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   const [newStaffName, setNewStaffName] = useState('');
   const [newStaffPhone, setNewStaffPhone] = useState('');
   const [newStaffRole, setNewStaffRole] = useState<'cashier' | 'admin'>('cashier');
-  const [newStaffPin, setNewStaffPin] = useState('1234');
+  const [newStaffPin, setNewStaffPin] = useState('');
+  const [showNewStaffPin, setShowNewStaffPin] = useState(false);
+  const [newStaffBranchId, setNewStaffBranchId] = useState<string>('');
+  const [showEditStaffPin, setShowEditStaffPin] = useState(false);
   const [newStaffCanManual, setNewStaffCanManual] = useState(false); // مسح إجباري بالكاميرا افتراضياً
   const [isAddingStaff, setIsAddingStaff] = useState(false);
   const [addStaffError, setAddStaffError] = useState<string | null>(null);
@@ -1157,7 +1181,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   const stageInfo = resolveUnifiedStage(store);
   const isPaidActive = Boolean(
     stageInfo.isPaidActive ||
-      unifiedStage === 'مشترك مدفوع'
+      unifiedStage === 'مشترك مدفوع' ||
+      subscriptionInfo?.status === 'active' ||
+      (store.setup_fee_paid === true && (store.subscription_status === 'active' || store.status === 'active'))
   );
 
   const isStoreSuspended =
@@ -1177,7 +1203,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   const isSubscriptionValidInFuture = isPaidActive && subEndDateMs > nowMs;
 
   // 🛡️ Strict Trial Detection: Any unpaid store (setup_fee_paid === false) is in trial unless explicitly suspended
-  const isTrial = !isPaidActive && !isStoreSuspended;
+  const isTrial = !isPaidActive && !isStoreSuspended && subscriptionInfo?.status !== 'active';
 
   const storeTrialDays = useMemo(() => {
     if (store.trial_start_date && store.trial_end_date) {
@@ -1415,8 +1441,11 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     }
   }, [activeTab, settingsSection]);
 
-  // 🔗 Keep Browser URL clean at /<slug>/admin (or /t/<tenant>/<slug>/admin) and strip stale ?store=&portal= params
+  // 🔗 Sync active store token context + keep Browser URL clean at /<slug>/admin (or /t/<tenant>/<slug>/admin)
   useEffect(() => {
+    if (store?.id || currentStore?.id) {
+      LoyaltyService.setActiveStoreContext(store?.id || currentStore?.id, store?.slug || currentStore?.slug);
+    }
     if (store?.slug && typeof window !== 'undefined') {
       try {
         const url = new URL(window.location.href);
@@ -1457,7 +1486,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       if (!storeUuid) return;
 
       channel = supabase
-        .channel(`store-admin-realtime-${storeUuid}-${Date.now()}`)
+        .channel(`store-admin-realtime-${storeUuid}`)
         // 1. Listen for new or updated customers in real-time
         .on(
           'postgres_changes',
@@ -1513,27 +1542,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
             }
           }
         )
-        // 3. Listen for catalog items (products & services) in real-time
-        .on(
-          'postgres_changes',
-          {
-            event: '*',
-            schema: 'public',
-            table: 'catalog_items',
-            filter: `store_id=eq.${storeUuid}`,
-          },
-          (payload: any) => {
-            if (!isSubscribed) return;
-            if (payload.eventType === 'INSERT') {
-              setCatalogItems((prev) => [payload.new, ...prev.filter((it) => it.id !== payload.new.id)]);
-            } else if (payload.eventType === 'UPDATE') {
-              setCatalogItems((prev) => prev.map((it) => (it.id === payload.new.id ? { ...it, ...payload.new } : it)));
-            } else if (payload.eventType === 'DELETE') {
-              setCatalogItems((prev) => prev.filter((it) => it.id !== payload.old?.id));
-            }
-          }
-        )
-        // 4. Listen for coupons in real-time
+        // 3. Listen for coupons in real-time
         .on(
           'postgres_changes',
           {
@@ -1553,7 +1562,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
             }
           }
         )
-        // 5. Listen for bookings in real-time
+        // 4. Listen for bookings in real-time
         .on(
           'postgres_changes',
           {
@@ -1570,39 +1579,6 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
               setBookings((prev) => prev.map((b) => (b.id === payload.new.id ? { ...b, ...payload.new } : b)));
             } else if (payload.eventType === 'DELETE') {
               setBookings((prev) => prev.filter((b) => b.id !== payload.old?.id));
-            }
-          }
-        )
-        // 6. Listen for staff and branches updates
-        .on(
-          'postgres_changes',
-          {
-            event: '*',
-            schema: 'public',
-            table: 'store_staff',
-            filter: `store_id=eq.${storeUuid}`,
-          },
-          () => {
-            if (isSubscribed) {
-              LoyaltyService.getStoreStaff(storeUuid).then((freshStaff) => {
-                if (isSubscribed) setStaffList(freshStaff);
-              }).catch(() => {});
-            }
-          }
-        )
-        .on(
-          'postgres_changes',
-          {
-            event: '*',
-            schema: 'public',
-            table: 'store_branches',
-            filter: `store_id=eq.${storeUuid}`,
-          },
-          () => {
-            if (isSubscribed) {
-              LoyaltyService.getStoreBranches(storeUuid).then((freshBranches) => {
-                if (isSubscribed) setBranches(freshBranches);
-              }).catch(() => {});
             }
           }
         )
@@ -1670,7 +1646,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       setWelcomeGiftType(syncedWelcome.welcomeGiftType);
       setWelcomePoints(syncedWelcome.welcomePoints);
       setWelcomeOfferTitle(activeStore.welcome_offer_title || '');
-      setAdminPinCode(activeStore.admin_pin || '9999');
+      setAdminPinCode(activeStore.admin_pin || '');
       setMaxCashierInvoiceAmount(activeStore.max_cashier_invoice_amount ?? 500);
       setCatalogEnabled(activeStore.catalog_enabled ?? true);
       if (activeStore.fulfillment_settings) {
@@ -1724,8 +1700,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       // 🔄 المرحلة 2: التحميل المتأخر الذكي في الخلفية بدون تجميد الشاشة (Background / Deferred Tier)
       Promise.all([
         LoyaltyService.getAuditLogs(currentStore.id),
-        LoyaltyService.getCatalogItems(currentStore.id),
-        LoyaltyService.getStoreSpecialists(currentStore.id),
+        LoyaltyService.getCatalogItems(currentStore.id, { includeInactive: true }),
+        LoyaltyService.getStoreSpecialists(currentStore.id, { includeInactive: true }),
         LoyaltyService.getGlobalCategories(currentStore.id),
         LoyaltyService.getGlobalModifierGroups(currentStore.id),
         LoyaltyService.getStoreBookings(currentStore.id),
@@ -2257,9 +2233,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
         {isLocked ? (
           <div className="mt-3 pt-2.5 border-t border-slate-800/60">
             <a
-              href={`https://wa.me/966577371780?text=${encodeURIComponent(
+              href={supportWaNumber ? `https://wa.me/${supportWaNumber}?text=${encodeURIComponent(
                 `السلام عليكم، أرغب في ترقية باقة متجري (${(store || currentStore)?.name || ''}) وتفعيل موديول: ${title}`
-              )}`}
+              )}` : '#'}
               target="_blank"
               rel="noopener noreferrer"
               className="w-full py-2 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-400 font-bold text-xs flex items-center justify-center gap-1.5 transition active:scale-95 shadow-sm"
@@ -2427,6 +2403,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     setCatImageUrlInput('');
     setCatModifierGroups([]);
     setCatIsAvailable(true);
+    setCatShowInPos(true);
+    setCatShowInWeb(true);
     setShowInlineCatAdder(false);
     setInlineCatNameInput('');
     setIsProductModalOpen(true);
@@ -2443,6 +2421,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     setCatImageUrlInput(item.image_url || '');
     setCatModifierGroups(item.modifier_groups || []);
     setCatIsAvailable(item.is_available !== false);
+    setCatShowInPos(item.show_in_pos !== false);
+    setCatShowInWeb(item.show_in_web !== false);
     setShowInlineCatAdder(false);
     setInlineCatNameInput('');
     setIsProductModalOpen(true);
@@ -2460,6 +2440,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     setCatImageUrlInput('');
     setCatModifierGroups([]);
     setCatIsAvailable(true);
+    setCatShowInPos(true);
+    setCatShowInWeb(true);
     setShowInlineCatAdder(false);
     setInlineCatNameInput('');
     setIsServiceModalOpen(true);
@@ -2476,6 +2458,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     setCatImageUrlInput(item.image_url || '');
     setCatModifierGroups(item.modifier_groups || []);
     setCatIsAvailable(item.is_available !== false);
+    setCatShowInPos(item.show_in_pos !== false);
+    setCatShowInWeb(item.show_in_web !== false);
     setShowInlineCatAdder(false);
     setInlineCatNameInput('');
     setIsServiceModalOpen(true);
@@ -2516,6 +2500,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
           image_url: catImageUrlInput.trim() || null,
           modifier_groups: catModifierGroups,
           is_available: catIsAvailable,
+          show_in_pos: catShowInPos,
+          show_in_web: catShowInWeb,
         });
         setCatalogItems(catalogItems.map((it) => (it.id === editingCatalogItem.id ? updated : it)));
         setCatalogActionSuccess(`تم بنجاح تحديث المنتج: "${updated.name}" 🍔`);
@@ -2531,6 +2517,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
           image_url: catImageUrlInput.trim() || null,
           modifier_groups: catModifierGroups,
           is_available: catIsAvailable,
+          show_in_pos: catShowInPos,
+          show_in_web: catShowInWeb,
         });
         setCatalogItems([created, ...catalogItems]);
         setCatalogActionSuccess(`تم بنجاح إضافة المنتج الجديد للمنيو: "${created.name}" 🍔`);
@@ -2559,6 +2547,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
           image_url: catImageUrlInput.trim() || null,
           modifier_groups: catModifierGroups,
           is_available: catIsAvailable,
+          show_in_pos: catShowInPos,
+          show_in_web: catShowInWeb,
         });
         setCatalogItems(catalogItems.map((it) => (it.id === editingCatalogItem.id ? updated : it)));
         setCatalogActionSuccess(`تم بنجاح تحديث الخدمة: "${updated.name}" 💇‍♂️`);
@@ -2574,6 +2564,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
           image_url: catImageUrlInput.trim() || null,
           modifier_groups: catModifierGroups,
           is_available: catIsAvailable,
+          show_in_pos: catShowInPos,
+          show_in_web: catShowInWeb,
         });
         setCatalogItems([created, ...catalogItems]);
         setCatalogActionSuccess(`تم بنجاح إضافة الخدمة الجديدة: "${created.name}" 💇‍♂️`);
@@ -2588,12 +2580,14 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   const handleDeleteCatalogItem = async (itemId: string, name: string) => {
     if (confirm(`هل أنت متأكد من حذف (${name}) نهائياً؟`)) {
       try {
-        await LoyaltyService.deleteCatalogItem(itemId);
+        await LoyaltyService.deleteCatalogItem(itemId, store.id);
         setCatalogItems(catalogItems.filter((it) => it.id !== itemId));
         setCatalogActionSuccess(`تم حذف (${name}) بنجاح`);
         setTimeout(() => setCatalogActionSuccess(null), 3000);
       } catch (err: any) {
         console.error('Failed to delete catalog item:', err);
+        setCatalogActionError(err?.message || 'تعذر حذف الصنف من السحابة');
+        setTimeout(() => setCatalogActionError(null), 5000);
       }
     }
   };
@@ -2983,11 +2977,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
   const handleConnectMetaEmbeddedSignup = () => {
     setWhatsappProvider('meta');
-    setMetaPhoneNumberId('109823485729104');
-    setMetaWabaId('209847192847192');
-    setMetaAccessToken('EAAG...demo_meta_cloud_access_token_radar_live');
-    setMetaSavedMessage('تم محاكاة الربط السريع بنجاح عبر Meta Embedded Signup! تم استيراد WABA ID و Phone Number ID.');
-    setTimeout(() => setMetaSavedMessage(null), 4500);
+    setMetaSavedMessage('أدخل بيانات حساب Meta Business الرسمية (Phone Number ID و WABA ID و Access Token) أدناه ثم اضغط حفظ الربط.');
+    setTimeout(() => setMetaSavedMessage(null), 5000);
   };
 
   // ==========================================
@@ -3015,11 +3006,15 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
     try {
       if (editingTier) {
-        const updated = await LoyaltyService.updateTier(editingTier.id, {
-          tier_name: tierNameInput.trim(),
-          required_xp: Number(tierXpInput),
-          badge_color: tierBadgeColorInput,
-        });
+        const updated = await LoyaltyService.updateTier(
+          editingTier.id,
+          {
+            tier_name: tierNameInput.trim(),
+            required_xp: Number(tierXpInput),
+            badge_color: tierBadgeColorInput,
+          },
+          store.id
+        );
         setTiers(
           tiers
             .map((t) => (t.id === editingTier.id ? updated : t))
@@ -3041,18 +3036,20 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       setTimeout(() => setTierActionSuccess(null), 4000);
     } catch (e: any) {
       console.error(e);
+      alert(e?.message || 'تعذر حفظ الرتبة في السحابة');
     }
   };
 
   const handleDeleteTier = async (tierId: string, tierName: string) => {
     if (confirm(`هل أنت متأكد من حذف رتبة "${tierName}"؟`)) {
       try {
-        await LoyaltyService.deleteTier(tierId);
+        await LoyaltyService.deleteTier(tierId, store.id);
         setTiers(tiers.filter((t) => t.id !== tierId));
         setTierActionSuccess(`تم حذف الرتبة: "${tierName}"`);
         setTimeout(() => setTierActionSuccess(null), 3500);
-      } catch (e) {
+      } catch (e: any) {
         console.error(e);
+        alert(e?.message || 'تعذر حذف الرتبة');
       }
     }
   };
@@ -3219,7 +3216,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   const handleToggleCustomerActive = async (cust: Customer) => {
     try {
       const currentActive = cust.is_active !== false;
-      const newStatus = await LoyaltyService.toggleCustomerActive(cust.id, currentActive);
+      const newStatus = await LoyaltyService.toggleCustomerActive(cust.id, currentActive, store.id);
       setCustomers(customers.map((c) => (c.id === cust.id ? { ...c, is_active: newStatus } : c)));
       setCustomerActionSuccess(
         newStatus
@@ -3227,8 +3224,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
           : `تم إيقاف حساب (${cust.name || cust.phone}) مؤقتاً.`
       );
       setTimeout(() => setCustomerActionSuccess(null), 3500);
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      alert(e?.message || 'تعذر تحديث حالة حساب العميل');
     }
   };
 
@@ -3357,7 +3355,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     const msg = buildCustomerDirectWhatsAppMessage({
       storeName: store.name,
       storeSlug: store.slug,
-      origin: typeof window !== 'undefined' ? window.location.origin : 'https://myradar.sarl',
+      origin: typeof window !== 'undefined' ? window.location.origin : (activeTenant.domain ? `https://${activeTenant.domain}` : ''),
       customerName: cust.name,
       balance: cust.wallet_balance,
       loyaltyMode: currentWalletConfig.loyalty_mode,
@@ -3649,7 +3647,10 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
   const handleAddStaffSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newStaffName.trim() || !newStaffPhone.trim() || !newStaffPin.trim()) return;
+    if (!newStaffName.trim() || !newStaffPhone.trim() || newStaffPin.trim().length < 4) {
+      setAddStaffError('يرجى إدخال الاسم ورقم الجوال ورمز PIN لا يقل عن 4 أرقام');
+      return;
+    }
 
     // 1️⃣ فحص حد الكاشير وإظهار نافذة الدفع (Paywall) عند محاولة إضافة كاشير ثالث
     if (newStaffRole === 'cashier' && isCashierLimitReached) {
@@ -3661,12 +3662,14 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     setIsAddingStaff(true);
     setAddStaffError(null);
     try {
+      const targetBranchId = newStaffBranchId || branches[0]?.id || undefined;
       const created = await LoyaltyService.addStoreStaff({
         store_id: store.id,
         name: newStaffName.trim(),
         phone: newStaffPhone.trim(),
         role: newStaffRole,
         pin_code: newStaffPin.trim(),
+        ...(targetBranchId ? { branch_id: targetBranchId } : {}),
         can_manual_input_phone: newStaffRole === 'admin' ? true : newStaffCanManual,
         is_active: true,
       });
@@ -3676,7 +3679,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       setAddStaffError(null);
       setNewStaffName('');
       setNewStaffPhone('');
-      setNewStaffPin('1234');
+      setNewStaffPin('');
+      setShowNewStaffPin(false);
+      setNewStaffBranchId('');
       setNewStaffCanManual(false);
       setStaffActionSuccess(`تم إضافة الموظف: "${created.name}"`);
       setTimeout(() => setStaffActionSuccess(null), 4000);
@@ -3773,32 +3778,62 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     }
   };
 
+  // كشف أو إخفاء الرمز السري للموظف عند الطلب بالضغط على زر العين
+  const handleToggleRevealStaffPin = async (staff: StoreStaff) => {
+    if (revealedStaffPins[staff.id]) {
+      setRevealedStaffPins((prev) => {
+        const next = { ...prev };
+        delete next[staff.id];
+        return next;
+      });
+      return;
+    }
+    setRevealingStaffPinId(staff.id);
+    try {
+      const res = await LoyaltyService.revealStoreSecret(store.id, 'staff_pin', staff.id);
+      if (res.success && res.secret) {
+        setRevealedStaffPins((prev) => ({ ...prev, [staff.id]: res.secret! }));
+      } else {
+        alert(res.message || 'الرمز مشفر مسبقاً؛ اضغط زر التعديل لتعيين رمز جديد');
+      }
+    } catch (err: any) {
+      alert(err?.message || 'تعذر كشف الرمز السري');
+    } finally {
+      setRevealingStaffPinId(null);
+    }
+  };
+
   // فتح نافذة تعديل الرقم السري لأي موظف
   const handleOpenEditStaffPin = (staff: StoreStaff) => {
     setEditingStaffForPin(staff);
-    setEditStaffPinValue(staff.pin_code || '1234');
+    setEditStaffPinValue('');
+    setShowEditStaffPin(false);
     setIsEditStaffPinModalOpen(true);
   };
 
   // حفظ الرقم السري الجديد للموظف
   const handleSaveStaffPin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingStaffForPin || !editStaffPinValue.trim()) return;
+    if (!editingStaffForPin || editStaffPinValue.trim().length < 4) {
+      alert('يجب أن يتكون الرقم السري الجديد من 4 أرقام على الأقل');
+      return;
+    }
     try {
       const cleanPin = editStaffPinValue.trim();
       await LoyaltyService.updateStoreStaff(editingStaffForPin.id, {
         pin_code: cleanPin,
       }, store.id);
-      if (editingStaffForPin.role === 'admin') {
-        setAdminPinCode(cleanPin);
-        setStore((prev) => ({ ...prev, admin_pin: cleanPin }));
-      }
+      setRevealedStaffPins((prev) => {
+        const next = { ...prev };
+        delete next[editingStaffForPin.id];
+        return next;
+      });
       setStaffList(
         staffList.map((s) =>
-          s.id === editingStaffForPin.id ? { ...s, pin_code: cleanPin } : s
+          s.id === editingStaffForPin.id ? { ...s, has_revealable_pin: true } : s
         )
       );
-      setStaffActionSuccess(`تم بنجاح تحديث الرقم السري للموظف (${editingStaffForPin.name}) إلى [${cleanPin}]`);
+      setStaffActionSuccess(`تم بنجاح تحديث الرقم السري للموظف (${editingStaffForPin.name})`);
       setIsEditStaffPinModalOpen(false);
       setEditingStaffForPin(null);
       setTimeout(() => setStaffActionSuccess(null), 3500);
@@ -3888,7 +3923,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     const msg = buildCustomerDirectWhatsAppMessage({
       storeName: store.name,
       storeSlug: store.slug,
-      origin: typeof window !== 'undefined' ? window.location.origin : 'https://myradar.sarl',
+      origin: typeof window !== 'undefined' ? window.location.origin : (activeTenant.domain ? `https://${activeTenant.domain}` : ''),
       customerName: cust.name,
       balance: cust.wallet_balance,
       loyaltyMode: currentWalletConfig.loyalty_mode,
@@ -4464,8 +4499,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
       {/* 🔗 Luxury Quick Shareable Links Modal Dialog (Rendered outside header stacking context) */}
       {showQuickLinksModal && (
-          <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 animate-fade-in">
-            <div className="w-full max-w-xl bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl space-y-5 animate-scale-up">
+          <div className="fixed inset-0 z-[100] bg-black/80 backdrop-blur-md flex items-end sm:items-center justify-center p-3 sm:p-4 animate-fade-in">
+            <div className="w-full max-w-xl max-h-[88dvh] overflow-y-auto bg-slate-900 border border-slate-800 rounded-3xl p-5 sm:p-6 shadow-2xl space-y-5 animate-scale-up">
               <div className="flex items-center justify-between pb-3 border-b border-slate-800">
                 <div className="flex items-center gap-2.5">
                   <div className="w-10 h-10 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400">
@@ -4883,7 +4918,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 </span>
               </div>
               <p className="text-slate-400 text-[11px]">
-                جميع بيانات متجركم، العملاء، النقاط، وسجلات الكاشير محفوظة بأمان تام. لإعادة تشغيل وتنشيط المتجر فوراً، يرجى التواصل مع إدارة منصة RADAR.
+                جميع بيانات متجركم، العملاء، النقاط، وسجلات الكاشير محفوظة بأمان تام. لإعادة تشغيل وتنشيط المتجر فوراً، يرجى التواصل مع إدارة منصة {activeTenant.brandName}.
               </p>
             </div>
 
@@ -4891,8 +4926,10 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
               <button
                 type="button"
                 onClick={() => {
-                  const text = encodeURIComponent(`السلام عليكم، بخصوص متجر (${store.name} - ${store.slug}) نود طلب إعادة تنشيط وتشغيل المتجر على منصة RADAR.`);
-                  window.open(`https://wa.me/966577371780?text=${text}`, '_blank');
+                  const text = encodeURIComponent(`السلام عليكم، بخصوص متجر (${store.name} - ${store.slug}) نود طلب إعادة تنشيط وتشغيل المتجر على منصة ${activeTenant.brandName}.`);
+                  if (supportWaNumber) {
+                    window.open(`https://wa.me/${supportWaNumber}?text=${text}`, '_blank');
+                  }
                 }}
                 className="px-6 py-3.5 rounded-2xl bg-gradient-to-r from-emerald-500 to-emerald-400 hover:from-emerald-400 hover:to-emerald-300 text-slate-950 font-black text-xs sm:text-sm shadow-xl shadow-emerald-500/20 transition flex items-center justify-center gap-2 mx-auto hover:scale-105"
               >
@@ -5146,371 +5183,413 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
         return (
           <div className="space-y-6 animate-fade-in">
-            {/* 👑 Top Executive Unified Mode Selector (Image 8 Architecture) */}
-            <div className="rounded-3xl p-5 sm:p-6 bg-slate-900/90 border border-slate-800 shadow-xl space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
-                <div>
-                  <span className="text-xs font-bold text-amber-400">منظومة الولاء الموحدة للمتجر</span>
-                  <h3 className="text-base sm:text-lg font-black text-white mt-0.5">
-                    اختر نمط الولاء المعتمد (مسار موحد وواضح لتفادي أي تشتيت)
-                  </h3>
-                </div>
-                <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-auto">
-                  <div className="flex items-center gap-2 bg-slate-950 px-3.5 py-1.5 rounded-xl border border-slate-800">
-                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
-                    <span className="text-xs font-bold text-slate-300">
-                      النمط المعتمد:{' '}
-                      <strong className={isStamps ? 'text-amber-400' : 'text-purple-400'}>
-                        {isStamps ? '☕ بطاقة الأختام التراكمية' : currentMode === 'cashback' ? '💳 الرصيد المسترد (Cashback)' : '⭐ نظام النقاط ومستويات VIP المدمجة'}
-                      </strong>
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowLoyaltyQrModal(true)}
-                    className="px-3.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/40 font-bold text-xs flex items-center gap-1.5 transition active:scale-95 shadow-sm"
-                  >
-                    <QrCode className="w-4 h-4" />
-                    <span>باركود وستاند تحميل البطاقة</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* 🔒 Smart Loyalty Mode Lock Status Banner */}
-              {isLoyaltyModeLocked ? (
-                <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-start gap-2.5 text-xs text-amber-200">
-                  <Lock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            {/* 👑 Top Executive Unified Mode & Welcome Setup Card (Shown cleanly on Loyalty Hub) */}
+            {loyaltySection === 'hub' && (
+              <div className="rounded-3xl p-4 sm:p-5 bg-slate-900/90 border border-slate-800 shadow-xl space-y-3.5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-3 border-b border-slate-800/80">
                   <div>
-                    <strong className="text-amber-300 block">
-                      نمط الولاء مثبّت تلقائياً على ({isStamps ? 'بطاقة الأختام' : 'نظام النقاط'})
-                    </strong>
-                    <span className="text-[11px] text-slate-300 leading-relaxed">
-                      تم تفعيل القفل الذكي لحماية أرصدة {activeLoyaltyBalanceCustomersCount > 0 ? `${activeLoyaltyBalanceCustomersCount} عميل` : 'عملائك'} من التداخل. لتغيير النظام يرجى التواصل مع إدارة الوكالة، بينما يمكنك تعديل الألوان والمكافآت والهدايا الترحيبية بحرية.
-                    </span>
-                  </div>
-                </div>
-              ) : (
-                <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center gap-2 text-[11px] text-emerald-300 font-bold">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                  <span>التبديل بين الأختام والنقاط متاح بحرية حالياً — سيتم تثبيت النمط تلقائياً بمجرد منح أول نقطة أو ختم لأول عميل.</span>
-                </div>
-              )}
-
-              {loyaltySwitchError && (
-                <div className="p-3 rounded-2xl bg-rose-950/90 border border-rose-500/50 flex items-center gap-2 text-xs text-rose-200 font-bold">
-                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
-                  <span>{loyaltySwitchError}</span>
-                </div>
-              )}
-
-              {/* 2 Main Distinct Executive Modes */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                {/* Mode 1: Stamps */}
-                <button
-                  type="button"
-                  disabled={isLoyaltyModeLocked && !isStamps}
-                  onClick={() => {
-                    if (isLoyaltyModeLocked && !isStamps) return;
-                    const synced = normalizeWelcomeGiftForMode('stamps', welcomeGiftType, welcomePoints);
-                    setWelcomeGiftType(synced.welcomeGiftType);
-                    setWelcomePoints(synced.welcomePoints);
-                    updateWalletSettings({
-                      loyalty_mode: 'stamps',
-                      lockscreen_message_template: 'أهلاً بك بالقرب من {store}! تفضل بزيارتنا ولديك {stamps} أختام ومكافأة بانتظارك ☕🎁',
-                    });
-                    setLoyaltySection('hub');
-                  }}
-                  className={`p-4 rounded-2xl border text-right transition-all duration-200 flex items-start gap-3.5 ${
-                    isStamps
-                      ? 'bg-amber-500/10 border-amber-500/60 shadow-lg shadow-amber-500/10 ring-2 ring-amber-500/30'
-                      : isLoyaltyModeLocked
-                      ? 'bg-slate-950/40 border-slate-800/70 opacity-50 cursor-not-allowed'
-                      : 'bg-slate-950/70 border-slate-800 hover:border-slate-700 opacity-80 hover:opacity-100'
-                  }`}
-                >
-                  <div className={`w-11 h-11 rounded-2xl flex items-center justify-center text-xl shrink-0 ${
-                    isStamps ? 'bg-amber-500/20 text-amber-300' : 'bg-slate-800 text-slate-400'
-                  }`}>
-                    ☕
-                  </div>
-                  <div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-black text-sm text-white">بطاقة الأختام التراكمية (Buy X Get 1 Free)</span>
-                      {isStamps ? (
-                        <span className="px-2 py-0.5 rounded-full bg-amber-500 text-slate-950 font-black text-[10px]">
-                          النمط النشط ✓
+                    <span className="text-[11px] font-bold text-amber-400">منظومة الولاء الموحدة للمتجر</span>
+                    <div className="flex flex-wrap items-center gap-2 mt-0.5">
+                      <h3 className="text-sm sm:text-base font-black text-white">
+                        {isLoyaltyModeLocked ? 'إعدادات النمط والهدية الترحيبية' : 'اختر نمط الولاء المعتمد'}
+                      </h3>
+                      {isLoyaltyModeLocked && (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] font-bold text-amber-300">
+                          <Lock className="w-3 h-3 text-amber-400 shrink-0" />
+                          <span>
+                            مثبّت تلقائياً على ({isStamps ? 'بطاقة الأختام' : currentMode === 'cashback' ? 'الرصيد المسترد' : 'نظام النقاط'})
+                          </span>
                         </span>
-                      ) : isLoyaltyModeLocked ? (
-                        <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700 font-bold text-[10px] flex items-center gap-1">
-                          <Lock className="w-2.5 h-2.5" />
-                          <span>مقفل</span>
-                        </span>
-                      ) : null}
-                    </div>
-                    <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                      الخيار المفضل للكافيهات والمغاسل والصالونات والوجبات السريعة. يجمع العميل أختاماً ليصل إلى هديته المجانية فوراً دون رتب معقدة.
-                    </p>
-                  </div>
-                </button>
-
-                {/* Mode 2: Points & VIP Tiers */}
-                <button
-                  type="button"
-                  disabled={isLoyaltyModeLocked && isStamps}
-                  onClick={() => {
-                    if (isLoyaltyModeLocked && isStamps) return;
-                    const synced = normalizeWelcomeGiftForMode('points', welcomeGiftType, welcomePoints);
-                    setWelcomeGiftType(synced.welcomeGiftType);
-                    setWelcomePoints(synced.welcomePoints);
-                    updateWalletSettings({
-                      loyalty_mode: 'points',
-                      lockscreen_message_template: 'أهلاً بك بالقرب من {store}! لديك {points} نقطة ومكافآت بانتظارك 🎁',
-                    });
-                    setLoyaltySection('hub');
-                  }}
-                  className={`p-4 rounded-2xl border text-right transition-all duration-200 flex items-start gap-3.5 ${
-                    !isStamps && currentMode !== 'cashback'
-                      ? 'bg-purple-500/10 border-purple-500/60 shadow-lg shadow-purple-500/10 ring-2 ring-purple-500/30'
-                      : isLoyaltyModeLocked
-                      ? 'bg-slate-950/40 border-slate-800/70 opacity-50 cursor-not-allowed'
-                      : 'bg-slate-950/70 border-slate-800 hover:border-slate-700 opacity-80 hover:opacity-100'
-                  }`}
-                >
-                  <div className={`w-11 h-11 rounded-2xl flex items-center justify-center text-xl shrink-0 ${
-                    !isStamps && currentMode !== 'cashback' ? 'bg-purple-500/20 text-purple-300' : 'bg-slate-800 text-slate-400'
-                  }`}>
-                    👑
-                  </div>
-                  <div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-black text-sm text-white">نظام النقاط ومستويات VIP المدمجة</span>
-                      {!isStamps && currentMode !== 'cashback' ? (
-                        <span className="px-2 py-0.5 rounded-full bg-purple-500 text-white font-black text-[10px]">
-                          النمط النشط ✓
-                        </span>
-                      ) : isLoyaltyModeLocked ? (
-                        <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700 font-bold text-[10px] flex items-center gap-1">
-                          <Lock className="w-2.5 h-2.5" />
-                          <span>مقفل</span>
-                        </span>
-                      ) : null}
-                    </div>
-                    <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                      الخيار المفضل للمطاعم ومتاجر التجزئة والبراندات. كل ريال = نقاط، مع ترقية تلقائية لفئات VIP (برونزي، فضي، ذهبي، Elite) وتغير فوري للون البطاقة.
-                    </p>
-                  </div>
-                </button>
-              </div>
-
-              {/* 🎯 إعدادات احتساب النقاط والهدية الترحيبية للزبون الجديد (تظهر هنا مباشرة حسب النمط) */}
-              <div className="mt-5 p-5 rounded-3xl bg-slate-950/80 border border-slate-800 space-y-4 shadow-inner">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-800/80">
-                  <div className="flex items-center gap-2">
-                    <Sparkles className="w-4 h-4 text-amber-400" />
-                    <h4 className="text-xs sm:text-sm font-black text-white">
-                      {isStamps ? 'إعدادات الهدية الترحيبية للأختام (للزبون الجديد)' : 'معدل الاحتساب والهدية الترحيبية المباشرة'}
-                    </h4>
-                  </div>
-                  <span className="text-[11px] text-slate-400">
-                    تمنح تلقائياً عند أول انضمام للزبون ومسح كود المتجر
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
-                  {/* معدل احتساب النقاط (يظهر حصرياً عند اختيار نمط النقاط) */}
-                  {!isStamps && (
-                    <div className="md:col-span-5 space-y-1.5">
-                      <label className="text-xs font-bold text-slate-300 block flex items-center gap-1.5">
-                        <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-                        <span>معدل احتساب نقاط الولاء (نقاط لكل 1 ريال):</span>
-                      </label>
-                      <input
-                        type="number"
-                        step="1"
-                        min="1"
-                        value={pointsPerRiyal}
-                        onChange={(e) => setPointsPerRiyal(Math.max(1, Math.floor(Number(e.target.value) || 1)))}
-                        placeholder="1"
-                        className="w-full bg-slate-900 border border-slate-800 focus:border-amber-400 rounded-2xl px-4 py-2.5 text-xs font-mono font-bold text-white outline-none transition"
-                        required
-                      />
-                      <p className="text-[10px] text-slate-500">
-                        مثال: 1 يعني أن إنفاق 100 ريال يمنح العميل 100 نقطة ولاء تلقائياً.
-                      </p>
-                    </div>
-                  )}
-
-                  {/* نوع الهدية الترحيبية */}
-                  <div className={`${isStamps ? 'md:col-span-6' : 'md:col-span-4'} space-y-1.5`}>
-                    <label className="text-xs font-bold text-slate-300 block flex items-center gap-1.5">
-                      <Gift className="w-3.5 h-3.5 text-rose-400" />
-                      <span>نوع الهدية الترحيبية للزبون الجديد:</span>
-                    </label>
-                    <select
-                      value={effectiveWelcomeGiftType}
-                      onChange={(e) => {
-                        const nextType = e.target.value as 'POINTS' | 'STAMPS' | 'OFFER' | 'NONE';
-                        const synced = normalizeWelcomeGiftForMode(
-                          currentMode,
-                          nextType,
-                          nextType === 'STAMPS'
-                            ? welcomePoints && Number(welcomePoints) >= 1 && Number(welcomePoints) <= 3
-                              ? welcomePoints
-                              : 1
-                            : nextType === 'POINTS'
-                            ? welcomePoints && Number(welcomePoints) >= 10
-                              ? welcomePoints
-                              : 50
-                            : 0
-                        );
-                        setWelcomeGiftType(synced.welcomeGiftType);
-                        setWelcomePoints(synced.welcomePoints);
-                      }}
-                      className="w-full bg-slate-900 border border-slate-800 focus:border-rose-400 rounded-2xl px-4 py-2.5 text-xs font-bold text-white outline-none transition cursor-pointer"
-                    >
-                      {isStamps ? (
-                        <>
-                          <option value="STAMPS">💮 ختم ترحيبي فوري مضاف لكرت الأختام</option>
-                          <option value="OFFER">🏷️ قسيمة / عرض خصم ترحيبي خاص</option>
-                          <option value="NONE">❌ بدون هدية ترحيبية</option>
-                        </>
-                      ) : (
-                        <>
-                          <option value="POINTS">🎁 نقاط ولاء فورية مضافة للمحفظة</option>
-                          <option value="OFFER">🏷️ قسيمة / عرض خصم ترحيبي خاص</option>
-                          <option value="NONE">❌ بدون هدية ترحيبية</option>
-                        </>
                       )}
-                    </select>
-                    <p className="text-[10px] text-slate-500">
-                      {isStamps
-                        ? 'تضاف الأختام فوراً لكرت العميل عند فتح البطاقة لأول مرة.'
-                        : 'تضاف النقاط فوراً لرصيد العميل عند فتح البطاقة لأول مرة.'}
-                    </p>
+                    </div>
                   </div>
-
-                  {/* تفاصيل الهدية: عدد الأختام أو النقاط أو عنوان العرض */}
-                  <div className={`${isStamps ? 'md:col-span-6' : 'md:col-span-3'} space-y-1.5`}>
-                    {isStamps && effectiveWelcomeGiftType === 'STAMPS' && (
-                      <div className="space-y-1.5 animate-fade-in">
-                        <label className="text-xs font-bold text-amber-400 block">
-                          عدد الأختام الترحيبية الممنوحة فوراً:
-                        </label>
-                        <div className="flex items-center gap-2">
-                          {[1, 2, 3].map((num) => (
-                            <button
-                              key={num}
-                              type="button"
-                              onClick={() => {
-                                setWelcomeGiftType('STAMPS');
-                                setWelcomePoints(num);
-                              }}
-                              className={`flex-1 py-2 rounded-xl text-xs font-bold border transition ${
-                                effectiveWelcomeStamps === num
-                                  ? 'bg-amber-500 text-slate-950 border-amber-400 font-black shadow-md'
-                                  : 'bg-slate-900 text-slate-300 border-slate-800 hover:border-slate-700'
-                              }`}
-                            >
-                              {num} {num === 1 ? 'ختم' : num === 2 ? 'ختمان' : 'أختام'}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {!isStamps && effectiveWelcomeGiftType === 'POINTS' && (
-                      <div className="space-y-1.5 animate-fade-in">
-                        <label className="text-xs font-bold text-amber-400 block">
-                          عدد النقاط الترحيبية المجانية:
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          value={welcomePoints}
-                          onChange={(e) => setWelcomePoints(e.target.value === '' ? '' : Number(e.target.value))}
-                          placeholder="50"
-                          className="w-full bg-slate-900 border border-slate-800 focus:border-amber-400 rounded-2xl px-4 py-2.5 text-xs font-mono font-bold text-white outline-none"
-                        />
-                      </div>
-                    )}
-
-                    {effectiveWelcomeGiftType === 'OFFER' && (
-                      <div className="space-y-1.5 animate-fade-in">
-                        <label className="text-xs font-bold text-rose-400 block">
-                          عنوان الهدية أو العرض الترحيبي:
-                        </label>
-                        <input
-                          type="text"
-                          value={welcomeOfferTitle}
-                          onChange={(e) => setWelcomeOfferTitle(e.target.value)}
-                          placeholder="قهوة مجانية / غسيل مجاني / خصم 15%"
-                          className="w-full bg-slate-900 border border-slate-800 focus:border-rose-400 rounded-2xl px-4 py-2.5 text-xs text-white outline-none"
-                        />
-                      </div>
-                    )}
-
-                    {effectiveWelcomeGiftType === 'NONE' && (
-                      <div className="p-2.5 rounded-2xl bg-slate-900/60 border border-slate-800 text-[11px] text-slate-400 text-center">
-                        يبدأ العميل الجديد برصيد 0 دون هدية
-                      </div>
-                    )}
-                  </div>
-
-                  {/* زر الحفظ السريع لإعدادات الولاء والترحيب */}
-                  <div className="md:col-span-12 flex items-center justify-end pt-2">
+                  <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                    <div className="flex items-center gap-2 bg-slate-950 px-3 py-1.5 rounded-xl border border-slate-800">
+                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                      <span className="text-[11px] font-bold text-slate-300">
+                        النمط:{' '}
+                        <strong className={isStamps ? 'text-amber-400' : 'text-purple-400'}>
+                          {isStamps ? '☕ بطاقة الأختام' : currentMode === 'cashback' ? '💳 كاش باك' : '⭐ النقاط و VIP'}
+                        </strong>
+                      </span>
+                    </div>
                     <button
                       type="button"
-                      disabled={updatingSettings}
-                      onClick={async () => {
-                        setUpdatingSettings(true);
-                        try {
-                          const toSave = normalizeWelcomeGiftForMode(
-                            currentMode,
-                            effectiveWelcomeGiftType,
-                            welcomePoints
-                          );
-                          const payloadPointsPerRiyal = Math.max(1, Number(pointsPerRiyal || 1));
-                          const payloadWelcomePoints =
-                            toSave.welcomeGiftType === 'POINTS'
-                              ? toSave.welcomePoints === ''
-                                ? 0
-                                : Number(toSave.welcomePoints)
-                              : Number(toSave.welcomePoints || 0);
-                          const payloadOfferTitle = welcomeOfferTitle.trim();
-
-                          const updated = await LoyaltyService.updateStoreSettings(store.id, {
-                            points_per_riyal: payloadPointsPerRiyal,
-                            welcome_gift_type: toSave.welcomeGiftType,
-                            welcome_points: payloadWelcomePoints,
-                            welcome_offer_title: payloadOfferTitle,
-                          });
-                          setWelcomeGiftType(toSave.welcomeGiftType);
-                          setWelcomePoints(toSave.welcomePoints);
-                          setStore((prev: any) => ({
-                            ...prev,
-                            ...updated,
-                            points_per_riyal: updated.points_per_riyal ?? payloadPointsPerRiyal,
-                            welcome_gift_type: updated.welcome_gift_type ?? toSave.welcomeGiftType,
-                            welcome_points: updated.welcome_points ?? payloadWelcomePoints,
-                            welcome_offer_title: updated.welcome_offer_title ?? payloadOfferTitle,
-                          }));
-                          setSettingsSavedMessage('تم بنجاح حفظ إعدادات الهدية ومعدل الولاء في السحابة ✅');
-                          setTimeout(() => setSettingsSavedMessage(null), 3000);
-                        } catch (err: any) {
-                          alert(err?.message || 'فشل حفظ الإعدادات');
-                        } finally {
-                          setUpdatingSettings(false);
-                        }
-                      }}
-                      className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-slate-950 font-black text-xs flex items-center gap-1.5 shadow-md shadow-amber-500/20 transition active:scale-95 disabled:opacity-50"
+                      onClick={() => setShowLoyaltyQrModal(true)}
+                      className="px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/40 font-bold text-[11px] flex items-center gap-1.5 transition active:scale-95 shadow-sm"
                     >
-                      <Save className="w-3.5 h-3.5" />
-                      <span>{updatingSettings ? 'جاري الحفظ بالسحابة...' : 'حفظ إعدادات الولاء والهدية الترحيبية'}</span>
+                      <QrCode className="w-3.5 h-3.5" />
+                      <span>باركود وستاند البطاقة</span>
                     </button>
                   </div>
                 </div>
+
+                {loyaltySwitchError && (
+                  <div className="p-3 rounded-2xl bg-rose-950/90 border border-rose-500/50 flex items-center gap-2 text-xs text-rose-200 font-bold">
+                    <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                    <span>{loyaltySwitchError}</span>
+                  </div>
+                )}
+
+                {settingsSavedMessage && (
+                  <div className="px-3.5 py-2 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-bold flex items-center gap-2 animate-fade-in">
+                    <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+                    <span>{settingsSavedMessage}</span>
+                  </div>
+                )}
+
+                {/* 2 Main Distinct Executive Modes (Only expanded when merchant has not locked a mode yet) */}
+                {!isLoyaltyModeLocked && (
+                  <>
+                    <div className="p-2.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center gap-2 text-[11px] text-emerald-300 font-bold">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>التبديل بين الأختام والنقاط متاح بحرية حالياً — سيتم تثبيت النمط تلقائياً بمجرد منح أول نقطة أو ختم لأول عميل.</span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                      {/* Mode 1: Stamps */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const synced = normalizeWelcomeGiftForMode('stamps', welcomeGiftType, welcomePoints);
+                          setWelcomeGiftType(synced.welcomeGiftType);
+                          setWelcomePoints(synced.welcomePoints);
+                          updateWalletSettings({
+                            loyalty_mode: 'stamps',
+                            lockscreen_message_template: 'أهلاً بك بالقرب من {store}! تفضل بزيارتنا ولديك {stamps} أختام ومكافأة بانتظارك ☕🎁',
+                          });
+                          setLoyaltySection('hub');
+                        }}
+                        className={`p-4 rounded-2xl border text-right transition-all duration-200 flex items-start gap-3.5 ${
+                          isStamps
+                            ? 'bg-amber-500/10 border-amber-500/60 shadow-lg shadow-amber-500/10 ring-2 ring-amber-500/30'
+                            : 'bg-slate-950/70 border-slate-800 hover:border-slate-700 opacity-80 hover:opacity-100'
+                        }`}
+                      >
+                        <div className={`w-11 h-11 rounded-2xl flex items-center justify-center text-xl shrink-0 ${
+                          isStamps ? 'bg-amber-500/20 text-amber-300' : 'bg-slate-800 text-slate-400'
+                        }`}>
+                          ☕
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-black text-sm text-white">بطاقة الأختام التراكمية (Buy X Get 1 Free)</span>
+                            {isStamps && (
+                              <span className="px-2 py-0.5 rounded-full bg-amber-500 text-slate-950 font-black text-[10px]">
+                                النمط النشط ✓
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                            الخيار المفضل للكافيهات والمغاسل والصالونات والوجبات السريعة. يجمع العميل أختاماً ليصل إلى هديته المجانية فوراً دون رتب معقدة.
+                          </p>
+                        </div>
+                      </button>
+
+                      {/* Mode 2: Points & VIP Tiers */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const synced = normalizeWelcomeGiftForMode('points', welcomeGiftType, welcomePoints);
+                          setWelcomeGiftType(synced.welcomeGiftType);
+                          setWelcomePoints(synced.welcomePoints);
+                          updateWalletSettings({
+                            loyalty_mode: 'points',
+                            lockscreen_message_template: 'أهلاً بك بالقرب من {store}! لديك {points} نقطة ومكافآت بانتظارك 🎁',
+                          });
+                          setLoyaltySection('hub');
+                        }}
+                        className={`p-4 rounded-2xl border text-right transition-all duration-200 flex items-start gap-3.5 ${
+                          !isStamps && currentMode !== 'cashback'
+                            ? 'bg-purple-500/10 border-purple-500/60 shadow-lg shadow-purple-500/10 ring-2 ring-purple-500/30'
+                            : 'bg-slate-950/70 border-slate-800 hover:border-slate-700 opacity-80 hover:opacity-100'
+                        }`}
+                      >
+                        <div className={`w-11 h-11 rounded-2xl flex items-center justify-center text-xl shrink-0 ${
+                          !isStamps && currentMode !== 'cashback' ? 'bg-purple-500/20 text-purple-300' : 'bg-slate-800 text-slate-400'
+                        }`}>
+                          👑
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-black text-sm text-white">نظام النقاط ومستويات VIP المدمجة</span>
+                            {!isStamps && currentMode !== 'cashback' && (
+                              <span className="px-2 py-0.5 rounded-full bg-purple-500 text-white font-black text-[10px]">
+                                النمط النشط ✓
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                            الخيار المفضل للمطاعم ومتاجر التجزئة والبراندات. كل ريال = نقاط، مع ترقية تلقائية لفئات VIP (برونزي، فضي، ذهبي، Elite) وتغير فوري للون البطاقة.
+                          </p>
+                        </div>
+                      </button>
+                    </div>
+                  </>
+                )}
+
+                {/* 🎯 شريط ملخص مضغوط قابل للفتح لإعدادات الاحتساب والهدية الترحيبية (لكلٍ من النقاط والأختام) */}
+                {!isWelcomeSetupExpanded ? (
+                  <div className="p-3 sm:px-4 sm:py-3 rounded-2xl bg-slate-950/80 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-slate-900 border border-slate-800 text-slate-200 font-bold">
+                        <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        {isStamps ? (
+                          <span>هدف الكرت: <strong className="text-amber-400 font-mono">{currentWalletConfig.stamps_target || 6}</strong> أختام</span>
+                        ) : (
+                          <span>الاحتساب: <strong className="text-amber-400 font-mono">{pointsPerRiyal}</strong> نقطة / 1 ر.س</span>
+                        )}
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-slate-900 border border-slate-800 text-slate-200 font-bold">
+                        <Gift className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                        <span>
+                          هدية الانضمام:{' '}
+                          <strong className="text-emerald-300">
+                            {effectiveWelcomeGiftType === 'STAMPS'
+                              ? `${effectiveWelcomeStamps} ${effectiveWelcomeStamps === 1 ? 'ختم فوري' : effectiveWelcomeStamps === 2 ? 'ختمان فوريان' : 'أختام فورية'}`
+                              : effectiveWelcomeGiftType === 'POINTS'
+                              ? `${welcomePoints || 0} نقطة فورية`
+                              : effectiveWelcomeGiftType === 'OFFER'
+                              ? (welcomeOfferTitle || 'عرض خصم ترحيبي')
+                              : 'بدون هدية'}
+                          </strong>
+                        </span>
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setIsWelcomeSetupExpanded(true)}
+                      className="self-end sm:self-auto px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/30 text-xs font-bold flex items-center gap-1.5 transition"
+                    >
+                      <Settings className="w-3.5 h-3.5" />
+                      <span>تعديل الإعداد</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="p-4 sm:p-5 rounded-3xl bg-slate-950/90 border border-amber-500/30 space-y-4 shadow-inner animate-fade-in">
+                    <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-800/80">
+                      <div className="flex items-center gap-2">
+                        <Sparkles className="w-4 h-4 text-amber-400" />
+                        <h4 className="text-xs sm:text-sm font-black text-white">
+                          {isStamps ? 'إعدادات الهدية الترحيبية للأختام (للزبون الجديد)' : 'معدل الاحتساب والهدية الترحيبية المباشرة'}
+                        </h4>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setIsWelcomeSetupExpanded(false)}
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[11px] font-bold flex items-center gap-1 transition"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        <span>إغلاق</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
+                      {/* معدل احتساب النقاط (يظهر حصرياً عند اختيار نمط النقاط) */}
+                      {!isStamps && (
+                        <div className="md:col-span-5 space-y-1.5">
+                          <label className="text-xs font-bold text-slate-300 block flex items-center gap-1.5">
+                            <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                            <span>معدل احتساب نقاط الولاء (نقاط لكل 1 ريال):</span>
+                          </label>
+                          <input
+                            type="number"
+                            step="1"
+                            min="1"
+                            value={pointsPerRiyal}
+                            onChange={(e) => setPointsPerRiyal(Math.max(1, Math.floor(Number(e.target.value) || 1)))}
+                            placeholder="1"
+                            className="w-full bg-slate-900 border border-slate-800 focus:border-amber-400 rounded-2xl px-4 py-2.5 text-xs font-mono font-bold text-white outline-none transition"
+                            required
+                          />
+                          <p className="text-[10px] text-slate-500">
+                            مثال: 1 يعني أن إنفاق 100 ريال يمنح العميل 100 نقطة ولاء تلقائياً.
+                          </p>
+                        </div>
+                      )}
+
+                      {/* نوع الهدية الترحيبية */}
+                      <div className={`${isStamps ? 'md:col-span-6' : 'md:col-span-4'} space-y-1.5`}>
+                        <label className="text-xs font-bold text-slate-300 block flex items-center gap-1.5">
+                          <Gift className="w-3.5 h-3.5 text-rose-400" />
+                          <span>نوع الهدية الترحيبية للزبون الجديد:</span>
+                        </label>
+                        <select
+                          value={effectiveWelcomeGiftType}
+                          onChange={(e) => {
+                            const nextType = e.target.value as 'POINTS' | 'STAMPS' | 'OFFER' | 'NONE';
+                            const synced = normalizeWelcomeGiftForMode(
+                              currentMode,
+                              nextType,
+                              nextType === 'STAMPS'
+                                ? welcomePoints && Number(welcomePoints) >= 1 && Number(welcomePoints) <= 3
+                                  ? welcomePoints
+                                  : 1
+                                : nextType === 'POINTS'
+                                ? welcomePoints && Number(welcomePoints) >= 10
+                                  ? welcomePoints
+                                  : 50
+                                : 0
+                            );
+                            setWelcomeGiftType(synced.welcomeGiftType);
+                            setWelcomePoints(synced.welcomePoints);
+                          }}
+                          className="w-full bg-slate-900 border border-slate-800 focus:border-rose-400 rounded-2xl px-4 py-2.5 text-xs font-bold text-white outline-none transition cursor-pointer"
+                        >
+                          {isStamps ? (
+                            <>
+                              <option value="STAMPS">💮 ختم ترحيبي فوري مضاف لكرت الأختام</option>
+                              <option value="OFFER">🏷️ قسيمة / عرض خصم ترحيبي خاص</option>
+                              <option value="NONE">❌ بدون هدية ترحيبية</option>
+                            </>
+                          ) : (
+                            <>
+                              <option value="POINTS">🎁 نقاط ولاء فورية مضافة للمحفظة</option>
+                              <option value="OFFER">🏷️ قسيمة / عرض خصم ترحيبي خاص</option>
+                              <option value="NONE">❌ بدون هدية ترحيبية</option>
+                            </>
+                          )}
+                        </select>
+                        <p className="text-[10px] text-slate-500">
+                          {isStamps
+                            ? 'تضاف الأختام فوراً لكرت العميل عند فتح البطاقة لأول مرة.'
+                            : 'تضاف النقاط فوراً لرصيد العميل عند فتح البطاقة لأول مرة.'}
+                        </p>
+                      </div>
+
+                      {/* تفاصيل الهدية: عدد الأختام أو النقاط أو عنوان العرض */}
+                      <div className={`${isStamps ? 'md:col-span-6' : 'md:col-span-3'} space-y-1.5`}>
+                        {isStamps && effectiveWelcomeGiftType === 'STAMPS' && (
+                          <div className="space-y-1.5 animate-fade-in">
+                            <label className="text-xs font-bold text-amber-400 block">
+                              عدد الأختام الترحيبية الممنوحة فوراً:
+                            </label>
+                            <div className="flex items-center gap-2">
+                              {[1, 2, 3].map((num) => (
+                                <button
+                                  key={num}
+                                  type="button"
+                                  onClick={() => {
+                                    setWelcomeGiftType('STAMPS');
+                                    setWelcomePoints(num);
+                                  }}
+                                  className={`flex-1 py-2 rounded-xl text-xs font-bold border transition ${
+                                    effectiveWelcomeStamps === num
+                                      ? 'bg-amber-500 text-slate-950 border-amber-400 font-black shadow-md'
+                                      : 'bg-slate-900 text-slate-300 border-slate-800 hover:border-slate-700'
+                                  }`}
+                                >
+                                  {num} {num === 1 ? 'ختم' : num === 2 ? 'ختمان' : 'أختام'}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {!isStamps && effectiveWelcomeGiftType === 'POINTS' && (
+                          <div className="space-y-1.5 animate-fade-in">
+                            <label className="text-xs font-bold text-amber-400 block">
+                              عدد النقاط الترحيبية المجانية:
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              value={welcomePoints}
+                              onChange={(e) => setWelcomePoints(e.target.value === '' ? '' : Number(e.target.value))}
+                              placeholder="50"
+                              className="w-full bg-slate-900 border border-slate-800 focus:border-amber-400 rounded-2xl px-4 py-2.5 text-xs font-mono font-bold text-white outline-none"
+                            />
+                          </div>
+                        )}
+
+                        {effectiveWelcomeGiftType === 'OFFER' && (
+                          <div className="space-y-1.5 animate-fade-in">
+                            <label className="text-xs font-bold text-rose-400 block">
+                              عنوان الهدية أو العرض الترحيبي:
+                            </label>
+                            <input
+                              type="text"
+                              value={welcomeOfferTitle}
+                              onChange={(e) => setWelcomeOfferTitle(e.target.value)}
+                              placeholder="قهوة مجانية / غسيل مجاني / خصم 15%"
+                              className="w-full bg-slate-900 border border-slate-800 focus:border-rose-400 rounded-2xl px-4 py-2.5 text-xs text-white outline-none"
+                            />
+                          </div>
+                        )}
+
+                        {effectiveWelcomeGiftType === 'NONE' && (
+                          <div className="p-2.5 rounded-2xl bg-slate-900/60 border border-slate-800 text-[11px] text-slate-400 text-center">
+                            يبدأ العميل الجديد برصيد 0 دون هدية
+                          </div>
+                        )}
+                      </div>
+
+                      {/* زر الحفظ والطي التلقائي */}
+                      <div className="md:col-span-12 flex items-center justify-end gap-2 pt-2">
+                        <button
+                          type="button"
+                          onClick={() => setIsWelcomeSetupExpanded(false)}
+                          className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition"
+                        >
+                          إلغاء
+                        </button>
+                        <button
+                          type="button"
+                          disabled={updatingSettings}
+                          onClick={async () => {
+                            setUpdatingSettings(true);
+                            try {
+                              const toSave = normalizeWelcomeGiftForMode(
+                                currentMode,
+                                effectiveWelcomeGiftType,
+                                welcomePoints
+                              );
+                              const payloadPointsPerRiyal = Math.max(1, Number(pointsPerRiyal || 1));
+                              const payloadWelcomePoints =
+                                toSave.welcomeGiftType === 'POINTS'
+                                  ? toSave.welcomePoints === ''
+                                    ? 0
+                                    : Number(toSave.welcomePoints)
+                                  : Number(toSave.welcomePoints || 0);
+                              const payloadOfferTitle = welcomeOfferTitle.trim();
+
+                              const updated = await LoyaltyService.updateStoreSettings(store.id, {
+                                points_per_riyal: payloadPointsPerRiyal,
+                                welcome_gift_type: toSave.welcomeGiftType,
+                                welcome_points: payloadWelcomePoints,
+                                welcome_offer_title: payloadOfferTitle,
+                              });
+                              setWelcomeGiftType(toSave.welcomeGiftType);
+                              setWelcomePoints(toSave.welcomePoints);
+                              setStore((prev: any) => ({
+                                ...prev,
+                                ...updated,
+                                points_per_riyal: updated.points_per_riyal ?? payloadPointsPerRiyal,
+                                welcome_gift_type: updated.welcome_gift_type ?? toSave.welcomeGiftType,
+                                welcome_points: updated.welcome_points ?? payloadWelcomePoints,
+                                welcome_offer_title: updated.welcome_offer_title ?? payloadOfferTitle,
+                              }));
+                              setIsWelcomeSetupExpanded(false);
+                              setSettingsSavedMessage('تم بنجاح حفظ إعدادات الهدية ومعدل الولاء في السحابة ✅');
+                              setTimeout(() => setSettingsSavedMessage(null), 3500);
+                            } catch (err: any) {
+                              alert(err?.message || 'فشل حفظ الإعدادات');
+                            } finally {
+                              setUpdatingSettings(false);
+                            }
+                          }}
+                          className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-slate-950 font-black text-xs flex items-center gap-1.5 shadow-md shadow-amber-500/20 transition active:scale-95 disabled:opacity-50"
+                        >
+                          <Save className="w-3.5 h-3.5" />
+                          <span>{updatingSettings ? 'جاري الحفظ بالسحابة...' : 'حفظ وإغلاق'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
-            </div>
+            )}
 
             {loyaltySection === 'hub' ? (
               /* 🔲 Executive Subtabs Grid Navigation */
@@ -9058,9 +9137,25 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                     </td>
                     <td className="py-3.5 px-3 font-mono text-slate-300">
                       <div className="flex items-center space-x-2 rtl:space-x-reverse">
-                        <span className="bg-slate-950 px-2.5 py-1 rounded-lg border border-slate-800 tracking-widest font-bold text-amber-400">
-                          {staff.pin_code || '1234'}
+                        <span
+                          dir="ltr"
+                          className={`bg-slate-950 px-2.5 py-1 rounded-lg border tracking-widest font-bold ${
+                            revealedStaffPins[staff.id]
+                              ? 'text-amber-400 border-amber-500/40'
+                              : 'text-slate-400 border-slate-800'
+                          }`}
+                        >
+                          {revealedStaffPins[staff.id] || '••••'}
                         </span>
+                        <button
+                          type="button"
+                          disabled={revealingStaffPinId === staff.id}
+                          onClick={() => handleToggleRevealStaffPin(staff)}
+                          className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-amber-400 border border-slate-700 transition disabled:opacity-50"
+                          title={revealedStaffPins[staff.id] ? 'إخفاء الرمز السري' : 'إظهار الرمز السري'}
+                        >
+                          {revealedStaffPins[staff.id] ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
                         <button
                           type="button"
                           onClick={() => handleOpenEditStaffPin(staff)}
@@ -9379,6 +9474,23 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                           <span className="text-[10px] px-2 py-0.5 rounded-lg bg-slate-800 text-slate-300 font-bold border border-slate-700">
                             {item.category}
                           </span>
+                          {item.show_in_pos !== false && item.show_in_web !== false ? (
+                            <span className="text-[10px] px-2 py-0.5 rounded-lg bg-indigo-500/15 text-indigo-300 font-bold border border-indigo-500/30">
+                              🖥️📱 الكاشير والويب
+                            </span>
+                          ) : item.show_in_pos !== false ? (
+                            <span className="text-[10px] px-2 py-0.5 rounded-lg bg-amber-500/15 text-amber-300 font-bold border border-amber-500/30">
+                              🖥️ الكاشير فقط
+                            </span>
+                          ) : item.show_in_web !== false ? (
+                            <span className="text-[10px] px-2 py-0.5 rounded-lg bg-sky-500/15 text-sky-300 font-bold border border-sky-500/30">
+                              📱 الويب فقط
+                            </span>
+                          ) : (
+                            <span className="text-[10px] px-2 py-0.5 rounded-lg bg-rose-500/15 text-rose-300 font-bold border border-rose-500/30">
+                              🚫 مخفي من القنوات
+                            </span>
+                          )}
                         </div>
 
                         {item.description && (
@@ -9598,6 +9710,23 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                                 <Clock className="w-3 h-3" />
                                 <span>{item.duration_minutes || 30} دقيقة</span>
                               </span>
+                              {item.show_in_pos !== false && item.show_in_web !== false ? (
+                                <span className="text-[10px] px-2 py-0.5 rounded-md bg-indigo-500/15 text-indigo-300 font-bold border border-indigo-500/30">
+                                  🖥️📱 الكاشير والويب
+                                </span>
+                              ) : item.show_in_pos !== false ? (
+                                <span className="text-[10px] px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 font-bold border border-amber-500/30">
+                                  🖥️ الكاشير فقط
+                                </span>
+                              ) : item.show_in_web !== false ? (
+                                <span className="text-[10px] px-2 py-0.5 rounded-md bg-sky-500/15 text-sky-300 font-bold border border-sky-500/30">
+                                  📱 الويب فقط
+                                </span>
+                              ) : (
+                                <span className="text-[10px] px-2 py-0.5 rounded-md bg-rose-500/15 text-rose-300 font-bold border border-rose-500/30">
+                                  🚫 مخفي من القنوات
+                                </span>
+                              )}
                             </div>
                             {item.description && (
                               <p className="text-[11px] text-slate-400 line-clamp-2 leading-relaxed">
@@ -10603,6 +10732,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 </button>
               </div>
 
+              <StoreVatModeSection store={store} onSaved={setStore} readOnly />
+
               {/* Save Confirmation Button */}
               <div className="flex items-center justify-between pt-2 border-t border-slate-800">
                 <span className="text-[11px] text-slate-400 flex items-center gap-1.5">
@@ -10634,6 +10765,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
           onStaffUpdated={() => {
             LoyaltyService.getStoreStaff(store.id).then(setStaffList);
           }}
+          onBranchesUpdated={setBranches}
         />
       )}
 
@@ -12008,33 +12140,53 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                         <label className="text-[11px] text-slate-300 font-bold block mb-1">
                           المفتاح العام (Publishable / Public API Key):
                         </label>
-                        <input
-                          type="text"
-                          placeholder={paymentConfig.online_provider === 'moyasar' ? 'pk_live_...' : 'pk_...'}
-                          value={paymentConfig.online_public_key || ''}
-                          onChange={(e) => {
-                            const nextCfg: StorePaymentConfig = { ...paymentConfig, online_public_key: e.target.value };
-                            setPaymentConfig(nextCfg);
-                          }}
-                          onBlur={() => handleInstantSavePaymentPolicy({ payment_config: paymentConfig })}
-                          className="w-full bg-slate-950 border border-slate-700 focus:border-amber-400 rounded-xl px-3 py-2 text-xs font-mono text-white outline-none dir-ltr text-left"
-                        />
+                        <div className="relative">
+                          <input
+                            type={showPaymentPublicKey ? 'text' : 'password'}
+                            placeholder="••••••••••••••••"
+                            value={paymentConfig.online_public_key || ''}
+                            onChange={(e) => {
+                              const nextCfg: StorePaymentConfig = { ...paymentConfig, online_public_key: e.target.value };
+                              setPaymentConfig(nextCfg);
+                            }}
+                            onBlur={() => handleInstantSavePaymentPolicy({ payment_config: paymentConfig })}
+                            className="w-full bg-slate-950 border border-slate-700 focus:border-amber-400 rounded-xl pl-3 pr-9 py-2 text-xs font-mono text-white outline-none dir-ltr text-left"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowPaymentPublicKey(!showPaymentPublicKey)}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-amber-400 transition"
+                            title={showPaymentPublicKey ? 'إخفاء المفتاح' : 'إظهار المفتاح'}
+                          >
+                            {showPaymentPublicKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
                       </div>
                       <div>
                         <label className="text-[11px] text-slate-300 font-bold block mb-1">
                           المفتاح السري / المرجع (Secret Key / Merchant ID):
                         </label>
-                        <input
-                          type="password"
-                          placeholder="••••••••••••••••"
-                          value={paymentConfig.online_secret_key || ''}
-                          onChange={(e) => {
-                            const nextCfg: StorePaymentConfig = { ...paymentConfig, online_secret_key: e.target.value };
-                            setPaymentConfig(nextCfg);
-                          }}
-                          onBlur={() => handleInstantSavePaymentPolicy({ payment_config: paymentConfig })}
-                          className="w-full bg-slate-950 border border-slate-700 focus:border-amber-400 rounded-xl px-3 py-2 text-xs font-mono text-white outline-none dir-ltr text-left"
-                        />
+                        <div className="relative">
+                          <input
+                            type={showPaymentSecretKey ? 'text' : 'password'}
+                            placeholder="••••••••••••••••"
+                            value={paymentConfig.online_secret_key || ''}
+                            onChange={(e) => {
+                              const nextCfg: StorePaymentConfig = { ...paymentConfig, online_secret_key: e.target.value };
+                              setPaymentConfig(nextCfg);
+                            }}
+                            onBlur={() => handleInstantSavePaymentPolicy({ payment_config: paymentConfig })}
+                            className="w-full bg-slate-950 border border-slate-700 focus:border-amber-400 rounded-xl pl-3 pr-9 py-2 text-xs font-mono text-white outline-none dir-ltr text-left"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowPaymentSecretKey(!showPaymentSecretKey)}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-amber-400 transition"
+                            title={showPaymentSecretKey ? 'إخفاء المفتاح السري' : 'إظهار المفتاح السري'}
+                          >
+                            {showPaymentSecretKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
                       </div>
                     </div>
                   )}
@@ -12424,17 +12576,27 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                     <label className="text-[11px] text-slate-300 font-bold block mb-1">
                       مفتاح التطبيق للتابلت (App / Client Key):
                     </label>
-                    <input
-                      type="text"
-                      placeholder={paymentConfig.softpos_provider === 'nearpay' ? 'nearpay_live_...' : 'geidea_term_...'}
-                      value={paymentConfig.softpos_api_key || ''}
-                      onChange={(e) => {
-                        const nextCfg: StorePaymentConfig = { ...paymentConfig, softpos_api_key: e.target.value };
-                        setPaymentConfig(nextCfg);
-                      }}
-                      onBlur={() => handleInstantSavePaymentPolicy({ payment_config: paymentConfig })}
-                      className="w-full bg-slate-950 border border-slate-700 focus:border-purple-400 rounded-xl px-3 py-2 text-xs font-mono text-white outline-none dir-ltr text-left"
-                    />
+                    <div className="relative">
+                      <input
+                        type={showSoftposApiKey ? 'text' : 'password'}
+                        placeholder="••••••••••••••••"
+                        value={paymentConfig.softpos_api_key || ''}
+                        onChange={(e) => {
+                          const nextCfg: StorePaymentConfig = { ...paymentConfig, softpos_api_key: e.target.value };
+                          setPaymentConfig(nextCfg);
+                        }}
+                        onBlur={() => handleInstantSavePaymentPolicy({ payment_config: paymentConfig })}
+                        className="w-full bg-slate-950 border border-slate-700 focus:border-purple-400 rounded-xl pl-3 pr-9 py-2 text-xs font-mono text-white outline-none dir-ltr text-left"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowSoftposApiKey(!showSoftposApiKey)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-purple-400 transition"
+                        title={showSoftposApiKey ? 'إخفاء المفتاح' : 'إظهار المفتاح'}
+                      >
+                        {showSoftposApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
                   </div>
 
                   <div>
@@ -12506,8 +12668,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
           {/* 📲 Modal: محاكاة تجربة SoftPOS Tap-to-Phone التفاعلية */}
           {softposTestModalOpen && (
-            <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4 animate-fade-in" dir="rtl">
-              <div className="bg-slate-900 border-2 border-purple-500/40 rounded-3xl p-6 w-full max-w-md shadow-2xl relative space-y-5 text-center">
+            <div className="fixed inset-0 z-[100] bg-black/85 backdrop-blur-md flex items-end sm:items-center justify-center p-3 sm:p-4 animate-fade-in" dir="rtl">
+              <div className="bg-slate-900 border-2 border-purple-500/40 rounded-3xl p-5 sm:p-6 w-full max-w-md max-h-[88dvh] overflow-y-auto shadow-2xl relative space-y-5 text-center">
                 <div className="flex items-center justify-between pb-3 border-b border-slate-800">
                   <div className="flex items-center gap-2">
                     <Radio className="w-5 h-5 text-purple-400" />
@@ -12884,45 +13046,75 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                   <Lock className="w-3.5 h-3.5 text-rose-400" />
                   <span>الرمز السري الحالي (PIN) — للتأكيد:</span>
                 </label>
-                <input
-                  type="password"
-                  inputMode="numeric"
-                  maxLength={6}
-                  value={credCurrentPin}
-                  onChange={(e) => setCredCurrentPin(e.target.value.replace(/\D/g, ''))}
-                  placeholder="مطلوب عند تغيير الجوال أو الرمز"
-                  className="w-full bg-slate-900 border border-slate-800 focus:border-rose-400 rounded-2xl px-4 py-2.5 text-sm font-mono font-bold text-white outline-none transition tracking-widest text-center"
-                />
+                <div className="relative">
+                  <input
+                    type={showCredCurrentPin ? 'text' : 'password'}
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={credCurrentPin}
+                    onChange={(e) => setCredCurrentPin(e.target.value.replace(/\D/g, ''))}
+                    placeholder="مطلوب عند تغيير الجوال أو الرمز"
+                    className="w-full bg-slate-900 border border-slate-800 focus:border-rose-400 rounded-2xl pl-10 pr-4 py-2.5 text-sm font-mono font-bold text-white outline-none transition tracking-widest text-center"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowCredCurrentPin(!showCredCurrentPin)}
+                    className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-rose-300 transition"
+                    title={showCredCurrentPin ? 'إخفاء الرمز' : 'إظهار الرمز'}
+                  >
+                    {showCredCurrentPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div className="space-y-1.5">
                   <label className="text-xs font-bold text-slate-300 block">
                     الرمز السري الجديد (اختياري):
                   </label>
-                  <input
-                    type="password"
-                    inputMode="numeric"
-                    maxLength={6}
-                    value={credNewPin}
-                    onChange={(e) => setCredNewPin(e.target.value.replace(/\D/g, ''))}
-                    placeholder="4-6 أرقام"
-                    className="w-full bg-slate-900 border border-slate-800 focus:border-amber-400 rounded-2xl px-3 py-2.5 text-sm font-mono font-bold text-white outline-none transition tracking-widest text-center"
-                  />
+                  <div className="relative">
+                    <input
+                      type={showCredNewPin ? 'text' : 'password'}
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={credNewPin}
+                      onChange={(e) => setCredNewPin(e.target.value.replace(/\D/g, ''))}
+                      placeholder="••••"
+                      className="w-full bg-slate-900 border border-slate-800 focus:border-amber-400 rounded-2xl pl-9 pr-3 py-2.5 text-sm font-mono font-bold text-white outline-none transition tracking-widest text-center"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowCredNewPin(!showCredNewPin)}
+                      className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-amber-300 transition"
+                      title={showCredNewPin ? 'إخفاء الرمز' : 'إظهار الرمز'}
+                    >
+                      {showCredNewPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
                 <div className="space-y-1.5">
                   <label className="text-xs font-bold text-slate-300 block">
                     تأكيد الرمز الجديد:
                   </label>
-                  <input
-                    type="password"
-                    inputMode="numeric"
-                    maxLength={6}
-                    value={credConfirmPin}
-                    onChange={(e) => setCredConfirmPin(e.target.value.replace(/\D/g, ''))}
-                    placeholder="أعد الإدخال"
-                    className="w-full bg-slate-900 border border-slate-800 focus:border-amber-400 rounded-2xl px-3 py-2.5 text-sm font-mono font-bold text-white outline-none transition tracking-widest text-center"
-                  />
+                  <div className="relative">
+                    <input
+                      type={showCredConfirmPin ? 'text' : 'password'}
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={credConfirmPin}
+                      onChange={(e) => setCredConfirmPin(e.target.value.replace(/\D/g, ''))}
+                      placeholder="••••"
+                      className="w-full bg-slate-900 border border-slate-800 focus:border-amber-400 rounded-2xl pl-9 pr-3 py-2.5 text-sm font-mono font-bold text-white outline-none transition tracking-widest text-center"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowCredConfirmPin(!showCredConfirmPin)}
+                      className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-amber-300 transition"
+                      title={showCredConfirmPin ? 'إخفاء الرمز' : 'إظهار الرمز'}
+                    >
+                      {showCredConfirmPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -13121,7 +13313,19 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
               <div className="flex items-center justify-between bg-emerald-950/30 border border-emerald-500/20 p-4 rounded-2xl">
                 <div>
                   <p className="text-xs font-bold text-emerald-300">معرف المحادثة المربوط حالياً:</p>
-                  <p className="text-xs font-mono text-emerald-400 mt-0.5">{telegramChatId}</p>
+                  <div className="flex items-center gap-2 mt-0.5">
+                    <p className="text-xs font-mono text-emerald-400 tracking-widest">
+                      {showTelegramChatId ? telegramChatId : '••••••••••'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setShowTelegramChatId(!showTelegramChatId)}
+                      className="p-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 transition"
+                      title={showTelegramChatId ? 'إخفاء المعرّف' : 'إظهار المعرّف'}
+                    >
+                      {showTelegramChatId ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
                 </div>
                 <button
                   type="button"
@@ -13148,13 +13352,23 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 <div className="mt-3 flex flex-col space-y-3 p-4 rounded-2xl bg-slate-950 border border-slate-800 animate-fade-in">
                   <label className="text-xs font-bold text-white">إدخال معرف الشات يدوياً (Chat ID):</label>
                   <div className="flex items-center gap-3">
-                    <input 
-                      type="text" 
-                      value={telegramChatId}
-                      onChange={(e) => setTelegramChatId(e.target.value)}
-                      placeholder="مثال: 123456789 أو -100123456789"
-                      className="flex-1 bg-slate-900 border border-slate-700 focus:border-blue-500 rounded-xl px-4 py-2 text-sm text-white outline-none font-mono"
-                    />
+                    <div className="relative flex-1">
+                      <input 
+                        type={showTelegramChatId ? 'text' : 'password'}
+                        value={telegramChatId}
+                        onChange={(e) => setTelegramChatId(e.target.value)}
+                        placeholder="••••••••••"
+                        className="w-full bg-slate-900 border border-slate-700 focus:border-blue-500 rounded-xl pl-9 pr-4 py-2 text-sm text-white outline-none font-mono"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowTelegramChatId(!showTelegramChatId)}
+                        className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-blue-400 transition"
+                        title={showTelegramChatId ? 'إخفاء المعرّف' : 'إظهار المعرّف'}
+                      >
+                        {showTelegramChatId ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
                     <button
                       type="button"
                       onClick={handleSaveTelegram}
@@ -13215,9 +13429,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
                 {/* زر شحن باقة 1,000 رسالة واتساب */}
                 <a
-                  href={`https://wa.me/966577371780?text=${encodeURIComponent(
+                  href={supportWaNumber ? `https://wa.me/${supportWaNumber}?text=${encodeURIComponent(
                     `السلام عليكم، أرغب في شحن باقة 1,000 رسالة واتساب لمتجري (${store.name}) بسعر (${publicIntegrations?.whatsapp_tier_1000_price ?? 150} ر.س). كود المتجر: ${store.id}`
-                  )}`}
+                  )}` : '#'}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="px-4 py-2 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-black text-xs flex items-center gap-2 shadow-lg shadow-emerald-600/20 hover:scale-105 active:scale-95 transition"
@@ -13379,13 +13593,23 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                       <label className="text-xs font-semibold text-slate-300 block">
                         مفتاح وصول النظام الدائم (Permanent System Access Token)
                       </label>
-                      <input
-                        type="password"
-                        value={metaAccessToken}
-                        onChange={(e) => setMetaAccessToken(e.target.value)}
-                        placeholder="EAAG..."
-                        className="w-full bg-slate-900 border border-slate-800 focus:border-blue-500 rounded-xl px-4 py-2.5 text-xs font-mono text-white outline-none"
-                      />
+                      <div className="relative">
+                        <input
+                          type={showMetaAccessToken ? 'text' : 'password'}
+                          value={metaAccessToken}
+                          onChange={(e) => setMetaAccessToken(e.target.value)}
+                          placeholder="••••••••••••"
+                          className="w-full bg-slate-900 border border-slate-800 focus:border-blue-500 rounded-xl pl-10 pr-4 py-2.5 text-xs font-mono text-white outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowMetaAccessToken(!showMetaAccessToken)}
+                          className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-blue-400 transition"
+                          title={showMetaAccessToken ? 'إخفاء التوكن' : 'إظهار التوكن'}
+                        >
+                          {showMetaAccessToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -14035,8 +14259,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
       {/* ➕ Modal: Add / Edit Tier */}
       {isTierModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-          <div className="max-w-md w-full rounded-3xl p-6 sm:p-8 bg-slate-900 border border-slate-800 relative shadow-2xl">
+        <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-md animate-fade-in">
+          <div className="max-w-md w-full max-h-[88dvh] overflow-y-auto rounded-3xl p-5 sm:p-8 bg-slate-900 border border-slate-800 relative shadow-2xl">
             <button
               onClick={() => setIsTierModalOpen(false)}
               className="absolute top-5 left-5 p-2 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition"
@@ -14124,8 +14348,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
       {/* ✏️ Modal: Edit Customer Details */}
       {isEditCustomerOpen && editingCustomer && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-          <div className="max-w-md w-full rounded-3xl p-6 sm:p-8 bg-slate-900 border border-slate-800 relative shadow-2xl">
+        <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-md animate-fade-in">
+          <div className="max-w-md w-full max-h-[88dvh] overflow-y-auto rounded-3xl p-5 sm:p-8 bg-slate-900 border border-slate-800 relative shadow-2xl">
             <button
               onClick={() => setIsEditCustomerOpen(false)}
               className="absolute top-5 left-5 p-2 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition"
@@ -14339,8 +14563,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
       {/* 🔔 Modal: Direct / Broadcast Customer & Wallet Notification */}
       {isCustomerNotificationOpen && (isCustomerBroadcastMode || selectedCustomerForNotification) && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-          <div className="max-w-lg w-full rounded-3xl p-6 sm:p-7 bg-slate-900 border border-slate-800 relative shadow-2xl space-y-5 text-right">
+        <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-md animate-fade-in">
+          <div className="max-w-lg w-full max-h-[88dvh] overflow-y-auto rounded-3xl p-5 sm:p-7 bg-slate-900 border border-slate-800 relative shadow-2xl space-y-5 text-right">
             <button
               onClick={() => {
                 setIsCustomerNotificationOpen(false);
@@ -14570,8 +14794,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
       {/* ⚡ Modal: Adjust Customer Points */}
       {isAdjustPointsOpen && selectedCustomerForAdjust && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-          <div className="max-w-md w-full rounded-3xl p-6 sm:p-8 bg-slate-900 border border-slate-800 relative shadow-2xl">
+        <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-md animate-fade-in">
+          <div className="max-w-md w-full max-h-[88dvh] overflow-y-auto rounded-3xl p-5 sm:p-8 bg-slate-900 border border-slate-800 relative shadow-2xl">
             <button
               onClick={() => setIsAdjustPointsOpen(false)}
               className="absolute top-5 left-5 p-2 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition"
@@ -14769,20 +14993,51 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 </div>
               )}
 
+              {branches.length > 0 && (
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-slate-300 flex items-center space-x-1 rtl:space-x-reverse">
+                    <Building2 className="w-3.5 h-3.5 text-amber-400" />
+                    <span>الفرع المعين له الموظف</span>
+                  </label>
+                  <select
+                    value={newStaffBranchId || branches[0]?.id || ''}
+                    onChange={(e) => setNewStaffBranchId(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 focus:border-amber-500 rounded-xl px-3.5 py-2.5 text-xs text-white font-bold outline-none"
+                  >
+                    {branches.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        🏢 {b.name} {b.is_main ? '(الرئيسي)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div className="space-y-1.5">
                 <label className="text-xs font-medium text-slate-300 flex items-center space-x-1 rtl:space-x-reverse">
                   <KeyRound className="w-3.5 h-3.5 text-slate-400" />
                   <span>رمز الدخول السريع (PIN Code)</span>
                 </label>
-                <input
-                  type="text"
-                  maxLength={6}
-                  value={newStaffPin}
-                  onChange={(e) => setNewStaffPin(e.target.value)}
-                  placeholder="1234"
-                  className="w-full bg-slate-950 border border-slate-800 focus:border-slate-700 rounded-xl px-4 py-2.5 text-sm font-mono text-white placeholder-slate-600 outline-none transition tracking-widest text-center"
-                  required
-                />
+                <div className="relative">
+                  <input
+                    type={showNewStaffPin ? 'text' : 'password'}
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={newStaffPin}
+                    onChange={(e) => setNewStaffPin(e.target.value.replace(/\D/g, ''))}
+                    placeholder="••••"
+                    className="w-full bg-slate-950 border border-slate-800 focus:border-slate-700 rounded-xl pl-10 pr-4 py-2.5 text-sm font-mono text-white placeholder-slate-600 outline-none transition tracking-widest text-center"
+                    required
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewStaffPin(!showNewStaffPin)}
+                    className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-amber-400 transition"
+                    title={showNewStaffPin ? 'إخفاء الرمز' : 'إظهار الرمز'}
+                  >
+                    {showNewStaffPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
 
               {addStaffError && (
@@ -14815,8 +15070,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
       {/* 🔑 Modal: Edit Staff PIN Code (تعديل الرقم السري للموظف) */}
       {isEditStaffPinModalOpen && editingStaffForPin && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-          <div className="max-w-sm w-full rounded-3xl p-6 sm:p-8 bg-slate-900 border border-slate-800 relative shadow-2xl">
+        <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-md animate-fade-in">
+          <div className="max-w-sm w-full max-h-[88dvh] overflow-y-auto rounded-3xl p-5 sm:p-8 bg-slate-900 border border-slate-800 relative shadow-2xl">
             <button
               onClick={() => {
                 setIsEditStaffPinModalOpen(false);
@@ -14850,17 +15105,28 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 <label className="text-xs font-medium text-slate-300 block">
                   الرقم السري الجديد (4 إلى 6 أرقام):
                 </label>
-                <input
-                  type="password"
-                  maxLength={6}
-                  value={editStaffPinValue}
-                  onChange={(e) => setEditStaffPinValue(e.target.value.replace(/\D/g, ''))}
-                  placeholder="1234"
-                  dir="ltr"
-                  className="w-full bg-slate-950 border border-slate-700 focus:border-amber-400 rounded-xl px-4 py-3 text-lg font-mono font-bold text-amber-400 tracking-widest text-center outline-none transition"
-                  required
-                  autoFocus
-                />
+                <div className="relative">
+                  <input
+                    type={showEditStaffPin ? 'text' : 'password'}
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={editStaffPinValue}
+                    onChange={(e) => setEditStaffPinValue(e.target.value.replace(/\D/g, ''))}
+                    placeholder="••••"
+                    dir="ltr"
+                    className="w-full bg-slate-950 border border-slate-700 focus:border-amber-400 rounded-xl pl-10 pr-4 py-3 text-lg font-mono font-bold text-amber-400 tracking-widest text-center outline-none transition"
+                    required
+                    autoFocus
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowEditStaffPin(!showEditStaffPin)}
+                    className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-amber-300 transition"
+                    title={showEditStaffPin ? 'إخفاء الرمز' : 'إظهار الرمز'}
+                  >
+                    {showEditStaffPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
 
               <div className="pt-2 flex items-center space-x-3 rtl:space-x-reverse">
@@ -15227,6 +15493,57 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                     </div>
                   </div>
                 ))}
+              </div>
+
+              {/* Channel Visibility Selector */}
+              <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-300 font-bold">مكان الظهور للعرض والطلب:</span>
+                  <span className="text-[10px] text-slate-400">
+                    {catShowInPos && catShowInWeb
+                      ? 'يظهر في الكاشير وتطبيق الويب'
+                      : catShowInPos
+                      ? 'حصري لشاشة الكاشير فقط'
+                      : catShowInWeb
+                      ? 'حصري لتطبيق الويب فقط'
+                      : 'مخفي من كلا القناتين'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => { setCatShowInPos(true); setCatShowInWeb(true); }}
+                    className={`py-2 px-2.5 rounded-xl font-bold border transition text-center ${
+                      catShowInPos && catShowInWeb
+                        ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/50'
+                        : 'bg-slate-900 text-slate-400 border-slate-800 hover:border-slate-700'
+                    }`}
+                  >
+                    🖥️📱 كلاهما
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setCatShowInPos(true); setCatShowInWeb(false); }}
+                    className={`py-2 px-2.5 rounded-xl font-bold border transition text-center ${
+                      catShowInPos && !catShowInWeb
+                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                        : 'bg-slate-900 text-slate-400 border-slate-800 hover:border-slate-700'
+                    }`}
+                  >
+                    🖥️ الكاشير فقط
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setCatShowInPos(false); setCatShowInWeb(true); }}
+                    className={`py-2 px-2.5 rounded-xl font-bold border transition text-center ${
+                      !catShowInPos && catShowInWeb
+                        ? 'bg-sky-500/20 text-sky-300 border-sky-500/50'
+                        : 'bg-slate-900 text-slate-400 border-slate-800 hover:border-slate-700'
+                    }`}
+                  >
+                    📱 الويب فقط
+                  </button>
+                </div>
               </div>
 
               {/* Status Toggle */}
@@ -15629,6 +15946,57 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 ))}
               </div>
 
+              {/* Channel Visibility Selector */}
+              <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-300 font-bold">مكان الظهور للعرض والحجز:</span>
+                  <span className="text-[10px] text-slate-400">
+                    {catShowInPos && catShowInWeb
+                      ? 'يظهر في الكاشير وتطبيق الويب'
+                      : catShowInPos
+                      ? 'حصري لشاشة الكاشير فقط'
+                      : catShowInWeb
+                      ? 'حصري لتطبيق الويب فقط'
+                      : 'مخفي من كلا القناتين'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => { setCatShowInPos(true); setCatShowInWeb(true); }}
+                    className={`py-2 px-2.5 rounded-xl font-bold border transition text-center ${
+                      catShowInPos && catShowInWeb
+                        ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/50'
+                        : 'bg-slate-900 text-slate-400 border-slate-800 hover:border-slate-700'
+                    }`}
+                  >
+                    🖥️📱 كلاهما
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setCatShowInPos(true); setCatShowInWeb(false); }}
+                    className={`py-2 px-2.5 rounded-xl font-bold border transition text-center ${
+                      catShowInPos && !catShowInWeb
+                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                        : 'bg-slate-900 text-slate-400 border-slate-800 hover:border-slate-700'
+                    }`}
+                  >
+                    🖥️ الكاشير فقط
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setCatShowInPos(false); setCatShowInWeb(true); }}
+                    className={`py-2 px-2.5 rounded-xl font-bold border transition text-center ${
+                      !catShowInPos && catShowInWeb
+                        ? 'bg-sky-500/20 text-sky-300 border-sky-500/50'
+                        : 'bg-slate-900 text-slate-400 border-slate-800 hover:border-slate-700'
+                    }`}
+                  >
+                    📱 الويب فقط
+                  </button>
+                </div>
+              </div>
+
               {/* Status Toggle */}
               <div className="flex items-center justify-between p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs">
                 <span className="text-slate-300 font-medium">حالة التوفر للحجز والمواعيد:</span>
@@ -15949,8 +16317,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
       {/* 🏷️ Modal: Add / Edit Global Category */}
       {isCategoryModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-fade-in">
-          <div className="max-w-sm w-full rounded-3xl p-6 sm:p-8 bg-slate-900 border border-slate-800 relative shadow-2xl">
+        <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-md animate-fade-in">
+          <div className="max-w-sm w-full max-h-[88dvh] overflow-y-auto rounded-3xl p-5 sm:p-8 bg-slate-900 border border-slate-800 relative shadow-2xl">
             <button
               type="button"
               onClick={() => setIsCategoryModalOpen(false)}
@@ -16444,8 +16812,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
       {/* 💳 Modal: Cashier Capacity Paywall (200 SAR One-time) */}
       {isCashierPaywallOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-          <div className="max-w-md w-full rounded-3xl p-6 sm:p-8 bg-slate-900 border border-amber-500/30 relative shadow-2xl overflow-hidden">
+        <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-md animate-fade-in">
+          <div className="max-w-md w-full max-h-[88dvh] overflow-y-auto rounded-3xl p-5 sm:p-8 bg-slate-900 border border-amber-500/30 relative shadow-2xl">
             <div className="absolute top-0 right-0 w-48 h-48 bg-amber-500/10 rounded-full blur-3xl pointer-events-none -mr-16 -mt-16"></div>
 
             <button
@@ -16529,8 +16897,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
       {/* ⚠️ Modal: Security Warning on Granting Manual Phone Input */}
       {securityWarningStaff && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-fade-in">
-          <div className="max-w-md w-full rounded-3xl p-6 sm:p-8 bg-slate-900 border border-rose-500/40 relative shadow-2xl overflow-hidden">
+        <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-md animate-fade-in">
+          <div className="max-w-md w-full max-h-[88dvh] overflow-y-auto rounded-3xl p-5 sm:p-8 bg-slate-900 border border-rose-500/40 relative shadow-2xl">
             <div className="absolute top-0 right-0 w-48 h-48 bg-rose-500/10 rounded-full blur-3xl pointer-events-none -mr-16 -mt-16"></div>
 
             <div className="relative z-10 space-y-5">
@@ -16583,8 +16951,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
       {/* ⚠️ Modal: WhatsApp Quota Exhausted */}
       {isQuotaExhaustedModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
-          <div className="max-w-md w-full rounded-3xl p-6 sm:p-8 bg-slate-900 border border-amber-500/30 relative shadow-2xl">
+        <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-black/80 backdrop-blur-md animate-fade-in">
+          <div className="max-w-md w-full max-h-[88dvh] overflow-y-auto rounded-3xl p-5 sm:p-8 bg-slate-900 border border-amber-500/30 relative shadow-2xl">
             <button
               onClick={() => setIsQuotaExhaustedModalOpen(false)}
               className="absolute top-5 left-5 p-2 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition"
@@ -16632,8 +17000,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
       {/* ⚡ Modal: Upgrade Proration Breakdown (سعر الباقة - الرصيد المتبقي = الصافي المطلوب) */}
       {upgradeBreakdownModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-fade-in" dir="rtl">
-          <div className="max-w-md w-full rounded-3xl p-6 sm:p-7 bg-slate-900 border border-amber-500/40 relative shadow-2xl overflow-hidden space-y-6">
+        <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-md animate-fade-in" dir="rtl">
+          <div className="max-w-md w-full max-h-[88dvh] overflow-y-auto rounded-3xl p-5 sm:p-7 bg-slate-900 border border-amber-500/40 relative shadow-2xl space-y-6">
             <div className="absolute top-0 right-0 w-48 h-48 bg-amber-500/10 rounded-full blur-3xl pointer-events-none -mr-16 -mt-16"></div>
 
             <div className="flex items-center justify-between pb-3 border-b border-slate-800 relative z-10">
@@ -16769,8 +17137,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
       {/* 🎉 Modal: Payment & Subscription Success Invoice Receipt */}
       {paymentSuccessModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-fade-in">
-          <div className="max-w-md w-full rounded-3xl p-6 sm:p-8 bg-slate-900 border border-emerald-500/40 relative shadow-2xl overflow-hidden">
+        <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-md animate-fade-in">
+          <div className="max-w-md w-full max-h-[88dvh] overflow-y-auto rounded-3xl p-5 sm:p-8 bg-slate-900 border border-emerald-500/40 relative shadow-2xl">
             <div className="absolute top-0 right-0 w-48 h-48 bg-emerald-500/10 rounded-full blur-3xl pointer-events-none -mr-16 -mt-16"></div>
 
             <button

@@ -33,22 +33,23 @@ export const Navbar: React.FC<NavbarProps> = ({
   const [isStoreMenuOpen, setIsStoreMenuOpen] = useState(false);
 
   useEffect(() => {
-    loadStores();
+    if (activeTab !== 'super-admin' && !isStoreMenuOpen) return;
+    loadStores(false);
 
     const unsubscribe = LoyaltyEvents.listen((event) => {
       if (event.type === 'STORE_UPDATED') {
-        loadStores();
+        loadStores(true);
       }
     });
 
     return () => {
       unsubscribe();
     };
-  }, [store.id, store.primary_color, store.secondary_color, store.name]);
+  }, [activeTab, isStoreMenuOpen]);
 
-  const loadStores = async () => {
+  const loadStores = async (forceFresh: boolean = false) => {
     try {
-      const list = await LoyaltyService.getAllStores();
+      const list = await LoyaltyService.getAllStores(forceFresh);
       setAllStores(list);
     } catch (e) {
       console.error(e);

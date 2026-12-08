@@ -246,13 +246,14 @@ export const KitchenDisplaySystem: React.FC<KitchenDisplaySystemProps> = ({
       if (!supabase || !isUUID(targetStoreId)) return;
 
       channel = supabase
-        .channel(`kds_orders_channel_${targetStoreId}_${Date.now()}`)
+        .channel(`kds_orders_channel_${targetStoreId}`)
         .on(
           'postgres_changes',
           {
             event: '*',
             schema: 'public',
             table: 'store_orders',
+            filter: `store_id=eq.${targetStoreId}`,
           },
           (payload: any) => {
             const row = payload.new || payload.old;
@@ -303,6 +304,7 @@ export const KitchenDisplaySystem: React.FC<KitchenDisplaySystemProps> = ({
             event: '*',
             schema: 'public',
             table: 'service_bookings',
+            filter: `store_id=eq.${targetStoreId}`,
           },
           (payload: any) => {
             const row = payload.new || payload.old;

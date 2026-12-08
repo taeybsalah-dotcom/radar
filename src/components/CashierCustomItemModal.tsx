@@ -16,6 +16,7 @@ interface CashierCustomItemModalProps {
   isOpen: boolean;
   onClose: () => void;
   onAddCustomItem: (item: CatalogItem, quantity: number, notes?: string) => void;
+  vatEnabled?: boolean;
 }
 
 const COMMON_CUSTOM_PRESETS = [
@@ -30,6 +31,7 @@ export const CashierCustomItemModal: React.FC<CashierCustomItemModalProps> = ({
   isOpen,
   onClose,
   onAddCustomItem,
+  vatEnabled = false,
 }) => {
   const [name, setName] = useState('');
   const [price, setPrice] = useState<number | ''>('');
@@ -136,7 +138,7 @@ export const CashierCustomItemModal: React.FC<CashierCustomItemModalProps> = ({
             
             {/* Price */}
             <div className="space-y-1">
-              <label className="text-xs font-bold text-slate-300 block">السعر (شامل الضريبة ﷼):</label>
+              <label className="text-xs font-bold text-slate-300 block">{vatEnabled ? 'السعر (شامل الضريبة ﷼):' : 'السعر ﷼:'}</label>
               <div className="relative">
                 <input
                   type="number"

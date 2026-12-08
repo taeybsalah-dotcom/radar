@@ -447,7 +447,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
       ])
         .then(([items, specs, bks]) => {
           if (Array.isArray(items)) {
-            setCatalogItems(items.filter((it) => it.is_available !== false));
+            setCatalogItems(items.filter((it) => it.is_available !== false && it.show_in_pos !== false));
           }
           if (Array.isArray(specs)) {
             setSpecialists(specs.filter((s) => s.is_active !== false));
@@ -685,16 +685,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
     return cartItems.reduce((sum, it) => sum + it.total_price, 0);
   }, [cartItems]);
 
-  // In Saudi retail, menu prices are typically tax-inclusive.
-  // Tax = Total - (Total / 1.15)
-  const cartVatAmount = useMemo(() => {
-    if (cartSubtotal <= 0) return 0;
-    return Math.round((cartSubtotal - cartSubtotal / 1.15) * 100) / 100;
-  }, [cartSubtotal]);
-
-  const cartNetBeforeVat = useMemo(() => {
-    return Math.round((cartSubtotal - cartVatAmount) * 100) / 100;
-  }, [cartSubtotal, cartVatAmount]);
+  const isVatEnabled = store.vat_enabled === true;
 
   // Customer Loyalty Tier Discount
   const customerTier = useMemo(() => {
@@ -728,6 +719,12 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
   }, [appliedDiscount, cartSubtotal, customerDiscountPct]);
 
   const cartGrandTotal = Math.max(0, Math.round((cartSubtotal - cartDiscountAmount) * 100) / 100);
+
+  // Prices are tax-inclusive. VAT applies only when the store is VAT-registered; computed after discount (matches server).
+  const cartVatAmount = isVatEnabled && cartGrandTotal > 0
+    ? Math.round((cartGrandTotal - cartGrandTotal / 1.15) * 100) / 100
+    : 0;
+  const cartNetBeforeVat = Math.round((cartGrandTotal - cartVatAmount) * 100) / 100;
 
   // Cash Change Calculation
   const changeDue = useMemo(() => {
@@ -850,6 +847,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
         status: 'pending',
         cashier_id: activeStaff.id,
         cashier_name: activeStaff.name,
+        shift_id: activeShift?.id || null,
         created_at: nowIso,
       };
 
@@ -1004,9 +1002,12 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
       if (serverAwardedPoints && customer && customer.phone) {
         // 🔒 النقاط مُنحت ذرياً داخل السيرفر عند إنشاء الطلب المدفوع
         pointsEarned = Number(savedOrder?.loyalty_points_earned) || 0;
+        const nextBalance = savedOrder?.customer_new_balance ?? (Number(customer.wallet_balance || 0) + pointsEarned);
+        const nextXP = savedOrder?.customer_new_xp ?? (Number(customer.lifetime_xp || 0) + pointsEarned);
+        setCustomer({ ...customer, wallet_balance: nextBalance, lifetime_xp: nextXP });
         if (pointsEarned > 0) {
-          LoyaltyEvents.emit({ type: 'POINTS_ADDED', storeId: store.id, phone: customer.phone, points: pointsEarned });
-          LoyaltyEvents.emit({ type: 'CUSTOMER_UPDATED', storeId: store.id, phone: customer.phone });
+          LoyaltyEvents.emit({ type: 'POINTS_ADDED', storeId: store.id, phone: customer.phone, points: pointsEarned, newBalance: nextBalance, newLifetimeXP: nextXP });
+          LoyaltyEvents.emit({ type: 'CUSTOMER_UPDATED', storeId: store.id, phone: customer.phone, newBalance: nextBalance, newLifetimeXP: nextXP });
           LoyaltyEvents.emit({ type: 'WALLET_UPDATED', storeId: store.id });
         }
       } else if (!isOfflineOrder && customer && customer.phone && !isAlreadyAwarded && !isTransferredAppOrder && !isTransferredBooking) {
@@ -1110,8 +1111,15 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
       });
 
       // 4. Prepare completed order for printable receipt
+      const finalReceiptTotal = savedOrder?.total_amount ?? cartGrandTotal;
+      const finalReceiptTax = savedOrder?.tax_amount ?? cartVatAmount;
+      const finalReceiptDiscount = savedOrder?.discount_amount ?? cartDiscountAmount;
       const completeInfo = {
         ...orderPayload,
+        total_amount: finalReceiptTotal,
+        total_price: finalReceiptTotal,
+        tax_amount: finalReceiptTax,
+        discount_amount: finalReceiptDiscount,
         id: savedOrder?.id || orderNumber,
         order_number: savedOrder?.order_number || transferredMetadata?.appOrderNumber || orderNumber,
         pointsEarned: isAlreadyAwarded ? Number(transferredOrder?.loyalty_points_earned || 0) : pointsEarned,
@@ -1171,11 +1179,10 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
 
   // Generate ZATCA TLV Base64 for the receipt
   const zatcaQrValue = useMemo(() => {
-    if (!completedOrder) return '';
-    const vatNum = store.tax_number || (store as any).vat_number || '300000000000003';
+    if (!completedOrder || store.vat_enabled !== true || !store.tax_number) return '';
     return generateZatcaTLVQR(
       store.name,
-      vatNum,
+      store.tax_number,
       completedOrder.created_at || new Date().toISOString(),
       String(completedOrder.total_amount || '0.00'),
       String(completedOrder.tax_amount || '0.00')
@@ -1510,7 +1517,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
                   ? 'bg-slate-950 hover:bg-slate-800 text-rose-300 border-slate-800 hover:border-rose-800/40'
                   : 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200'
               }`}
-              title="استرجاع فاتورة وإصدار إشعار دائن ضريبي معتمد"
+              title={isVatEnabled ? 'استرجاع فاتورة وإصدار إشعار دائن ضريبي معتمد' : 'استرجاع فاتورة وإصدار إشعار دائن'}
             >
               <RotateCcw className="w-3.5 h-3.5 text-rose-500" />
               <span>المرتجع (إشعار دائن) 🔄</span>
@@ -1929,15 +1936,19 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
 
             {/* Financial Summary */}
             <div className={`pt-2.5 border-t space-y-1.5 text-xs ${isDarkTheme ? 'border-slate-800 text-slate-400' : 'border-slate-200 text-slate-600'}`}>
-              <div className="flex justify-between">
-                <span>المجموع بدون الضريبة:</span>
-                <span className="font-mono">{cartNetBeforeVat.toFixed(2)} ﷼</span>
-              </div>
+              {isVatEnabled && (
+                <>
+                  <div className="flex justify-between">
+                    <span>المجموع بدون الضريبة:</span>
+                    <span className="font-mono">{cartNetBeforeVat.toFixed(2)} ﷼</span>
+                  </div>
 
-              <div className="flex justify-between">
-                <span>ضريبة القيمة المضافة (15%):</span>
-                <span className="font-mono">{cartVatAmount.toFixed(2)} ﷼</span>
-              </div>
+                  <div className="flex justify-between">
+                    <span>ضريبة القيمة المضافة (15%):</span>
+                    <span className="font-mono">{cartVatAmount.toFixed(2)} ﷼</span>
+                  </div>
+                </>
+              )}
 
               {cartDiscountAmount > 0 && (
                 <div className="flex justify-between text-emerald-600 dark:text-emerald-400 font-bold">
@@ -2608,8 +2619,8 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
                   {isSubmittingCheckout
                     ? 'جاري الاعتماد...'
                     : transferredMetadata?.isAppPrepaid
-                    ? 'اعتماد واستخراج الفاتورة الضريبية 🖨️'
-                    : 'اعتماد وسداد الفاتورة 🖨️'}
+                    ? (isVatEnabled ? 'اعتماد واستخراج الفاتورة الضريبية 🖨️' : 'اعتماد واستخراج فاتورة المبيعات 🖨️')
+                    : (isVatEnabled ? 'اعتماد وسداد الفاتورة 🖨️' : 'اعتماد وإصدار فاتورة المبيعات 🖨️')}
                 </span>
               </button>
             </div>
@@ -2651,10 +2662,14 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
               <div className="text-center space-y-0.5 pb-2 border-b border-dashed border-slate-400">
                 <h4 className="text-sm font-black text-black">{store.name}</h4>
                 <p className="text-[10px] text-slate-700">{completedOrder.branch_name || 'الفرع الرئيسي'}</p>
-                <p className="text-[10px] font-mono text-slate-700">
-                  الرقم الضريبي: {store.tax_number || (store as any).vat_number || '300000000000003'}
+                {isVatEnabled && store.tax_number && (
+                  <p className="text-[10px] font-mono text-slate-700">
+                    الرقم الضريبي: {store.tax_number}
+                  </p>
+                )}
+                <p className="text-[10px] text-slate-500 font-mono">
+                  {isVatEnabled ? 'فاتورة ضريبية مبسطة (Simplified Tax Invoice)' : 'فاتورة مبيعات'}
                 </p>
-                <p className="text-[10px] text-slate-500 font-mono">فاتورة ضريبية مبسطة (Simplified Tax Invoice)</p>
               </div>
 
               {/* Order Metadata */}
@@ -2700,7 +2715,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
               {/* Financial Totals */}
               <div className="space-y-0.5 text-[11px] font-bold">
                 <div className="flex justify-between">
-                  <span>المجموع الفرعي (شامل الضريبة):</span>
+                  <span>{isVatEnabled ? 'المجموع الفرعي (شامل الضريبة):' : 'المجموع الفرعي:'}</span>
                   <span className="font-mono">{Number(completedOrder.subtotal).toFixed(2)} ﷼</span>
                 </div>
                 {Number(completedOrder.discount_amount) > 0 && (
@@ -2709,10 +2724,12 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
                     <span className="font-mono">-{Number(completedOrder.discount_amount).toFixed(2)} ﷼</span>
                   </div>
                 )}
-                <div className="flex justify-between">
-                  <span>ضريبة القيمة المضافة (15%):</span>
-                  <span className="font-mono">{Number(completedOrder.tax_amount).toFixed(2)} ﷼</span>
-                </div>
+                {isVatEnabled && (
+                  <div className="flex justify-between">
+                    <span>ضريبة القيمة المضافة (15%):</span>
+                    <span className="font-mono">{Number(completedOrder.tax_amount).toFixed(2)} ﷼</span>
+                  </div>
+                )}
                 <div className="flex justify-between text-sm font-black border-t border-slate-400 pt-1">
                   <span>الإجمالي المدفوع:</span>
                   <span className="font-mono">{Number(completedOrder.total_amount).toFixed(2)} ﷼</span>
@@ -2741,12 +2758,17 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
               </div>
 
               {/* ZATCA Official QR Code */}
-              <div className="pt-2 text-center flex flex-col items-center">
-                <div className="p-1.5 bg-white border border-slate-300 rounded-lg">
-                  <QRCodeSVG value={zatcaQrValue} size={90} level="M" />
+              {isVatEnabled && zatcaQrValue && (
+                <div className="pt-2 text-center flex flex-col items-center">
+                  <div className="p-1.5 bg-white border border-slate-300 rounded-lg">
+                    <QRCodeSVG value={zatcaQrValue} size={90} level="M" />
+                  </div>
+                  <p className="text-[9px] text-slate-500 font-mono mt-1">متوافق مع هيئة الزكاة والضريبة والجمارك (ZATCA)</p>
                 </div>
-                <p className="text-[9px] text-slate-500 font-mono mt-1">متوافق مع هيئة الزكاة والضريبة والجمارك (ZATCA)</p>
-              </div>
+              )}
+              {isVatEnabled && !store.tax_number && (
+                <p className="text-[10px] text-red-600 font-bold text-center">تنبيه: الرقم الضريبي غير مسجل، يرجى إدخاله من إعدادات المنشأة.</p>
+              )}
             </div>
 
             {/* 📲 Optional WhatsApp Digital Receipt (للتاجر والعميل) */}
@@ -3247,6 +3269,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
           isOpen={isCustomItemModalOpen}
           onClose={() => setIsCustomItemModalOpen(false)}
           onAddCustomItem={handleAddCustomItem}
+          vatEnabled={isVatEnabled}
         />
       )}
 

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Store, Customer, Tier, Privilege, DynamicQRToken, StoreStaff, CustomerCoupon, StoreBranch, getStoreActiveModules, StoreDriver, DriverWorkStatus, StoreWalletPassConfig } from '../types';
+import { Store, Customer, Tier, Privilege, DynamicQRToken, StoreStaff, CustomerCoupon, StoreBranch, POSShift, getStoreActiveModules, StoreDriver, DriverWorkStatus, StoreWalletPassConfig } from '../types';
 import { LoyaltyService, normalizePhone, getSupabaseClient, cleanBranchUUID, getTenantStoreCodePrefix } from '../lib/supabase';
 import { getActiveTenantConfig } from '../config/tenant';
 import { QRScannerModal } from './QRScannerModal';
@@ -321,6 +321,9 @@ export const CashierPOS: React.FC<CashierPOSProps> = ({ store, scannerOnlyMode }
 
   // 🌐 Offline Sync Modal State
   const [isOfflineModalOpen, setIsOfflineModalOpen] = useState(false);
+
+  // 🕒 Active Shift State (opened automatically once cashier enters POS)
+  const [activeShift, setActiveShift] = useState<POSShift | null>(null);
 
   // ✏️ Unified Manual Input State (Phone or Coupon Code)
   const [manualInput, setManualInput] = useState('');
@@ -1463,6 +1466,25 @@ ${portalUrl}`;
       unsubscribe();
     };
   }, [store?.id, effectiveStoreId]);
+
+  // 🕒 Ensure an active POS shift is opened automatically when cashier is authenticated
+  useEffect(() => {
+    const staffForShift = activeStaff || authenticatedCashier;
+    if (!store?.id || !staffForShift || !activeModules.pos) return;
+    let cancelled = false;
+    LoyaltyService.getOrCreateActiveShift(store, staffForShift, activeBranchObj || null)
+      .then((shift) => {
+        if (!cancelled && shift) {
+          setActiveShift(shift);
+        }
+      })
+      .catch((err) => {
+        console.warn('Auto open/fetch shift skipped:', err?.message || err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [store?.id, activeStaff?.id, authenticatedCashier?.id, activeBranchObj?.id, activeModules.pos]);
 
   const loadStoreMetadata = async () => {
     if (!store?.id) return;
@@ -2737,6 +2759,7 @@ ${portalUrl}`;
           store={store}
           activeStaff={(activeStaff || authenticatedCashier)!}
           activeBranch={activeBranchObj || null}
+          activeShift={activeShift}
           customer={customer}
           tiers={tiers}
           setCustomer={setCustomer}
@@ -5464,7 +5487,8 @@ ${portalUrl}`;
           isOpen={isShiftCloseModalOpen}
           onClose={() => setIsShiftCloseModalOpen(false)}
           onShiftClosed={() => {
-            // Refresh shift data and orders
+            setActiveShift(null);
+            // Refresh orders and re-open shift on demand
             if (effectiveStoreId || store?.id) {
               LoyaltyService.getLiveStoreOrders(effectiveStoreId || store.id).then(setLiveOrders).catch(() => {});
             }
@@ -5478,7 +5502,7 @@ ${portalUrl}`;
           store={store}
           activeStaff={(activeStaff || authenticatedCashier)!}
           activeBranch={activeBranchObj || null}
-          activeShift={null}
+          activeShift={activeShift}
           isOpen={isRefundModalOpen}
           onClose={() => setIsRefundModalOpen(false)}
           onRefundCompleted={() => {
@@ -5509,7 +5533,7 @@ ${portalUrl}`;
           store={store}
           activeStaff={(activeStaff || authenticatedCashier)!}
           activeBranch={activeBranchObj || null}
-          activeShift={null}
+          activeShift={activeShift}
           initialType={cashMovementInitialType}
           isOpen={isCashMovementModalOpen}
           onClose={() => setIsCashMovementModalOpen(false)}

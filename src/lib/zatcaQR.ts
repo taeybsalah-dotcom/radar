@@ -11,6 +11,9 @@ export function generateZatcaTLVQR(
   invoiceTotalWithVat: string,
   vatTotal: string
 ): string {
+  if (!String(vatRegistrationNumber || '').trim()) {
+    throw new Error('الرقم الضريبي للمنشأة غير مسجل، لا يمكن إصدار رمز ZATCA. يرجى إدخاله من إعدادات المنشأة.');
+  }
   try {
     const encodeTag = (tagNumber: number, valueStr: string): Uint8Array => {
       const utf8Bytes = new TextEncoder().encode(valueStr);
@@ -22,7 +25,7 @@ export function generateZatcaTLVQR(
     };
 
     const cleanSeller = (sellerName || getActiveTenantConfig().brandName).trim();
-    const cleanVatNum = (vatRegistrationNumber || '300000000000003').trim();
+    const cleanVatNum = vatRegistrationNumber.trim();
     const cleanTime = (timestampIso || new Date().toISOString()).trim();
     const cleanTotal = Number(invoiceTotalWithVat || 0).toFixed(2);
     const cleanVat = Number(vatTotal || 0).toFixed(2);

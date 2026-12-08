@@ -259,7 +259,7 @@ export const CashierShiftCloseModal: React.FC<CashierShiftCloseModalProps> = ({
                       <strong className="text-sm sm:text-base font-black text-emerald-400 font-mono">
                         {ordersSummary.total_sales.toFixed(2)}
                       </strong>
-                      <span className="text-[9px] text-slate-400 block">شامل الضريبة ﷼</span>
+                      <span className="text-[9px] text-slate-400 block">{store.vat_enabled === true ? 'شامل الضريبة ﷼' : '﷼'}</span>
                     </div>
 
                     {/* Cash Sales */}
@@ -308,10 +308,12 @@ export const CashierShiftCloseModal: React.FC<CashierShiftCloseModalProps> = ({
                     </div>
                   )}
 
-                  <div className="p-2 rounded-xl bg-slate-950/60 border border-slate-800/80 flex justify-between text-[11px] text-slate-400">
-                    <span>ضريبة القيمة المضافة المحصلة (15%):</span>
-                    <strong className="text-slate-300 font-mono">{ordersSummary.tax_amount.toFixed(2)} ﷼</strong>
-                  </div>
+                  {store.vat_enabled === true && (
+                    <div className="p-2 rounded-xl bg-slate-950/60 border border-slate-800/80 flex justify-between text-[11px] text-slate-400">
+                      <span>ضريبة القيمة المضافة المحصلة (15%):</span>
+                      <strong className="text-slate-300 font-mono">{ordersSummary.tax_amount.toFixed(2)} ﷼</strong>
+                    </div>
+                  )}
                 </div>
 
                 {/* 💵 Cash Drawer Reconciliation Section */}
@@ -502,7 +504,7 @@ export const CashierShiftCloseModal: React.FC<CashierShiftCloseModalProps> = ({
                     تقرير تقفيل الصندوق والوردية (Z-REPORT)
                   </p>
                 </div>
-                {store.tax_number && (
+                {store.vat_enabled === true && store.tax_number && (
                   <p className="text-[10px] text-slate-600">الرقم الضريبي: {store.tax_number}</p>
                 )}
               </div>
@@ -530,7 +532,7 @@ export const CashierShiftCloseModal: React.FC<CashierShiftCloseModalProps> = ({
               {/* Financial Breakdown Table */}
               <div className="text-[11px] space-y-1 pb-2 border-b border-dashed border-slate-400">
                 <div className="flex justify-between">
-                  <span>إجمالي المبيعات (شامل الضريبة):</span>
+                  <span>{store.vat_enabled === true ? 'إجمالي المبيعات (شامل الضريبة):' : 'إجمالي المبيعات:'}</span>
                   <strong className="text-black font-bold">{Number(closedShift.total_sales).toFixed(2)} ﷼</strong>
                 </div>
                 {closedShift.total_refunds && Number(closedShift.total_refunds) > 0 && (
@@ -545,10 +547,12 @@ export const CashierShiftCloseModal: React.FC<CashierShiftCloseModalProps> = ({
                     </div>
                   </>
                 )}
-                <div className="flex justify-between text-slate-600">
-                  <span>ضريبة القيمة المضافة (15%):</span>
-                  <span>{Number(closedShift.tax_amount).toFixed(2)} ﷼</span>
-                </div>
+                {store.vat_enabled === true && (
+                  <div className="flex justify-between text-slate-600">
+                    <span>ضريبة القيمة المضافة (15%):</span>
+                    <span>{Number(closedShift.tax_amount).toFixed(2)} ﷼</span>
+                  </div>
+                )}
                 {closedShift.discount_amount > 0 && (
                   <div className="flex justify-between text-slate-600">
                     <span>إجمالي الخصومات:</span>

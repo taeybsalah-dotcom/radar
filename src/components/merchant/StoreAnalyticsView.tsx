@@ -3,7 +3,7 @@
 // Server-Authoritative UI with Period Filtering, Clear Empty States & Zero Bundle Bloat
 // ==============================================================================
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useMemo } from 'react';
 import {
   BarChart3,
   Users,
@@ -70,21 +70,89 @@ export const StoreAnalyticsView: React.FC<StoreAnalyticsViewProps> = ({
     { key: 'all', label: 'كافة الفترات' },
   ];
 
-  // Fetch server-authoritative analytics data
-  // Load analytics state directly from live store data
-  useEffect(() => {
-    setLoading(false);
-  }, [selectedPeriod, store.id]);
+  // Compute real period window bounds for client-side filtering
+  const periodRange = useMemo(() => {
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const endOfNow = now.getTime();
+    if (selectedPeriod === 'today') {
+      return { start: startOfToday, end: endOfNow };
+    }
+    if (selectedPeriod === '7d') {
+      return { start: startOfToday - 6 * 86400000, end: endOfNow };
+    }
+    if (selectedPeriod === '30d') {
+      return { start: startOfToday - 29 * 86400000, end: endOfNow };
+    }
+    if (selectedPeriod === 'current_month') {
+      return { start: new Date(now.getFullYear(), now.getMonth(), 1).getTime(), end: endOfNow };
+    }
+    if (selectedPeriod === 'previous_month') {
+      const prevStart = new Date(now.getFullYear(), now.getMonth() - 1, 1).getTime();
+      const prevEnd = new Date(now.getFullYear(), now.getMonth(), 1).getTime() - 1;
+      return { start: prevStart, end: prevEnd };
+    }
+    return null;
+  }, [selectedPeriod]);
 
-  // Fallback client metrics if server response is pending
-  const totalCount = overview?.total_customers ?? customers.length;
+  const periodLogs = useMemo(() => {
+    if (!periodRange) return auditLogs;
+    return auditLogs.filter((l) => {
+      const ts = new Date(l.created_at).getTime();
+      return !isNaN(ts) && ts >= periodRange.start && ts <= periodRange.end;
+    });
+  }, [auditLogs, periodRange]);
+
+  const periodCustomers = useMemo(() => {
+    if (!periodRange) return customers;
+    const activeIds = new Set(periodLogs.map((l) => l.customer_id).filter(Boolean));
+    const activePhones = new Set(periodLogs.map((l) => l.customer_phone).filter(Boolean));
+    return customers.filter((c) => {
+      const visitTs = c.last_visit_date ? new Date(c.last_visit_date).getTime() : NaN;
+      const createdTs = c.created_at ? new Date(c.created_at).getTime() : NaN;
+      const inRange =
+        (!isNaN(visitTs) && visitTs >= periodRange.start && visitTs <= periodRange.end) ||
+        (!isNaN(createdTs) && createdTs >= periodRange.start && createdTs <= periodRange.end);
+      return inRange || activeIds.has(c.id) || (c.phone && activePhones.has(c.phone));
+    });
+  }, [customers, periodLogs, periodRange]);
+
+  const positiveTxCountByCustomer = useMemo(() => {
+    const counts = new Map<string, number>();
+    auditLogs.forEach((l) => {
+      if ((Number(l.points_changed) || 0) > 0) {
+        if (l.customer_id) counts.set(l.customer_id, (counts.get(l.customer_id) || 0) + 1);
+        if (l.customer_phone) counts.set(l.customer_phone, (counts.get(l.customer_phone) || 0) + 1);
+      }
+    });
+    return counts;
+  }, [auditLogs]);
+
+  const totalCount =
+    selectedPeriod === 'all' && overview?.total_customers !== undefined
+      ? overview.total_customers
+      : periodCustomers.length;
   const returningCount =
-    overview?.returning_customers ??
-    customers.filter((c) => (c.visits_count || 1) > 1 || (c.lifetime_xp || 0) >= 100).length;
-  const newCount = overview?.new_customers ?? Math.max(0, totalCount - returningCount);
+    selectedPeriod === 'all' && overview?.returning_customers !== undefined
+      ? overview.returning_customers
+      : periodCustomers.filter((c) => {
+          const txCount = Math.max(
+            Number(c.visits_count) || 1,
+            positiveTxCountByCustomer.get(c.id) || 0,
+            c.phone ? positiveTxCountByCustomer.get(c.phone) || 0 : 0
+          );
+          return txCount > 1;
+        }).length;
+  const newCount =
+    selectedPeriod === 'all' && overview?.new_customers !== undefined
+      ? overview.new_customers
+      : Math.max(0, totalCount - returningCount);
   const repeatRate =
-    overview?.repeat_rate_percentage ??
-    (totalCount > 0 ? Math.round((returningCount / totalCount) * 1000) / 10 : 0);
+    selectedPeriod === 'all' && overview?.repeat_rate_percentage !== undefined
+      ? overview.repeat_rate_percentage
+      : totalCount > 0
+      ? Math.round((returningCount / totalCount) * 1000) / 10
+      : 0;
   const atRiskCount =
     overview?.at_risk_customers ??
     customers.filter((c) => {
@@ -93,6 +161,10 @@ export const StoreAnalyticsView: React.FC<StoreAnalyticsViewProps> = ({
         : 0;
       return days >= 15 && days <= 45;
     }).length;
+  const posEventsCount =
+    selectedPeriod === 'all' && operationsInfo?.pos_activity?.total_events !== undefined
+      ? operationsInfo.pos_activity.total_events
+      : periodLogs.length;
 
   return (
     <div className="space-y-6 animate-fade-in">
@@ -303,7 +375,7 @@ export const StoreAnalyticsView: React.FC<StoreAnalyticsViewProps> = ({
             <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800">
               <span className="text-[11px] text-slate-400 block">إجمالي عمليات الكاشير (POS):</span>
               <span className="text-xl font-bold text-white font-mono mt-1 block">
-                {operationsInfo?.pos_activity?.total_events ?? auditLogs.length}
+                {posEventsCount}
               </span>
               <span className="text-[10px] text-emerald-400 mt-1 block">حركة مسجلة ومؤكدة</span>
             </div>

@@ -8,6 +8,7 @@ import {
 } from '../../types';
 import { DriverService } from '../../lib/driverService';
 import { LoyaltyEvents } from '../../lib/events';
+import { LoyaltyService } from '../../lib/supabase';
 import {
   Plus,
   Edit3,
@@ -24,6 +25,8 @@ import {
   KeyRound,
   DollarSign,
   AlertCircle,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { playBeepSound } from '../../lib/sound';
 
@@ -50,9 +53,37 @@ export const DriversManagementView: React.FC<DriversManagementViewProps> = ({
   const [formBranchId, setFormBranchId] = useState(branches[0]?.id || 'b1');
   const [formVehicleType, setFormVehicleType] = useState<DriverVehicleType>('motorcycle');
   const [formPlateNumber, setFormPlateNumber] = useState('');
-  const [formPinCode, setFormPinCode] = useState('1234');
+  const [formPinCode, setFormPinCode] = useState('');
+  const [showFormPin, setShowFormPin] = useState(false);
+  const [isSavingDriver, setIsSavingDriver] = useState(false);
+  const [revealedDriverPins, setRevealedDriverPins] = useState<Record<string, string>>({});
+  const [revealingDriverId, setRevealingDriverId] = useState<string | null>(null);
   const [formCommission, setFormCommission] = useState<number | ''>(10);
   const [formNotes, setFormNotes] = useState('');
+
+  const handleToggleRevealDriverPin = async (driver: StoreDriver) => {
+    if (revealedDriverPins[driver.id]) {
+      setRevealedDriverPins((prev) => {
+        const next = { ...prev };
+        delete next[driver.id];
+        return next;
+      });
+      return;
+    }
+    setRevealingDriverId(driver.id);
+    try {
+      const res = await LoyaltyService.revealStoreSecret(store.id, 'driver_pin', driver.id);
+      if (res.success && res.secret) {
+        setRevealedDriverPins((prev) => ({ ...prev, [driver.id]: res.secret! }));
+      } else {
+        alert(res.message || 'الرمز مشفر مسبقاً؛ اضغط زر التعديل لتعيين رمز جديد');
+      }
+    } catch (err: any) {
+      alert(err?.message || 'تعذر إظهار رمز السائق');
+    } finally {
+      setRevealingDriverId(null);
+    }
+  };
 
   const reloadDrivers = () => {
     const list = DriverService.getDrivers(store.id, selectedBranchFilter);
@@ -81,7 +112,8 @@ export const DriversManagementView: React.FC<DriversManagementViewProps> = ({
     setFormBranchId(branches[0]?.id || 'b1');
     setFormVehicleType('motorcycle');
     setFormPlateNumber('');
-    setFormPinCode('1234');
+    setFormPinCode('');
+    setShowFormPin(false);
     setFormCommission(10);
     setFormNotes('');
     setIsModalOpen(true);
@@ -94,48 +126,75 @@ export const DriversManagementView: React.FC<DriversManagementViewProps> = ({
     setFormBranchId(d.branch_id || branches[0]?.id || 'b1');
     setFormVehicleType(d.vehicle_type);
     setFormPlateNumber(d.plate_number || '');
-    setFormPinCode(d.pin_code || '1234');
+    setFormPinCode('');
+    setShowFormPin(false);
     setFormCommission(d.commission_per_order ?? 10);
     setFormNotes(d.notes || '');
     setIsModalOpen(true);
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!formName.trim() || !formPhone.trim()) {
       alert('يرجى إدخال اسم السائق ورقم جواله');
       return;
     }
 
+    const cleanPin = formPinCode.trim();
+    if (!editingDriver && cleanPin.length < 4) {
+      alert('يرجى إدخال رمز دخول سري (PIN) من 4 أرقام على الأقل للسائق الجديد');
+      return;
+    }
+    if (editingDriver && cleanPin.length > 0 && cleanPin.length < 4) {
+      alert('يجب أن يتكون رمز الدخول السري الجديد من 4 أرقام على الأقل');
+      return;
+    }
+
     const matchedBranch = branches.find((b) => b.id === formBranchId);
+    setIsSavingDriver(true);
+    try {
+      await DriverService.saveDriverSecure(store.id, {
+        id: editingDriver?.id,
+        store_id: store.id,
+        name: formName.trim(),
+        phone: formPhone.trim(),
+        branch_id: formBranchId,
+        branch_name: matchedBranch?.name || 'الفرع الرئيسي',
+        vehicle_type: formVehicleType,
+        plate_number: formPlateNumber.trim(),
+        ...(cleanPin ? { pin_code: cleanPin } : {}),
+        commission_per_order: formCommission === '' ? 0 : Number(formCommission),
+        notes: formNotes.trim(),
+        is_active: true,
+        status: editingDriver?.status || 'available',
+      });
 
-    DriverService.saveDriver(store.id, {
-      id: editingDriver?.id,
-      store_id: store.id,
-      name: formName.trim(),
-      phone: formPhone.trim(),
-      branch_id: formBranchId,
-      branch_name: matchedBranch?.name || 'الفرع الرئيسي',
-      vehicle_type: formVehicleType,
-      plate_number: formPlateNumber.trim(),
-      pin_code: formPinCode.trim() || '1234',
-      commission_per_order: formCommission === '' ? 0 : Number(formCommission),
-      notes: formNotes.trim(),
-      is_active: true,
-      status: editingDriver?.status || 'available',
-    });
-
-    playBeepSound('success');
-    reloadDrivers();
-    setIsModalOpen(false);
+      if (editingDriver?.id && cleanPin) {
+        setRevealedDriverPins((prev) => {
+          const next = { ...prev };
+          delete next[editingDriver.id!];
+          return next;
+        });
+      }
+      playBeepSound('success');
+      reloadDrivers();
+      setIsModalOpen(false);
+    } catch (err: any) {
+      alert(err?.message || 'تعذر حفظ بيانات السائق');
+    } finally {
+      setIsSavingDriver(false);
+    }
   };
 
-  const handleDelete = (driverId: string, name: string) => {
+  const handleDelete = async (driverId: string, name: string) => {
     const confirm = window.confirm(`هل أنت متأكد من حذف السائق "${name}"؟`);
-    if (confirm) {
-      DriverService.deleteDriver(store.id, driverId);
+    if (!confirm) return;
+    try {
+      await DriverService.deleteDriverSecure(store.id, driverId);
       playBeepSound('notification');
       reloadDrivers();
+    } catch (err: any) {
+      alert(err?.message || 'تعذر حذف السائق');
     }
   };
 
@@ -274,6 +333,34 @@ export const DriversManagementView: React.FC<DriversManagementViewProps> = ({
                       </span>
                     </div>
 
+                    <div className="flex items-center justify-between pt-1 border-t border-slate-900">
+                      <span className="text-slate-400 flex items-center gap-1">
+                        <KeyRound className="w-3.5 h-3.5 text-amber-400" />
+                        رمز الدخول (PIN):
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          dir="ltr"
+                          className={`font-mono font-bold px-2 py-0.5 rounded-lg border ${
+                            revealedDriverPins[driver.id]
+                              ? 'bg-amber-500/15 text-amber-300 border-amber-500/30 tracking-widest'
+                              : 'bg-slate-900 text-slate-400 border-slate-800 tracking-widest'
+                          }`}
+                        >
+                          {revealedDriverPins[driver.id] || '••••'}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={revealingDriverId === driver.id}
+                          onClick={() => handleToggleRevealDriverPin(driver)}
+                          className="p-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-amber-400 transition disabled:opacity-50"
+                          title={revealedDriverPins[driver.id] ? 'إخفاء الرمز' : 'إظهار الرمز السري'}
+                        >
+                          {revealedDriverPins[driver.id] ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+
                     {driver.notes && (
                       <div className="text-[11px] text-slate-400 pt-1 border-t border-slate-900 truncate">
                         📝 {driver.notes}
@@ -320,8 +407,8 @@ export const DriversManagementView: React.FC<DriversManagementViewProps> = ({
 
       {/* Add / Edit Modal */}
       {isModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 animate-fade-in text-right" dir="rtl">
-          <div className="bg-slate-900 border-2 border-slate-800 rounded-3xl max-w-lg w-full overflow-hidden shadow-2xl flex flex-col max-h-[92vh] animate-scale-up">
+        <div className="fixed inset-0 z-[100] bg-black/85 backdrop-blur-md flex items-end sm:items-center justify-center p-3 sm:p-4 animate-fade-in text-right" dir="rtl">
+          <div className="bg-slate-900 border-2 border-slate-800 rounded-3xl max-w-lg w-full overflow-hidden shadow-2xl flex flex-col max-h-[88dvh] animate-scale-up">
             
             <div className="p-4 sm:p-5 border-b border-slate-800 bg-slate-950/80 flex items-center justify-between">
               <div className="flex items-center gap-3">
@@ -415,17 +502,29 @@ export const DriversManagementView: React.FC<DriversManagementViewProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
-                  <label className="text-xs text-slate-300 font-bold block mb-1">رمز الدخول السريع (PIN):</label>
-                  <input
-                    type="password"
-                    maxLength={6}
-                    value={formPinCode}
-                    onChange={(e) => setFormPinCode(e.target.value)}
-                    placeholder="1234"
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white font-mono text-center tracking-widest focus:outline-none focus:border-amber-500"
-                  />
+                  <label className="text-xs text-slate-300 font-bold block mb-1">
+                    رمز الدخول السريع (PIN): {editingDriver ? <span className="text-[10px] text-slate-400 font-normal">(اختياري عند التعديل)</span> : <span className="text-rose-400">*</span>}
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showFormPin ? 'text' : 'password'}
+                      maxLength={6}
+                      value={formPinCode}
+                      onChange={(e) => setFormPinCode(e.target.value)}
+                      placeholder={editingDriver ? 'اتركه فارغاً للإبقاء على الحالي' : '••••'}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-xs text-white font-mono text-center tracking-widest focus:outline-none focus:border-amber-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowFormPin(!showFormPin)}
+                      className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-amber-400 transition"
+                      title={showFormPin ? 'إخفاء الرمز' : 'إظهار الرمز'}
+                    >
+                      {showFormPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
 
                 <div>
@@ -463,9 +562,10 @@ export const DriversManagementView: React.FC<DriversManagementViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="flex-[2] py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs shadow-lg transition"
+                  disabled={isSavingDriver}
+                  className="flex-[2] py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs shadow-lg transition disabled:opacity-50"
                 >
-                  حفظ الكابتن 💾
+                  {isSavingDriver ? 'جاري الحفظ...' : 'حفظ الكابتن 💾'}
                 </button>
               </div>
 

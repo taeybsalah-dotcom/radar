@@ -1619,16 +1619,19 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
             if (cat && Array.isArray(cat)) setCatalogItems(cat);
           }).catch(() => {});
 
-          // 🔄 Instant live reload of specialists
-          LoyaltyService.getStoreSpecialists(store.id).then((specs) => {
-            if (specs && Array.isArray(specs)) setSpecialists(specs);
-          }).catch(() => {});
+          // 🔄 Instant live reload of specialists (only when bookings enabled)
+          if (store.enable_bookings !== false) {
+            LoyaltyService.getStoreSpecialists(store.id).then((specs) => {
+              if (specs && Array.isArray(specs)) setSpecialists(specs);
+            }).catch(() => {});
 
-          // 🔄 Instant live reload of customer bookings
-          const myCleanPhone = customerRef.current?.phone || guestPhone || '';
-          LoyaltyService.getStoreBookings(store.id, myCleanPhone).then((bks) => {
-            if (bks && Array.isArray(bks)) setStoreBookings(bks);
-          }).catch(() => {});
+            const myCleanPhone = customerRef.current?.phone || guestPhone || '';
+            if (myCleanPhone) {
+              LoyaltyService.getStoreBookings(store.id, myCleanPhone).then((bks) => {
+                if (bks && Array.isArray(bks)) setStoreBookings(bks);
+              }).catch(() => {});
+            }
+          }
 
           if (event.type === 'STORE_UPDATED' || event.type === 'BRANCHES_UPDATED') {
             LoyaltyService.resolveStore(store.id || store.slug, true).then((fresh) => {
@@ -1664,13 +1667,14 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
       const savedPhone = LoyaltyService.getCustomerSession(store.id, store.slug);
       const freshCust = savedPhone ? await LoyaltyService.getCustomer(store.id, savedPhone) : null;
 
+      const bookingsOn = store.enable_bookings !== false;
       const [freshStore, t, p, cat, specs, bks, freshCoupons, freshBranches] = await Promise.all([
         LoyaltyService.resolveStore(store.id || store.slug),
         LoyaltyService.getTiers(store.id),
         LoyaltyService.getPrivileges(store.id),
         LoyaltyService.getCatalogItems(store.id),
-        LoyaltyService.getStoreSpecialists(store.id),
-        LoyaltyService.getStoreBookings(store.id, freshCust?.phone),
+        bookingsOn ? LoyaltyService.getStoreSpecialists(store.id) : Promise.resolve([]),
+        bookingsOn && freshCust?.phone ? LoyaltyService.getStoreBookings(store.id, freshCust.phone) : Promise.resolve([]),
         freshCust ? LoyaltyService.getCustomerCoupons(freshCust.id, store.id, freshCust.phone) : Promise.resolve([]),
         LoyaltyService.getStoreBranches(store.id),
       ]);
@@ -1786,7 +1790,12 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
         const [freshCust, freshCoupons] = await Promise.all([
           LoyaltyService.getCustomer(store.id, customer.phone),
           LoyaltyService.getCustomerCoupons(customer.id, store.id, customer.phone),
-          LoyaltyService.getStoreBookings(store.id, customer.phone).then((bks) => { if (isSubscribed && Array.isArray(bks)) setStoreBookings(bks); return bks; }),
+          store.enable_bookings !== false
+            ? LoyaltyService.getStoreBookings(store.id, customer.phone).then((bks) => {
+                if (isSubscribed && Array.isArray(bks)) setStoreBookings(bks);
+                return bks;
+              })
+            : Promise.resolve([]),
         ]);
 
         if (!isSubscribed) return;
@@ -1887,11 +1896,11 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
     };
 
     const lightInterval = setInterval(() => {
-      // 🛡️ Fail-safe backup query every 60s ONLY if page is in foreground and screen is unlocked
+      // 🛡️ Fail-safe backup query every 3m ONLY if page is in foreground and screen is unlocked
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
         runLightSync();
       }
-    }, 60000);
+    }, 180000);
 
     const onVisibilityOrFocus = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
@@ -1982,26 +1991,36 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
 
       if (!validStoreUuid) return;
 
-      if (effectivePhone) {
-        LoyaltyService.getCustomerOrders(validStoreUuid, effectivePhone).then((orders) => {
-          if (!isCancelled) setPastOrders(orders);
-        }).catch(() => {});
+      const ordersOn = store.enable_orders !== false;
+      const bookingsOn = store.enable_bookings !== false;
 
-        LoyaltyService.getStoreBookings(validStoreUuid, effectivePhone).then((bks) => {
-          if (!isCancelled) setStoreBookings(bks);
-        }).catch(() => {});
+      if (effectivePhone) {
+        if (ordersOn) {
+          LoyaltyService.getCustomerOrders(validStoreUuid, effectivePhone).then((orders) => {
+            if (!isCancelled) setPastOrders(orders);
+          }).catch(() => {});
+        }
+        if (bookingsOn) {
+          LoyaltyService.getStoreBookings(validStoreUuid, effectivePhone).then((bks) => {
+            if (!isCancelled) setStoreBookings(bks);
+          }).catch(() => {});
+        }
       }
 
-      // Listen to live changes with verified store UUID filter
+      // Listen to live changes ONLY for active operational tables
       const supabase = getSupabaseClient();
       if (!supabase) return;
 
       const normPhone = (p: string | null | undefined) => (p || '').replace(/\D/g, '').slice(-9);
       const targetNormPhone = normPhone(effectivePhone || customerRef.current?.phone || guestPhone || '');
+      const phoneForFilter = effectivePhone || customer?.phone || '';
 
-      channel = supabase
-        .channel('customer-live-' + (targetNormPhone || 'guest') + '-' + validStoreUuid)
-        .on(
+      if (!ordersOn && !bookingsOn && !customer?.phone && !phoneForFilter) return;
+
+      channel = supabase.channel('customer-live-' + (targetNormPhone || 'guest') + '-' + validStoreUuid);
+
+      if (ordersOn) {
+        channel = channel.on(
           'postgres_changes',
           {
             event: '*',
@@ -2050,8 +2069,11 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
               }
             }
           }
-        )
-        .on(
+        );
+      }
+
+      if (bookingsOn) {
+        channel = channel.on(
           'postgres_changes',
           {
             event: '*',
@@ -2100,52 +2122,11 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
               }
             }
           }
-        )
-        .on(
-          'postgres_changes',
-          {
-            event: '*',
-            schema: 'public',
-            table: 'catalog_items',
-            filter: `store_id=eq.${validStoreUuid}`,
-          },
-          (payload: any) => {
-            // ⚡ Instant live update on menu / catalog items across all devices
-            if (payload.eventType === 'INSERT' && payload.new) {
-              setCatalogItems((prev) => {
-                if (prev.some((it) => it.id === payload.new.id)) return prev;
-                return [payload.new, ...prev];
-              });
-            } else if (payload.eventType === 'UPDATE' && payload.new) {
-              setCatalogItems((prev) =>
-                prev.map((it) => (it.id === payload.new.id ? { ...it, ...payload.new } : it))
-              );
-            } else if (payload.eventType === 'DELETE' && payload.old) {
-              setCatalogItems((prev) => prev.filter((it) => it.id !== payload.old.id));
-            } else {
-              LoyaltyService.getCatalogItems(store.id).then((fresh) => {
-                if (fresh && Array.isArray(fresh)) setCatalogItems(fresh);
-              }).catch(() => {});
-            }
-          }
-        )
-        .on(
-          'postgres_changes',
-          {
-            event: '*',
-            schema: 'public',
-            table: 'privileges',
-            filter: `store_id=eq.${validStoreUuid}`,
-          },
-          () => {
-            LoyaltyService.getPrivileges(store.id).then((fresh) => {
-              if (fresh && Array.isArray(fresh) && !isCancelled) {
-                setPrivileges(fresh);
-              }
-            }).catch(() => {});
-          }
-        )
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'store_customers', filter: 'phone=eq.' + (customer?.phone || '') }, () => {
+        );
+      }
+
+      if (customer?.phone) {
+        channel = channel.on('postgres_changes', { event: '*', schema: 'public', table: 'store_customers', filter: 'phone=eq.' + customer.phone }, () => {
           // ⚡ Instant push update when cashier adds points or edits customer
           if (customer?.phone) {
             LoyaltyService.getCustomer(store.id, customer.phone).then((fresh) => {
@@ -2155,38 +2136,21 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
               }
             });
           }
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'customer_coupons', filter: 'customer_phone=eq.' + (effectivePhone || customer?.phone || '') }, () => {
+        });
+      }
+
+      if (phoneForFilter) {
+        channel = channel.on('postgres_changes', { event: '*', schema: 'public', table: 'customer_coupons', filter: 'customer_phone=eq.' + phoneForFilter }, () => {
           // ⚡ Instant push update when a coupon is redeemed or added
-          if (customer?.id && (effectivePhone || customer?.phone)) {
-            LoyaltyService.getCustomerCoupons(customer.id, store.id, (effectivePhone || customer?.phone)!).then((freshCoupons) => {
+          if (customer?.id && phoneForFilter) {
+            LoyaltyService.getCustomerCoupons(customer.id, store.id, phoneForFilter).then((freshCoupons) => {
               if (freshCoupons && !isCancelled) setCustomerCoupons(freshCoupons);
             });
           }
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'customer_warranties', filter: `store_id=eq.${validStoreUuid}` }, () => {
-          const phoneToCheck = effectivePhone || customerRef.current?.phone;
-          if (phoneToCheck) {
-            ReferralsAndWarrantyService.getCustomerWarrantiesPublic(store.id, phoneToCheck).then((wList) => {
-              if (!isCancelled && Array.isArray(wList)) setCustomerWarranties(wList);
-            }).catch(() => {});
-          }
-        })
-        .on(
-          'postgres_changes',
-          {
-            event: 'UPDATE',
-            schema: 'public',
-            table: 'stores',
-            filter: `id=eq.${validStoreUuid}`,
-          },
-          (payload: any) => {
-            if (payload.new && !isCancelled) {
-              setStore((prev) => ({ ...prev, ...payload.new }));
-            }
-          }
-        )
-        .subscribe();
+        });
+      }
+
+      channel = channel.subscribe();
     });
 
     // ⚡ Cross-Device Event Bus listener for instant POS <-> Customer sync
@@ -2314,9 +2278,9 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
     try {
       const [cpns, bks, ords, wList] = await Promise.all([
         LoyaltyService.getCustomerCoupons(authCustomer.id, store.id, authCustomer.phone),
-        LoyaltyService.getStoreBookings(store.id, authCustomer.phone),
-        LoyaltyService.getCustomerOrders(store.id, authCustomer.phone),
-        ReferralsAndWarrantyService.getCustomerWarrantiesPublic(store.id, authCustomer.phone),
+        store.enable_bookings !== false ? LoyaltyService.getStoreBookings(store.id, authCustomer.phone) : Promise.resolve([]),
+        store.enable_orders !== false ? LoyaltyService.getCustomerOrders(store.id, authCustomer.phone) : Promise.resolve([]),
+        walletConfig.enable_warranty_cards ? ReferralsAndWarrantyService.getCustomerWarrantiesPublic(store.id, authCustomer.phone) : Promise.resolve([]),
       ]);
       setCustomerCoupons(cpns);
       if (bks) setStoreBookings(bks);
@@ -2698,7 +2662,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
   const catalogCategories = Array.from(
     new Set(
       catalogItems
-        .filter((item) => item.item_type !== 'service')
+        .filter((item) => item.item_type !== 'service' && item.is_available && item.show_in_web !== false)
         .map((item) => item.category?.trim())
         .filter(Boolean)
     )
@@ -2706,6 +2670,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
 
   const filteredCatalogItems = catalogItems.filter((item) => {
     if (!item.is_available) return false;
+    if (item.show_in_web === false) return false;
     if (item.item_type === 'service') return false; 
     const matchesCategory = selectedCategory === 'ALL' || item.category === selectedCategory;
     const matchesSearch =
@@ -2716,7 +2681,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
   });
 
   const availableServiceItems = catalogItems.filter(
-    (item) => item.item_type === 'service' && item.is_available !== false
+    (item) => item.item_type === 'service' && item.is_available !== false && item.show_in_web !== false
   );
 
   const calculateServiceBookingPrice = (): number => {
@@ -4637,10 +4602,10 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                 }`}
               >
                 <span>🌟</span>
-                <span>الكل ({catalogItems.filter((i) => i.is_available && i.item_type !== 'service').length})</span>
+                <span>الكل ({catalogItems.filter((i) => i.is_available && i.show_in_web !== false && i.item_type !== 'service').length})</span>
               </button>
               {catalogCategories.map((cat) => {
-                const count = catalogItems.filter((i) => i.is_available && i.item_type !== 'service' && i.category === cat).length;
+                const count = catalogItems.filter((i) => i.is_available && i.show_in_web !== false && i.item_type !== 'service' && i.category === cat).length;
                 const isSelected = selectedCategory === cat;
                 return (
                   <button

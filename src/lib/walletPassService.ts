@@ -2,6 +2,7 @@ import { Store, Customer, Tier, StoreBranch, StoreWalletPassConfig, ProximityDis
 import { getSupabaseClient, LoyaltyService } from './supabase';
 import { uploadImageBlob } from './imageCompressor';
 import { LoyaltyEvents, CLIENT_INSTANCE_ID } from './events';
+import { getActiveTenantConfig } from '../config/tenant';
 
 const WALLET_CONFIG_STORAGE_KEY_PREFIX = 'radar_wallet_pass_config_';
 const WALLET_DEVICES_STORAGE_KEY_PREFIX = 'radar_wallet_device_registrations_';
@@ -363,8 +364,8 @@ export class WalletPassService {
       ? storeBranches.map((b) => ({
           id: b.id,
           name: b.name,
-          lat: (b as any).latitude || DEFAULT_FALLBACK_BRANCHES[0].lat,
-          lng: (b as any).longitude || DEFAULT_FALLBACK_BRANCHES[0].lng,
+          lat: Number(b.lat ?? (b as any).latitude) || DEFAULT_FALLBACK_BRANCHES[0].lat,
+          lng: Number(b.lng ?? (b as any).longitude) || DEFAULT_FALLBACK_BRANCHES[0].lng,
         }))
       : DEFAULT_FALLBACK_BRANCHES.map((d, i) => ({ id: `br_${i}`, ...d }));
 
@@ -539,6 +540,9 @@ export class WalletPassService {
           },
     ];
 
+    const tenant = getActiveTenantConfig();
+    const tenantHost = tenant.domain || (typeof window !== 'undefined' ? window.location.host : 'myradar.sarl');
+
     const backFields: any[] = [
       {
         key: 'storeName',
@@ -548,7 +552,7 @@ export class WalletPassService {
       {
         key: 'phone',
         label: 'رقم التواصل والدعم',
-        value: store.phone || '+966577371780',
+        value: store.phone || store.manager_contact || tenant.supportPhone || tenant.supportWhatsapp || '',
       },
     ];
 
@@ -590,7 +594,7 @@ export class WalletPassService {
       {
         key: 'poweredBy',
         label: 'النظام المشغل',
-        value: 'منصة الولاء والمدفوعات الذكية • sdeemalathr.com',
+        value: `${tenant.brandName} • ${tenantHost}`,
       }
     );
 
@@ -686,6 +690,10 @@ export class WalletPassService {
       };
     }
 
+    const tenant = getActiveTenantConfig();
+    const defaultLogoFallback =
+      tenant.logoUrl ||
+      (typeof window !== 'undefined' ? `${window.location.origin}/assets/default-logo.png` : 'https://myradar.sarl/assets/default-logo.png');
     const rawLogo = store.logo_url || (store as any)?.fulfillment_settings?.logo_url || '';
     const isSvg = rawLogo.toLowerCase().includes('.svg');
     const isWebp = rawLogo.toLowerCase().includes('.webp');
@@ -693,7 +701,7 @@ export class WalletPassService {
       ? (isWebp
           ? `https://wsrv.nl/?url=${encodeURIComponent(rawLogo.replace(/^http:\/\//, 'https://'))}&output=png&w=256&h=256`
           : rawLogo.replace(/^http:\/\//, 'https://'))
-      : 'https://sdeemalathr.com/assets/default-logo.png';
+      : defaultLogoFallback;
 
     const cleanCustomerName = (customer.name || 'عميل مميز')
       .replace(/[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F1E0}-\u{1F1FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{1F900}-\u{1F9FF}\u{1F018}-\u{1F270}\u{2388}\u{2B05}\u{2B06}\u{2B07}\u{2B1B}\u{2B1C}\u{2B50}\u{2B55}\u{FE00}-\u{FE0F}]/gu, '')

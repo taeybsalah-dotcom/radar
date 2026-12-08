@@ -102,7 +102,11 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
     };
     window.addEventListener('focus', syncFromCloud);
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
-    const interval = window.setInterval(syncFromCloud, 30000);
+    const interval = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        syncFromCloud();
+      }
+    }, 120000);
 
     return () => {
       cancelled = true;
