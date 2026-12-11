@@ -37,6 +37,7 @@ import {
 import { StoreVatModeSection } from './merchant/StoreVatModeSection';
 import { LoyaltyService, normalizeStore, getSupabaseClient, getTenantStoreCodePrefix } from '../lib/supabase';
 import { getActiveTenantConfig, normalizeWhatsappPhone } from '../config/tenant';
+import { getBusinessTemplate } from '../config/businessTemplates';
 import { LoyaltyEvents, CLIENT_INSTANCE_ID } from '../lib/events';
 import { saveActiveStoreBranding, BRAND_PRESETS, BrandThemePreset } from '../lib/storeBranding';
 import { debounce } from '../lib/debounce';
@@ -599,6 +600,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   const [catalogItems, setCatalogItems] = useState<CatalogItem[]>([]);
   const [catalogSearchQuery, setCatalogSearchQuery] = useState('');
   const [catalogCategoryFilter, setCatalogCategoryFilter] = useState('ALL');
+  const [catalogChannelFilter, setCatalogChannelFilter] = useState<'all' | 'pos_only' | 'web_only'>('all');
   const [isProductModalOpen, setIsProductModalOpen] = useState(false);
   const [isServiceModalOpen, setIsServiceModalOpen] = useState(false);
   const [isAiMenuBuilderOpen, setIsAiMenuBuilderOpen] = useState(false);
@@ -956,6 +958,13 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       setMerchantBillingCycle('YEARLY');
     }
   }, [isStoreAnnual]);
+
+  useEffect(() => {
+    const active = allPlans.filter((p) => p.active !== false);
+    if (active.length > 0 && !active.some((p) => Number(p.monthly_amount || 0) > 0)) {
+      setMerchantBillingCycle('YEARLY');
+    }
+  }, [allPlans]);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -1751,12 +1760,15 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       ) || activePlans[0];
 
     if (matched) {
-      const monthly = Number(matched.monthly_amount ?? matched.amount ?? 0);
-      const yearly = Number(matched.yearly_amount ?? monthly * 10);
+      const hasMonthlyOption = Number(matched.monthly_amount || 0) > 0;
+      const effectiveCycle: 'MONTHLY' | 'YEARLY' = hasMonthlyOption ? cycle : 'YEARLY';
+      const monthly = Number(matched.monthly_amount || matched.amount || 0);
+      const yearly = Number(matched.yearly_amount || (monthly * 10) || matched.amount || 0);
       return {
         plan: matched,
         planName: matched.name,
-        amount: cycle === 'YEARLY' ? yearly : monthly,
+        cycle: effectiveCycle,
+        amount: effectiveCycle === 'YEARLY' ? yearly : monthly,
       };
     }
 
@@ -1767,6 +1779,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     return {
       plan: undefined,
       planName: store.subscription_plan || 'الباقة الأساسية',
+      cycle,
       amount: fallbackAmt,
     };
   };
@@ -1823,12 +1836,13 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
   const handlePaySetupFee = (_paymentMethod: string = 'mada') => {
     const resolved = resolveActivePlanForCheckout(merchantBillingCycle);
+    const effectiveCycle = resolved.cycle || merchantBillingCycle;
     openSubscriptionCheckoutOrWhatsapp({
       planName: resolved.planName,
-      cycle: merchantBillingCycle,
+      cycle: effectiveCycle,
       amount: resolved.amount || 500,
       title: `اشتراك متجر [${store.name}] في ${resolved.planName}`,
-      itemDescription: `تفعيل باقة ${resolved.planName} (${merchantBillingCycle === 'YEARLY' ? 'سنوي +365 يوماً' : 'شهري +30 يوماً'})`,
+      itemDescription: `تفعيل باقة ${resolved.planName} (${effectiveCycle === 'YEARLY' ? 'سنوي +365 يوماً' : 'شهري +30 يوماً'})`,
       invoiceType: 'setup',
       planId: resolved.plan?.id || resolved.plan?.code,
     });
@@ -1841,12 +1855,13 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
       return;
     }
     const resolved = resolveActivePlanForCheckout(merchantBillingCycle);
+    const effectiveCycle = resolved.cycle || merchantBillingCycle;
     openSubscriptionCheckoutOrWhatsapp({
       planName: resolved.planName,
-      cycle: merchantBillingCycle,
+      cycle: effectiveCycle,
       amount: resolved.amount,
       title: `اشتراك متجر [${store.name}] في ${resolved.planName}`,
-      itemDescription: `تفعيل باقة ${resolved.planName} (${merchantBillingCycle === 'YEARLY' ? '+365 يوماً' : '+30 يوماً إضافية'})`,
+      itemDescription: `تفعيل باقة ${resolved.planName} (${effectiveCycle === 'YEARLY' ? '+365 يوماً' : '+30 يوماً إضافية'})`,
       invoiceType: 'renewal',
       planId: resolved.plan?.id || resolved.plan?.code,
     });
@@ -1856,7 +1871,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
     const planKey = plan.id || plan.code || plan.name;
     setIsUpgradingPlanId(planKey);
     try {
-      const targetCycle = merchantBillingCycle;
+      const hasMonthlyOption = Number(plan.monthly_amount || 0) > 0;
+      const targetCycle: 'MONTHLY' | 'YEARLY' = hasMonthlyOption ? merchantBillingCycle : 'YEARLY';
       const upgradeRes = await LoyaltyService.calculateSubscriptionUpgradeRpc(
         store.id,
         plan.id || plan.code || '',
@@ -1868,7 +1884,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
         return;
       }
 
-      const origPrice = Math.round(upgradeRes.target_plan?.original_price ?? (targetCycle === 'YEARLY' ? (plan.yearly_amount ?? plan.amount * 10) : (plan.monthly_amount ?? plan.amount)));
+      const fallbackMonthly = Number(plan.monthly_amount || plan.amount || 0);
+      const fallbackYearly = Number(plan.yearly_amount || (fallbackMonthly * 10) || plan.amount || 0);
+      const origPrice = Math.round(upgradeRes.target_plan?.original_price ?? (targetCycle === 'YEARLY' ? fallbackYearly : fallbackMonthly));
       const credit = Math.round(upgradeRes.unused_credit ?? 0);
       const net = Math.round(upgradeRes.net_amount ?? Math.max(0, origPrice - credit));
       const vat = upgradeRes.vat_amount ?? Math.round((net - (net / 1.15)) * 100) / 100;
@@ -2336,15 +2354,16 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
             <span>الركيزة الثانية: العمليات واللوجستيات (Operations & Logistics)</span>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
-            {renderSingleModuleToggleCard(
-              'kds',
-              'شاشة المطبخ KDS وإدارة الطاولات',
-              'شاشة تجهيز الطلبات الحية في المطبخ، تنبيهات الطهي الصوتية، وربط الطاولات بباركود QR.',
-              Utensils,
-              { bg: 'bg-orange-500/15', border: 'border-orange-500/40', text: 'text-orange-400', accentBg: 'bg-orange-500' },
-              enableKds,
-              ownerKds
-            )}
+            {businessTemplate.relevantModules.kds &&
+              renderSingleModuleToggleCard(
+                'kds',
+                'شاشة المطبخ KDS وإدارة الطاولات',
+                'شاشة تجهيز الطلبات الحية في المطبخ، تنبيهات الطهي الصوتية، وربط الطاولات بباركود QR.',
+                Utensils,
+                { bg: 'bg-orange-500/15', border: 'border-orange-500/40', text: 'text-orange-400', accentBg: 'bg-orange-500' },
+                enableKds,
+                ownerKds
+              )}
             {renderSingleModuleToggleCard(
               'drivers',
               'أسطول السائقين والتوصيل الميداني',
@@ -2356,8 +2375,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
             )}
             {renderSingleModuleToggleCard(
               'inventory',
-              'المخزون وتكاليف الوصفات OCR',
-              'جرد المكونات الخام، تنبيهات النواقص، حساب هامش ربح كل وجبة، ومسح فواتير المشتريات بالذكاء الاصطناعي.',
+              businessTemplate.copy.inventoryTitle,
+              'جرد المكونات والمواد الخام، تنبيهات النواقص، ومسح فواتير المشتريات بالذكاء الاصطناعي.',
               Package,
               { bg: 'bg-emerald-500/15', border: 'border-emerald-500/40', text: 'text-emerald-400', accentBg: 'bg-emerald-500' },
               enableInventory,
@@ -4003,6 +4022,10 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
   });
 
   const activeStoreModules = useMemo(() => getStoreActiveModules(store || currentStore), [store, currentStore]);
+  const businessTemplate = useMemo(
+    () => getBusinessTemplate(activeStoreModules.businessType),
+    [activeStoreModules.businessType]
+  );
 
   const baseDomain = store.custom_domain
     ? `https://${store.custom_domain.replace(/^https?:\/\//, '').replace(/\/$/, '')}`
@@ -4976,40 +4999,83 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
           </div>
 
           {/* Dynamic Billing Plans Grid */}
-          {showPlansInStoreAdmin ? (
+          {showPlansInStoreAdmin ? (() => {
+            const activePaywallPlans = allPlans.filter((p) => p.active !== false);
+            const hasAnyMonthlyPlan = activePaywallPlans.some((p) => Number(p.monthly_amount || 0) > 0);
+            const rawBankIban = (platformPaymentConfig?.bank_details?.iban || '').replace(/\s+/g, '');
+            const hasRealBankIban = Boolean(rawBankIban) && !/0{10,}/.test(rawBankIban);
+
+            return (
           <div className="max-w-5xl mx-auto space-y-6">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3 flex-wrap gap-2">
               <div className="flex items-center gap-2">
                 <Sparkles className="w-5 h-5 text-amber-400" />
                 <h3 className="text-base font-black text-white">باقات وخطط الاشتراك المعتمدة</h3>
               </div>
-              <span className="text-[11px] font-mono px-2.5 py-0.5 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/30 font-bold">
-                {allPlans.filter((p) => p.active !== false).length} باقات متاحة
-              </span>
+              <div className="flex items-center gap-2 flex-wrap">
+                {hasAnyMonthlyPlan ? (
+                  <div className="p-0.5 rounded-full bg-slate-950 border border-slate-800 flex items-center text-[11px] font-bold">
+                    <button
+                      type="button"
+                      onClick={() => setMerchantBillingCycle('MONTHLY')}
+                      className={`px-3 py-1 rounded-full transition ${
+                        merchantBillingCycle === 'MONTHLY'
+                          ? 'bg-amber-500 text-slate-950 font-black'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      شهري
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMerchantBillingCycle('YEARLY')}
+                      className={`px-3 py-1 rounded-full transition ${
+                        merchantBillingCycle === 'YEARLY'
+                          ? 'bg-emerald-500 text-slate-950 font-black'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      سنوي
+                    </button>
+                  </div>
+                ) : (
+                  <span className="text-[11px] px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-black">
+                    🗓️ اشتراكات سنوية فقط (12 شهر)
+                  </span>
+                )}
+                <span className="text-[11px] font-mono px-2.5 py-0.5 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/30 font-bold">
+                  {activePaywallPlans.length} باقات متاحة
+                </span>
+              </div>
             </div>
 
-            {isWhatsappTransferMode && platformPaymentConfig?.bank_details?.iban && (
+            {isWhatsappTransferMode && hasRealBankIban && (
               <div className="p-4 rounded-2xl bg-slate-950/90 border border-emerald-500/30 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="space-y-1 text-right">
                   <span className="text-emerald-400 font-black block">🏦 بيانات التحويل البنكي الرسمية:</span>
                   <div className="text-slate-300 flex flex-wrap gap-x-4 gap-y-1">
-                    <span>البنك: <strong>{platformPaymentConfig.bank_details.bank_name}</strong></span>
-                    <span>الحساب: <strong>{platformPaymentConfig.bank_details.account_name}</strong></span>
-                    <span className="font-mono text-amber-300" dir="ltr">IBAN: {platformPaymentConfig.bank_details.iban}</span>
+                    <span>البنك: <strong>{platformPaymentConfig?.bank_details?.bank_name}</strong></span>
+                    <span>الحساب: <strong>{platformPaymentConfig?.bank_details?.account_name}</strong></span>
+                    <span className="font-mono text-amber-300" dir="ltr">IBAN: {platformPaymentConfig?.bank_details?.iban}</span>
                   </div>
                 </div>
               </div>
             )}
 
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {allPlans
-                .filter((p) => p.active !== false)
-                .map((plan) => {
+              {activePaywallPlans.map((plan) => {
                   const isCurrent =
                     store.subscription_plan &&
                     (plan.name === store.subscription_plan ||
                       store.subscription_plan.includes(plan.name) ||
                       plan.name.includes(store.subscription_plan));
+                  const hasMonthlyOption = Number(plan.monthly_amount || 0) > 0;
+                  const effectiveCycle: 'MONTHLY' | 'YEARLY' = hasMonthlyOption ? merchantBillingCycle : 'YEARLY';
+                  const isYr = effectiveCycle === 'YEARLY';
+                  const monthlyBase = Number(plan.monthly_amount || plan.amount || 0);
+                  const planPrice = isYr
+                    ? Number(plan.yearly_amount || (monthlyBase * 10) || plan.amount || 0)
+                    : monthlyBase;
 
                   return (
                     <div
@@ -5031,7 +5097,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                         {/* Plan Duration Badge */}
                         <div className="flex items-center justify-between">
                           <span className="text-xs font-bold px-3 py-1 rounded-xl bg-slate-900 border border-slate-800 text-slate-300 font-mono">
-                            🗓️ {getPlanDurationLabel(plan)}
+                            🗓️ {isYr ? 'سنة كاملة (12 شهر)' : getPlanDurationLabel(plan)}
                           </span>
                           {plan.code === 'PRO' || plan.name.includes('الاحترافية') ? (
                             <span className="text-[10px] font-bold px-2 py-0.5 rounded-lg bg-purple-500/15 text-purple-300 border border-purple-500/30">
@@ -5055,27 +5121,26 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                         </div>
 
                         {/* Price Tag */}
-                        {(() => {
-                          const isYr = merchantBillingCycle === 'YEARLY';
-                          const planPrice = isYr
-                            ? (plan.yearly_amount ?? (plan.monthly_amount || plan.amount) * 10)
-                            : (plan.monthly_amount ?? plan.amount);
-                          return (
-                            <div className="p-4 rounded-2xl bg-slate-900/90 border border-slate-800/90 flex items-baseline justify-between">
-                              <div>
-                                <span className="text-3xl font-black text-amber-400 font-mono">
-                                  {planPrice.toLocaleString()}
-                                </span>
-                                <span className="text-xs text-slate-400 font-bold mr-1.5">
-                                  {plan.currency || 'ر.س'}
-                                </span>
-                              </div>
-                              <span className="text-xs text-slate-400 font-medium">
-                                / {isYr ? 'سنوياً' : getPlanPriceSuffix(plan)}
+                        <div className="space-y-1.5">
+                          <div className="p-4 rounded-2xl bg-slate-900/90 border border-slate-800/90 flex items-baseline justify-between">
+                            <div>
+                              <span className="text-3xl font-black text-amber-400 font-mono">
+                                {planPrice.toLocaleString()}
+                              </span>
+                              <span className="text-xs text-slate-400 font-bold mr-1.5">
+                                {plan.currency || 'ر.س'}
                               </span>
                             </div>
-                          );
-                        })()}
+                            <span className="text-xs text-slate-400 font-medium">
+                              / {isYr ? 'سنة' : getPlanPriceSuffix(plan)}
+                            </span>
+                          </div>
+                          {plan.cumulative_note && (
+                            <p className="text-[11px] text-emerald-400 font-semibold px-1">
+                              {plan.cumulative_note}
+                            </p>
+                          )}
+                        </div>
 
                         {/* Features List */}
                         <div className="space-y-2 pt-2 border-t border-slate-800/60">
@@ -5093,31 +5158,23 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
                       {/* Action Button */}
                       <div className="pt-4 mt-2 border-t border-slate-800/80">
-                        {(() => {
-                          const isYr = merchantBillingCycle === 'YEARLY';
-                          const planPrice = isYr
-                            ? (plan.yearly_amount ?? (plan.monthly_amount || plan.amount) * 10)
-                            : (plan.monthly_amount ?? plan.amount);
-                          return (
-                              <button
-                              type="button"
-                              onClick={() => {
-                                openSubscriptionCheckoutOrWhatsapp({
-                                  planName: plan.name,
-                                  cycle: merchantBillingCycle,
-                                  amount: planPrice,
-                                  title: `سداد واشتراك متجر [${store.name}] في ${plan.name}`,
-                                  itemDescription: `تفعيل باقة ${plan.name} (${isYr ? '+365 يوماً (12 شهر)' : '+30 يوماً'}) لكافة بوابات النظام`,
-                                  invoiceType: 'renewal',
-                                  planId: plan.id || plan.code,
-                                });
-                              }}
-                              className="w-full py-3.5 rounded-2xl font-black text-xs shadow-xl transition flex items-center justify-center gap-2 hover:scale-[1.01] active:scale-[0.99] bg-gradient-to-r from-amber-500 via-amber-400 to-amber-500 hover:from-amber-400 hover:to-amber-300 text-slate-950 shadow-amber-500/20"
-                            >
-                              <span>اشترك الآن</span>
-                            </button>
-                          );
-                        })()}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            openSubscriptionCheckoutOrWhatsapp({
+                              planName: plan.name,
+                              cycle: effectiveCycle,
+                              amount: planPrice,
+                              title: `سداد واشتراك متجر [${store.name}] في ${plan.name}`,
+                              itemDescription: `تفعيل باقة ${plan.name} (${isYr ? '+365 يوماً (12 شهر)' : '+30 يوماً'}) لكافة بوابات النظام`,
+                              invoiceType: 'renewal',
+                              planId: plan.id || plan.code,
+                            });
+                          }}
+                          className="w-full py-3.5 rounded-2xl font-black text-xs shadow-xl transition flex items-center justify-center gap-2 hover:scale-[1.01] active:scale-[0.99] bg-gradient-to-r from-amber-500 via-amber-400 to-amber-500 hover:from-amber-400 hover:to-amber-300 text-slate-950 shadow-amber-500/20"
+                        >
+                          <span>اشترك الآن</span>
+                        </button>
                       </div>
                     </div>
                   );
@@ -5139,7 +5196,8 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
             </div>
             )}
           </div>
-          ) : (
+            );
+          })() : (
             <div className="max-w-xl mx-auto p-6 rounded-3xl bg-slate-950/90 border border-slate-800 text-center space-y-4">
               <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
                 لتفعيل أو تجديد اشتراك متجرك، يرجى التواصل مباشرة مع فريق {getActiveTenantConfig().brandName} عبر الواتساب.
@@ -8484,7 +8542,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
             // Summary calculations
             const totalSalesAmount = filteredAuditLogs
-              .filter((l) => l.action === 'PURCHASE')
+              .filter((l) => l.action === 'PURCHASE' || (Number(l.purchase_amount) || 0) < 0)
               .reduce((sum, l) => sum + (Number(l.purchase_amount) || 0), 0);
 
             const totalPointsAwarded = filteredAuditLogs
@@ -9314,13 +9372,13 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                   </div>
                   <div>
                     <h3 className="text-base sm:text-lg font-black text-white flex items-center space-x-2 rtl:space-x-reverse">
-                      <span>المنيو والمنتجات</span>
+                      <span>{businessTemplate.copy.catalogTitle}</span>
                       <span className="text-xs px-2.5 py-0.5 rounded-full bg-slate-800 text-amber-400 border border-slate-700 font-bold font-mono">
-                        {catalogItems.filter((i) => i.item_type !== 'service').length} منتج
+                        {catalogItems.filter((i) => i.item_type !== 'service').length} صنف
                       </span>
                     </h3>
                     <p className="text-xs text-slate-400 mt-0.5">
-                      إدارة أصناف الطعام، المشروبات، والمنتجات مع خيارات التخصيص
+                      {businessTemplate.copy.catalogSubtitle}
                     </p>
                   </div>
                 </div>
@@ -9358,26 +9416,34 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
               </span>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
-              <div className={`p-3 rounded-xl border flex items-center space-x-2 rtl:space-x-reverse ${
-                allowDineIn ? 'bg-amber-500/10 border-amber-500/30 text-amber-300' : 'bg-slate-900 border-slate-800 text-slate-500'
-              }`}>
-                <span>🍽️</span>
-                <span className="font-bold">{allowDineIn ? 'تناول محلي (طاولات) مفعل' : 'تناول محلي معطل'}</span>
-              </div>
+            <div className={`grid grid-cols-1 ${businessTemplate.fulfillmentChannels.dine_in.supported ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-2.5 text-xs`}>
+              {businessTemplate.fulfillmentChannels.dine_in.supported && (
+                <div className={`p-3 rounded-xl border flex items-center space-x-2 rtl:space-x-reverse ${
+                  allowDineIn ? 'bg-amber-500/10 border-amber-500/30 text-amber-300' : 'bg-slate-900 border-slate-800 text-slate-500'
+                }`}>
+                  <span>{businessTemplate.fulfillmentChannels.dine_in.icon}</span>
+                  <span className="font-bold">
+                    {allowDineIn ? businessTemplate.fulfillmentChannels.dine_in.activeLabel : businessTemplate.fulfillmentChannels.dine_in.inactiveLabel}
+                  </span>
+                </div>
+              )}
 
               <div className={`p-3 rounded-xl border flex items-center space-x-2 rtl:space-x-reverse ${
                 allowTakeaway ? 'bg-amber-500/10 border-amber-500/30 text-amber-300' : 'bg-slate-900 border-slate-800 text-slate-500'
               }`}>
-                <span>🚗</span>
-                <span className="font-bold">{allowTakeaway ? 'استلام سفري / سيارة مفعل' : 'استلام سفري معطل'}</span>
+                <span>{businessTemplate.fulfillmentChannels.takeaway.icon}</span>
+                <span className="font-bold">
+                  {allowTakeaway ? businessTemplate.fulfillmentChannels.takeaway.activeLabel : businessTemplate.fulfillmentChannels.takeaway.inactiveLabel}
+                </span>
               </div>
 
               <div className={`p-3 rounded-xl border flex items-center space-x-2 rtl:space-x-reverse ${
                 allowDelivery ? 'bg-amber-500/10 border-amber-500/30 text-amber-300' : 'bg-slate-900 border-slate-800 text-slate-500'
               }`}>
-                <span>🛵</span>
-                <span className="font-bold">{allowDelivery ? `توصيل منازل (${deliveryFee} ر.س)` : 'توصيل منازل معطل'}</span>
+                <span>{businessTemplate.fulfillmentChannels.delivery.icon}</span>
+                <span className="font-bold">
+                  {allowDelivery ? `${businessTemplate.fulfillmentChannels.delivery.activeLabel} (${deliveryFee} ر.س)` : businessTemplate.fulfillmentChannels.delivery.inactiveLabel}
+                </span>
               </div>
             </div>
           </div>
@@ -9403,9 +9469,31 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                 type="text"
                 value={catalogSearchQuery}
                 onChange={(e) => setCatalogSearchQuery(e.target.value)}
-                placeholder="ابحث عن منتج أو وجبة..."
+                placeholder={businessTemplate.copy.catalogSearchPlaceholder}
                 className="w-full bg-slate-950 border border-slate-800 focus:border-amber-400 rounded-xl pr-9 pl-3 py-2 text-xs text-white placeholder-slate-600 outline-none"
               />
+            </div>
+
+            {/* Channel Visibility Filter (POS / Web) */}
+            <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 shrink-0">
+              {[
+                { id: 'all', label: 'الكل' },
+                { id: 'pos_only', label: '🖥️ الكاشير' },
+                { id: 'web_only', label: '🌐 الويب' },
+              ].map((ch) => (
+                <button
+                  key={ch.id}
+                  type="button"
+                  onClick={() => setCatalogChannelFilter(ch.id as any)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
+                    catalogChannelFilter === ch.id
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {ch.label}
+                </button>
+              ))}
             </div>
 
             {/* Category Pills */}
@@ -9438,7 +9526,11 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                   (it.description || '').toLowerCase().includes(catalogSearchQuery.toLowerCase());
                 const matchCategory =
                   catalogCategoryFilter === 'ALL' || it.category === catalogCategoryFilter;
-                return matchQuery && matchCategory;
+                const matchChannel =
+                  catalogChannelFilter === 'all' ||
+                  (catalogChannelFilter === 'pos_only' && it.show_in_pos !== false) ||
+                  (catalogChannelFilter === 'web_only' && it.show_in_web !== false);
+                return matchQuery && matchCategory && matchChannel;
               })
               .map((item) => (
                 <div
@@ -10514,35 +10606,39 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
               {/* Channels Grid */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-                {/* 1. Dine-in */}
-                <button
-                  type="button"
-                  disabled={isSavingPaymentPolicy}
-                  onClick={() => {
-                    const next = !allowDineIn;
-                    setAllowDineIn(next);
-                    handleInstantSavePaymentPolicy({ allow_dine_in: next });
-                  }}
-                  className={`p-4 rounded-2xl border text-right transition flex flex-col justify-between ${
-                    allowDineIn
-                      ? 'bg-amber-500/10 border-amber-500/40 text-amber-300 shadow-sm'
-                      : 'bg-slate-950 border-slate-800 text-slate-500'
-                  }`}
-                >
-                  <div className="flex items-center justify-between mb-2">
-                    <span className="text-sm font-bold text-white">🍽️ تناول محلي (طاولات)</span>
-                    <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full font-bold ${
-                      allowDineIn ? 'bg-amber-500/20 text-amber-300' : 'bg-slate-800 text-slate-400'
-                    }`}>
-                      {allowDineIn ? 'مفعل ✅' : 'معطل ✕'}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-400 leading-relaxed">
-                    إتاحة الطلب المباشر من الطاولة أو حجز طاولة مسبق داخل الفرع
-                  </p>
-                </button>
+                {/* 1. Dine-in (only for supported business types) */}
+                {businessTemplate.fulfillmentChannels.dine_in.supported && (
+                  <button
+                    type="button"
+                    disabled={isSavingPaymentPolicy}
+                    onClick={() => {
+                      const next = !allowDineIn;
+                      setAllowDineIn(next);
+                      handleInstantSavePaymentPolicy({ allow_dine_in: next });
+                    }}
+                    className={`p-4 rounded-2xl border text-right transition flex flex-col justify-between ${
+                      allowDineIn
+                        ? 'bg-amber-500/10 border-amber-500/40 text-amber-300 shadow-sm'
+                        : 'bg-slate-950 border-slate-800 text-slate-500'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-sm font-bold text-white">
+                        {businessTemplate.fulfillmentChannels.dine_in.icon} {businessTemplate.fulfillmentChannels.dine_in.title}
+                      </span>
+                      <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full font-bold ${
+                        allowDineIn ? 'bg-amber-500/20 text-amber-300' : 'bg-slate-800 text-slate-400'
+                      }`}>
+                        {allowDineIn ? 'مفعل ✅' : 'معطل ✕'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                      {businessTemplate.fulfillmentChannels.dine_in.description}
+                    </p>
+                  </button>
+                )}
 
-                {/* 2. Takeaway */}
+                {/* 2. Takeaway / In-Center */}
                 <button
                   type="button"
                   disabled={isSavingPaymentPolicy}
@@ -10558,7 +10654,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                   }`}
                 >
                   <div className="flex items-center justify-between mb-2">
-                    <span className="text-sm font-bold text-white">🚗 استلام سفري / سيارة</span>
+                    <span className="text-sm font-bold text-white">
+                      {businessTemplate.fulfillmentChannels.takeaway.icon} {businessTemplate.fulfillmentChannels.takeaway.title}
+                    </span>
                     <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full font-bold ${
                       allowTakeaway ? 'bg-amber-500/20 text-amber-300' : 'bg-slate-800 text-slate-400'
                     }`}>
@@ -10566,11 +10664,11 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-400 leading-relaxed">
-                    الاستلام السريع من الفرع أو تسليم الطلب لسيارة العميل (Drive-thru)
+                    {businessTemplate.fulfillmentChannels.takeaway.description}
                   </p>
                 </button>
 
-                {/* 3. Delivery */}
+                {/* 3. Delivery / Mobile / Pickup */}
                 <button
                   type="button"
                   disabled={isSavingPaymentPolicy}
@@ -10586,7 +10684,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                   }`}
                 >
                   <div className="flex items-center justify-between mb-2">
-                    <span className="text-sm font-bold text-white">🛵 توصيل للعنوان</span>
+                    <span className="text-sm font-bold text-white">
+                      {businessTemplate.fulfillmentChannels.delivery.icon} {businessTemplate.fulfillmentChannels.delivery.title}
+                    </span>
                     <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full font-bold ${
                       allowDelivery ? 'bg-amber-500/20 text-amber-300' : 'bg-slate-800 text-slate-400'
                     }`}>
@@ -10594,7 +10694,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-400 leading-relaxed">
-                    إرسال الطلب لعنوان العميل المسجل أو موقعه عبر الخريطة
+                    {businessTemplate.fulfillmentChannels.delivery.description}
                   </p>
                 </button>
 
@@ -13769,7 +13869,10 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                               }`}
                             >
                               {!isTrial && currentPaidPlan
-                                ? `🟢 ${currentPaidPlan.name.startsWith('باقة') || currentPaidPlan.name.startsWith('الباقة') ? currentPaidPlan.name : `باقة ${currentPaidPlan.name}`} (${isStoreAnnual ? 'سنوي 🗓️' : 'شهري 🗓️'})`
+                                ? (() => {
+                                    const currentPlanDisplayAnnual = isStoreAnnual || Number(currentPaidPlan.monthly_amount || 0) <= 0;
+                                    return `🟢 ${currentPaidPlan.name.startsWith('باقة') || currentPaidPlan.name.startsWith('الباقة') ? currentPaidPlan.name : `باقة ${currentPaidPlan.name}`} (${currentPlanDisplayAnnual ? 'سنوي 🗓️' : 'شهري 🗓️'})`;
+                                  })()
                                 : storeTrialDays > 0
                                 ? `🎁 فترة التجربة المجانية (${storeTrialDays} يوم)`
                                 : '⏳ بانتظار تفعيل الاشتراك'}
@@ -13777,11 +13880,13 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                           </div>
                           <p className="text-xs text-slate-400 mt-0.5">
                             {!isTrial && currentPaidPlan
-                              ? `اشتراكك مفعل على (${currentPaidPlan.name}) بسعر ${
-                                  isStoreAnnual
-                                    ? (currentPaidPlan.yearly_amount ?? (currentPaidPlan.amount * 10)).toLocaleString()
-                                    : (currentPaidPlan.monthly_amount ?? currentPaidPlan.amount).toLocaleString()
-                                } ${currentPaidPlan.currency || 'ر.س'} / ${isStoreAnnual ? 'سنوياً (12 شهر - شامل شهرين مجاناً 🎁)' : 'شهرياً'}`
+                              ? (() => {
+                                  const currentPlanDisplayAnnual = isStoreAnnual || Number(currentPaidPlan.monthly_amount || 0) <= 0;
+                                  const displayAmt = currentPlanDisplayAnnual
+                                    ? Number(currentPaidPlan.yearly_amount || (Number(currentPaidPlan.monthly_amount || currentPaidPlan.amount || 0) * 10) || currentPaidPlan.amount || 0)
+                                    : Number(currentPaidPlan.monthly_amount || currentPaidPlan.amount || 0);
+                                  return `اشتراكك مفعل على (${currentPaidPlan.name}) بسعر ${displayAmt.toLocaleString()} ${currentPaidPlan.currency || 'ر.س'} / ${currentPlanDisplayAnnual ? 'سنوياً (12 شهر - شامل شهرين مجاناً 🎁)' : 'شهرياً'}`;
+                                })()
                               : 'أنت الآن تستمتع بفترة التجربة المجانية مع كامل المميزات المفتوحة. اشترك في إحدى الباقات لتثبيت الحساب والاستمرار دون انقطاع.'}
                           </p>
                         </div>
@@ -13883,34 +13988,40 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                   </div>
                 </div>
 
-                {/* 🔄 Billing Cycle Switcher (شهري / سنوي - شهرين مجاناً) */}
-                <div className="p-1 rounded-full bg-slate-950 border border-slate-800 flex items-center text-xs font-bold self-center sm:self-auto shadow-inner">
-                  <button
-                    type="button"
-                    onClick={() => setMerchantBillingCycle('MONTHLY')}
-                    className={`px-5 py-2 rounded-full transition-all duration-200 ${
-                      merchantBillingCycle === 'MONTHLY'
-                        ? 'bg-amber-500 text-slate-950 font-black shadow-md'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    شهري
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setMerchantBillingCycle('YEARLY')}
-                    className={`px-5 py-2 rounded-full transition-all duration-200 flex items-center gap-1.5 ${
-                      merchantBillingCycle === 'YEARLY'
-                        ? 'bg-emerald-500 text-slate-950 font-black shadow-md'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    <span>سنوي</span>
-                    <span className="text-[10px] bg-slate-950 text-emerald-400 px-2 py-0.5 rounded-full font-black">
-                      شهرين مجاناً 🎁
-                    </span>
-                  </button>
-                </div>
+                {/* 🔄 Billing Cycle Switcher (hidden when all plans are annual-only) */}
+                {activePlans.some((p) => Number(p.monthly_amount || 0) > 0) ? (
+                  <div className="p-1 rounded-full bg-slate-950 border border-slate-800 flex items-center text-xs font-bold self-center sm:self-auto shadow-inner">
+                    <button
+                      type="button"
+                      onClick={() => setMerchantBillingCycle('MONTHLY')}
+                      className={`px-5 py-2 rounded-full transition-all duration-200 ${
+                        merchantBillingCycle === 'MONTHLY'
+                          ? 'bg-amber-500 text-slate-950 font-black shadow-md'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      شهري
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMerchantBillingCycle('YEARLY')}
+                      className={`px-5 py-2 rounded-full transition-all duration-200 flex items-center gap-1.5 ${
+                        merchantBillingCycle === 'YEARLY'
+                          ? 'bg-emerald-500 text-slate-950 font-black shadow-md'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <span>سنوي</span>
+                      <span className="text-[10px] bg-slate-950 text-emerald-400 px-2 py-0.5 rounded-full font-black">
+                        شهرين مجاناً 🎁
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  <span className="px-4 py-2 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-black self-center sm:self-auto">
+                    🗓️ اشتراكات سنوية فقط (12 شهر)
+                  </span>
+                )}
               </div>
 
               {activePlans.length === 0 ? (
@@ -13920,7 +14031,9 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
                   {activePlans.map((plan) => {
-                    const isYearly = merchantBillingCycle === 'YEARLY';
+                    const hasMonthlyOption = Number(plan.monthly_amount || 0) > 0;
+                    const effectiveCycle = hasMonthlyOption ? merchantBillingCycle : 'YEARLY';
+                    const isYearly = effectiveCycle === 'YEARLY';
                     const planDisplayPrice = isYearly
                       ? (plan.yearly_amount ?? ((plan.monthly_amount || plan.amount) * 10))
                       : (plan.monthly_amount ?? plan.amount);
@@ -13966,7 +14079,7 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
 
                     const proration =
                       isHigherTier && currentPaidPlan
-                        ? LoyaltyService.calculateProratedUpgrade(store, currentPaidPlan, plan, merchantBillingCycle)
+                        ? LoyaltyService.calculateProratedUpgrade(store, currentPaidPlan, plan, effectiveCycle)
                         : null;
 
                     const isFeatured = plan.code === 'ADVANCED' || plan.tier_level === 2 || Boolean(plan.badge_text);
@@ -14070,17 +14183,22 @@ export const StoreAdmin: React.FC<StoreAdminProps> = ({ store: initialStore }) =
                                   / {isYearly ? 'سنوياً' : 'شهرياً'}
                                 </span>
                               </div>
-                              {isYearly && (
+                              {isYearly && Number(plan.monthly_amount || 0) > 0 ? (
                                 <div className="text-[10px] text-emerald-400 font-bold flex items-center justify-between">
                                   <span>وفرت قيمة شهرين كاملين 🎉</span>
-                                  <span className="font-mono">توفير {(plan.monthly_amount ? plan.monthly_amount * 2 : 198)} ر.س</span>
+                                  <span className="font-mono">توفير {plan.monthly_amount! * 2} ر.س</span>
                                 </div>
-                              )}
-                              {(plan.extra_branch_price !== undefined && plan.extra_branch_price > 0) && (
+                              ) : isYearly ? (
+                                <div className="text-[10px] text-emerald-400 font-bold flex items-center justify-between">
+                                  <span>تُعادل {Math.round(Number(planDisplayPrice) / 12)} ر.س/شهر</span>
+                                  <span>تُدفع سنوياً</span>
+                                </div>
+                              ) : null}
+                              {(Number(plan.extra_branch_yearly_price || plan.extra_branch_price || 0) > 0) && (
                                 <div className="text-[10px] text-slate-400 pt-1 border-t border-slate-800/60 flex items-center justify-between">
                                   <span>فرع إضافي:</span>
                                   <span className="font-mono text-slate-300">
-                                    +{isYearly ? (plan.extra_branch_yearly_price ?? plan.extra_branch_price * 10) : plan.extra_branch_price} ر.س / {isYearly ? 'سنوياً' : 'شهرياً'}
+                                    +{isYearly ? (plan.extra_branch_yearly_price ?? Number(plan.extra_branch_price || 0) * 10) : plan.extra_branch_price} ر.س / {isYearly ? 'سنوياً' : 'شهرياً'}
                                   </span>
                                 </div>
                               )}

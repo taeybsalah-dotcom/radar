@@ -13027,7 +13027,10 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
               : Array.isArray(meta.features)
               ? meta.features
               : [];
-            const durationMonths = p.duration_months
+            const isYearlyOnly = p.billing_interval === 'YEARLY' && Number(p.monthly_amount ?? 0) === 0;
+            const durationMonths = isYearlyOnly
+              ? 12
+              : p.duration_months
               ? Number(p.duration_months)
               : meta.duration_months
               ? Number(meta.duration_months)
@@ -13039,10 +13042,21 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
               name: p.name,
               description: p.description || '',
               amount: Number(p.amount) || Number(p.monthly_amount) || 0,
-              monthly_amount: Number(p.monthly_amount) || Number(p.amount) || 99,
+              monthly_amount: isYearlyOnly
+                ? 0
+                : p.monthly_amount !== undefined && p.monthly_amount !== null
+                ? Number(p.monthly_amount)
+                : Number(p.amount) || 99,
               yearly_amount: Number(p.yearly_amount) || (Number(p.monthly_amount || p.amount) * 10) || 990,
-              extra_branch_price: Number(p.extra_branch_price) || 49,
-              extra_branch_yearly_price: Number(p.extra_branch_yearly_price) || 490,
+              extra_branch_price: isYearlyOnly
+                ? 0
+                : p.extra_branch_price !== undefined && p.extra_branch_price !== null
+                ? Number(p.extra_branch_price)
+                : 49,
+              extra_branch_yearly_price:
+                p.extra_branch_yearly_price !== undefined && p.extra_branch_yearly_price !== null
+                  ? Number(p.extra_branch_yearly_price)
+                  : 490,
               tier_level: Number(p.tier_level) || 1,
               badge_text: p.badge_text || null,
               cumulative_note: p.cumulative_note || null,
@@ -13735,7 +13749,8 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
   async getShiftOrdersSummary(
     storeId: string,
     shiftOpenedAt: string,
-    branchId?: string | null
+    branchId?: string | null,
+    shiftId?: string | null
   ): Promise<{
     orders_count: number;
     total_sales: number;
@@ -13757,6 +13772,31 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
     const resolvedStoreId = isUUID(storeId)
       ? storeId
       : ((await this.resolveStore(storeId))?.id || storeId);
+
+    if (supabase && isUUID(resolvedStoreId) && shiftId && isUUID(shiftId)) {
+      const res = await this.callStage4Rpc('get_pos_shift_summary_secure', {
+        p_store_id: resolvedStoreId,
+        p_shift_id: shiftId,
+      }, resolvedStoreId);
+      const s = res.summary || {};
+      return {
+        orders_count: Number(s.orders_count || 0),
+        total_sales: Number(s.total_sales || 0),
+        cash_sales: Number(s.cash_sales || 0),
+        card_sales: Number(s.card_sales || 0),
+        split_sales: Number(s.split_sales || 0),
+        tax_amount: Number(s.tax_amount || 0),
+        discount_amount: Number(s.discount_amount || 0),
+        total_refunds: Number(s.total_refunds || 0),
+        cash_refunds: Number(s.cash_refunds || 0),
+        card_refunds: Number(s.card_refunds || 0),
+        refunds_count: Number(s.refunds_count || 0),
+        total_cash_in: Number(s.total_cash_in || 0),
+        total_cash_out: Number(s.total_cash_out || 0),
+        cash_movements_count: Number(s.cash_movements_count || 0),
+        net_sales: Number(s.net_sales || 0),
+      };
+    }
 
     const cleanBranch = cleanBranchUUID(branchId);
 
@@ -13963,6 +14003,9 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       p_shift_id: shift.id,
       p_actual_cash: Number(actualCash) || 0,
       p_notes: notes || null,
+      p_opening_cash: shift.opening_cash !== undefined && shift.opening_cash !== null
+        ? Number(shift.opening_cash)
+        : null,
     }, closeStoreId);
     const closedShift: POSShift = closeRes.shift as POSShift;
 
@@ -14054,7 +14097,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       lines.push(`📝 *ملاحظة الكاشير:* "${shift.notes}"`);
     }
     lines.push(`━━━━━━━━━━━━━━━━━━━━`);
-    lines.push(`_تم إصدار تقرير Z-Report وأرشفته آلياً عبر نظام Radar POS_`);
+    lines.push(`_تم إصدار تقرير Z-Report وأرشفته آلياً عبر نظام ${getActiveTenantConfig().brandName} POS_`);
 
     const message = lines.join('\n');
     let targetChatId = store.telegram_chat_id;
@@ -14546,7 +14589,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
   // 📜 جلب حركات النقدية للمتجر / الوردية
   async getStoreCashMovements(
     storeId: string,
-    options?: { branchId?: string | null; shiftOpenedAt?: string; limit?: number }
+    options?: { branchId?: string | null; shiftId?: string | null; shiftOpenedAt?: string; limit?: number }
   ): Promise<POSCashMovement[]> {
     const supabase = getSupabaseClient();
     const resolvedStoreId = isUUID(storeId)
@@ -14554,27 +14597,32 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       : ((await this.resolveStore(storeId))?.id || storeId);
 
     const cleanBranch = cleanBranchUUID(options?.branchId);
+    const cleanShiftId = options?.shiftId && isUUID(options.shiftId) ? options.shiftId : null;
 
     if (supabase && isUUID(resolvedStoreId)) {
       try {
         const staffToken =
           this.getStaffToken(resolvedStoreId, 'any') ||
           getActiveStaffToken(resolvedStoreId);
-        if (staffToken) {
-          const { data: rpcData, error: rpcErr } = await (supabase as any).rpc('get_store_cash_movements_secure', {
-            p_store_id: resolvedStoreId,
-            p_branch_id: cleanBranch && isUUID(cleanBranch) ? cleanBranch : null,
-            p_limit: options?.limit || 100,
-            p_staff_token: staffToken,
-          });
-          if (!rpcErr && Array.isArray(rpcData)) {
-            const list = rpcData as POSCashMovement[];
-            if (options?.shiftOpenedAt) {
-              const cutoff = new Date(options.shiftOpenedAt).getTime();
-              return list.filter((m) => new Date(m.created_at).getTime() >= cutoff);
-            }
-            return list;
+
+        const { data: rpcData, error: rpcErr } = await (supabase as any).rpc('get_store_cash_movements_secure', {
+          p_store_id: resolvedStoreId,
+          p_branch_id: cleanBranch && isUUID(cleanBranch) ? cleanBranch : null,
+          p_limit: options?.limit || 100,
+          p_staff_token: staffToken || null,
+          p_shift_id: cleanShiftId,
+        });
+        if (!rpcErr && Array.isArray(rpcData)) {
+          const list = rpcData as POSCashMovement[];
+          if (options?.shiftOpenedAt && !cleanShiftId) {
+            const cutoff = new Date(options.shiftOpenedAt).getTime();
+            return list.filter((m) => new Date(m.created_at).getTime() >= cutoff);
           }
+          return list;
+        }
+
+        if (cleanShiftId) {
+          return [];
         }
 
         let query = (supabase as any)
@@ -14596,6 +14644,10 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       } catch (err) {
         console.warn('getStoreCashMovements DB error:', err);
       }
+    }
+
+    if (cleanShiftId) {
+      return [];
     }
 
     const local = getLocalData<POSCashMovement[]>('radar_pos_cash_movements', []);
@@ -14626,9 +14678,14 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
 
     if (supabase && isUUID(resolvedStoreId)) {
       try {
+        const staffToken =
+          this.getStaffToken(resolvedStoreId, 'any') ||
+          getActiveStaffToken(resolvedStoreId);
+
         const { data, error } = await (supabase as any).rpc('get_store_shifts_secure', {
           p_store_id: resolvedStoreId,
           p_limit: options?.limit || 100,
+          p_staff_token: staffToken || null,
         });
 
         if (error) {
@@ -14676,7 +14733,7 @@ ADD COLUMN IF NOT EXISTS google_private_key TEXT;`
       lines.push(`📝 *ملاحظات إضافية:* "${movement.notes}"`);
     }
     lines.push(`━━━━━━━━━━━━━━━━━━━━`);
-    lines.push(`_تم تسجيل الحركة النقدية واعتمادها بنظام الصندوق في Radar POS_`);
+    lines.push(`_تم تسجيل الحركة النقدية واعتمادها بنظام الصندوق في ${getActiveTenantConfig().brandName} POS_`);
     return lines.join('\n');
   },
 

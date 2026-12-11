@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { CatalogItem } from '../types';
 import { playBeepSound } from '../lib/sound';
+import { getBusinessTemplate } from '../config/businessTemplates';
 import {
   PlusCircle,
   X,
@@ -17,22 +18,17 @@ interface CashierCustomItemModalProps {
   onClose: () => void;
   onAddCustomItem: (item: CatalogItem, quantity: number, notes?: string) => void;
   vatEnabled?: boolean;
+  businessType?: string | null;
 }
-
-const COMMON_CUSTOM_PRESETS = [
-  'رسوم توصيل / خدمة خاصة 🛵',
-  'طلب تعديل خاص / إضافة ☕',
-  'كيكة أو مناسبة طلب مسبق 🎂',
-  'علبة مياه أو مشروب غازي 🥤',
-  'صنف تسويقي مؤقت 🏷️',
-];
 
 export const CashierCustomItemModal: React.FC<CashierCustomItemModalProps> = ({
   isOpen,
   onClose,
   onAddCustomItem,
   vatEnabled = false,
+  businessType,
 }) => {
+  const businessTemplate = getBusinessTemplate(businessType);
   const [name, setName] = useState('');
   const [price, setPrice] = useState<number | ''>('');
   const [quantity, setQuantity] = useState(1);
@@ -103,7 +99,7 @@ export const CashierCustomItemModal: React.FC<CashierCustomItemModalProps> = ({
           <div className="space-y-1">
             <label className="text-[11px] text-slate-400 block font-semibold">أصناف شائعة سريعة:</label>
             <div className="flex flex-wrap gap-1.5">
-              {COMMON_CUSTOM_PRESETS.map((preset) => (
+              {businessTemplate.copy.customItemPresets.map((preset) => (
                 <button
                   key={preset}
                   type="button"
@@ -123,7 +119,7 @@ export const CashierCustomItemModal: React.FC<CashierCustomItemModalProps> = ({
               type="text"
               required
               autoFocus
-              placeholder="مثال: رسوم تغليف خاص، إضافة نكهة خاصة..."
+              placeholder={businessTemplate.copy.customItemPlaceholder}
               value={name}
               onChange={(e) => {
                 setName(e.target.value);
@@ -183,10 +179,10 @@ export const CashierCustomItemModal: React.FC<CashierCustomItemModalProps> = ({
 
           {/* Notes */}
           <div className="space-y-1">
-            <label className="text-[11px] text-slate-400 block font-semibold">ملاحظات التحضير (اختياري):</label>
+            <label className="text-[11px] text-slate-400 block font-semibold">ملاحظات التنفيذ (اختياري):</label>
             <input
               type="text"
-              placeholder="مثال: بدون سكر، حار، تسليم سريع..."
+              placeholder={businessTemplate.copy.customNotesPlaceholder}
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
               className="w-full bg-slate-950 border border-slate-800 focus:border-amber-400 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-600 outline-none"

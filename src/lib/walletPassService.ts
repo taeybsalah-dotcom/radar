@@ -542,6 +542,7 @@ export class WalletPassService {
 
     const tenant = getActiveTenantConfig();
     const tenantHost = tenant.domain || (typeof window !== 'undefined' ? window.location.host : 'myradar.sarl');
+    const mainBranch = storeBranches.find((b: any) => b.is_main) || storeBranches[0] || null;
 
     const backFields: any[] = [
       {
@@ -551,10 +552,18 @@ export class WalletPassService {
       },
       {
         key: 'phone',
-        label: 'رقم التواصل والدعم',
-        value: store.phone || store.manager_contact || tenant.supportPhone || tenant.supportWhatsapp || '',
+        label: 'رقم جوال الفرع للتواصل',
+        value: mainBranch?.phone || store.phone || tenant.supportPhone || tenant.supportWhatsapp || '',
       },
     ];
+
+    if (mainBranch?.address) {
+      backFields.push({
+        key: 'branchAddress',
+        label: 'عنوان الفرع',
+        value: mainBranch.address,
+      });
+    }
 
     if (config.enable_spin_wheel) {
       backFields.push({

@@ -2248,30 +2248,38 @@ export const SuperAdminBillingConsole: React.FC<SuperAdminBillingConsoleProps> =
                   </div>
 
                   <div className="p-3.5 rounded-2xl bg-slate-900 border border-slate-800 space-y-2">
-                    <div className="flex items-baseline justify-between">
-                      <div>
-                        <span className="text-2xl font-black text-amber-400 font-mono">
-                          {(plan.monthly_amount ?? plan.amount).toLocaleString()}
-                        </span>
-                        <span className="text-xs text-slate-400 font-bold mr-1.5">{plan.currency || 'ر.س'}</span>
+                    {Number(plan.monthly_amount || 0) > 0 && (
+                      <div className="flex items-baseline justify-between">
+                        <div>
+                          <span className="text-2xl font-black text-amber-400 font-mono">
+                            {Number(plan.monthly_amount).toLocaleString()}
+                          </span>
+                          <span className="text-xs text-slate-400 font-bold mr-1.5">{plan.currency || 'ر.س'}</span>
+                        </div>
+                        <span className="text-xs text-slate-400 font-medium">/ شهرياً</span>
                       </div>
-                      <span className="text-xs text-slate-400 font-medium">/ شهرياً</span>
-                    </div>
+                    )}
 
-                    <div className="flex items-baseline justify-between pt-1.5 border-t border-slate-800/80">
+                    <div className={`flex items-baseline justify-between ${Number(plan.monthly_amount || 0) > 0 ? 'pt-1.5 border-t border-slate-800/80' : ''}`}>
                       <div>
-                        <span className="text-xl font-black text-emerald-400 font-mono">
+                        <span className="text-2xl font-black text-emerald-400 font-mono">
                           {(plan.yearly_amount ?? ((plan.monthly_amount || plan.amount) * 10)).toLocaleString()}
                         </span>
                         <span className="text-xs text-slate-400 font-bold mr-1.5">{plan.currency || 'ر.س'}</span>
                       </div>
-                      <span className="text-xs text-emerald-400/90 font-medium">/ سنوياً (وفر شهرين)</span>
+                      <span className="text-xs text-emerald-400/90 font-medium">
+                        {Number(plan.monthly_amount || 0) > 0 ? '/ سنوياً (وفر شهرين)' : '/ سنوياً فقط'}
+                      </span>
                     </div>
 
-                    {(plan.extra_branch_price !== undefined && plan.extra_branch_price > 0) && (
+                    {(Number(plan.extra_branch_price || 0) > 0 || Number(plan.extra_branch_yearly_price || 0) > 0) && (
                       <div className="text-[10px] text-slate-400 pt-1 border-t border-slate-800/60 flex items-center justify-between">
                         <span>فرع إضافي:</span>
-                        <span className="font-mono text-white">+{plan.extra_branch_price} ر.س / شهرياً</span>
+                        <span className="font-mono text-white">
+                          {Number(plan.extra_branch_price || 0) > 0
+                            ? `+${plan.extra_branch_price} ر.س / شهرياً`
+                            : `+${plan.extra_branch_yearly_price} ر.س / سنوياً`}
+                        </span>
                       </div>
                     )}
                   </div>

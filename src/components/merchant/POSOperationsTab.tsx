@@ -208,17 +208,40 @@ export const POSOperationsTab: React.FC<POSOperationsTabProps> = ({
     });
   }, [orders, selectedBranchId, selectedPeriod]);
 
+  // Safe Drop classifier (cash out transferred to management vault, not operational expense)
+  const isSafeDropMovement = (m: POSCashMovement): boolean => {
+    if (m.type !== 'cash_out') return false;
+    const cat = (m.category || '').toLowerCase();
+    const reason = (m.reason || '').toLowerCase();
+    return (
+      cat.includes('safe drop') ||
+      cat === 'safe_drop' ||
+      reason.includes('safe drop') ||
+      (m.reason || '').includes('توريد أمانات')
+    );
+  };
+
   // Top Metrics Calculations
   const metrics = useMemo(() => {
     const totalSales = filteredShifts.reduce((s, it) => s + (Number(it.total_sales) || 0), 0);
     const cashSales = filteredShifts.reduce((s, it) => s + (Number(it.cash_sales) || 0), 0);
     const cardSales = filteredShifts.reduce((s, it) => s + (Number(it.card_sales) || 0), 0);
-    
-    // Expenses (Cash Out)
-    const totalCashOut = filteredMovements
-      .filter((m) => m.type === 'cash_out')
-      .reduce((s, it) => s + (Number(it.amount) || 0), 0);
-    const cashOutCount = filteredMovements.filter((m) => m.type === 'cash_out').length;
+    const totalRefunds = filteredShifts.reduce((s, it) => s + (Number(it.total_refunds) || 0), 0);
+    const cashRefunds = filteredShifts.reduce((s, it) => s + (Number(it.cash_refunds) || 0), 0);
+    const cardRefunds = filteredShifts.reduce((s, it) => s + (Number(it.card_refunds) || 0), 0);
+    const netSales = totalSales - totalRefunds;
+    const netCashSales = cashSales - cashRefunds;
+    const netCardSales = cardSales - cardRefunds;
+
+    // Expenses (Cash Out) & Safe Drops
+    const cashOutList = filteredMovements.filter((m) => m.type === 'cash_out');
+    const safeDropsList = cashOutList.filter(isSafeDropMovement);
+    const totalCashOut = cashOutList.reduce((s, it) => s + (Number(it.amount) || 0), 0);
+    const totalSafeDrops = safeDropsList.reduce((s, it) => s + (Number(it.amount) || 0), 0);
+    const safeDropsCount = safeDropsList.length;
+    const cashOutCount = cashOutList.length;
+    const operationalExpenses = Math.max(0, totalCashOut - totalSafeDrops);
+    const operationalExpensesCount = Math.max(0, cashOutCount - safeDropsCount);
 
     // Floats (Cash In)
     const totalCashIn = filteredMovements
@@ -232,8 +255,18 @@ export const POSOperationsTab: React.FC<POSOperationsTabProps> = ({
       totalSales,
       cashSales,
       cardSales,
+      totalRefunds,
+      cashRefunds,
+      cardRefunds,
+      netSales,
+      netCashSales,
+      netCardSales,
       totalCashOut,
       cashOutCount,
+      totalSafeDrops,
+      safeDropsCount,
+      operationalExpenses,
+      operationalExpensesCount,
       totalCashIn,
       totalDiscrepancy,
       shiftsCount: filteredShifts.length,
@@ -253,7 +286,10 @@ export const POSOperationsTab: React.FC<POSOperationsTabProps> = ({
       'مبيعات كاش',
       'مبيعات شبكة',
       'المرتجعات',
+      'صافي المبيعات',
       'العهدة الافتتاحية',
+      'إيداعات نقدية (Cash In)',
+      'مسحوبات ونثريات (Cash Out)',
       'المتوقع بالدرج',
       'الفعلي بالدرج',
       'الفارق النقدي',
@@ -269,7 +305,10 @@ export const POSOperationsTab: React.FC<POSOperationsTabProps> = ({
       Number(s.cash_sales || 0).toFixed(2),
       Number(s.card_sales || 0).toFixed(2),
       Number(s.total_refunds || 0).toFixed(2),
+      (Number(s.total_sales || 0) - Number(s.total_refunds || 0)).toFixed(2),
       Number(s.opening_cash || 0).toFixed(2),
+      Number(s.total_cash_in || 0).toFixed(2),
+      Number(s.total_cash_out || 0).toFixed(2),
       Number(s.expected_cash || 0).toFixed(2),
       Number(s.actual_cash || 0).toFixed(2),
       Number(s.cash_difference || 0).toFixed(2),
@@ -489,21 +528,26 @@ onClick={() => loadOperationsData()}            title="تحديث البيانا
       {/* 📊 Executive Financial Metric Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         
-        {/* Card 1: Total Shift Sales */}
+        {/* Card 1: Net Shift Sales */}
         <div className="p-5 rounded-3xl bg-slate-900/80 border border-slate-800 shadow-xl space-y-2">
           <div className="flex items-center justify-between text-slate-400 text-xs font-bold">
-            <span>مبيعات الورديات</span>
+            <span>صافي مبيعات الورديات</span>
             <span className="w-8 h-8 rounded-xl bg-amber-500/10 text-amber-400 flex items-center justify-center font-bold">
               💰
             </span>
           </div>
           <p className="text-2xl font-black font-mono text-white">
-            {metrics.totalSales.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ﷼
+            {metrics.netSales.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ﷼
           </p>
           <div className="text-[11px] text-slate-400 flex items-center justify-between pt-1 border-t border-slate-800/80">
-            <span>كاش: {metrics.cashSales.toFixed(2)} ﷼</span>
-            <span>شبكة: {metrics.cardSales.toFixed(2)} ﷼</span>
+            <span>كاش: {metrics.netCashSales.toFixed(2)} ﷼</span>
+            <span>شبكة: {metrics.netCardSales.toFixed(2)} ﷼</span>
           </div>
+          {metrics.totalRefunds > 0 && (
+            <p className="text-[10px] text-rose-400 font-bold">
+              إجمالي المبيعات: {metrics.totalSales.toFixed(2)} ﷼ • المرتجعات: -{metrics.totalRefunds.toFixed(2)} ﷼
+            </p>
+          )}
         </div>
 
         {/* Card 2: Petty Cash Expenses */}
@@ -515,11 +559,16 @@ onClick={() => loadOperationsData()}            title="تحديث البيانا
             </span>
           </div>
           <p className="text-2xl font-black font-mono text-rose-400">
-            {metrics.totalCashOut.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ﷼
+            {metrics.operationalExpenses.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ﷼
           </p>
           <p className="text-[11px] text-slate-400 pt-1 border-t border-slate-800/80">
-            {metrics.cashOutCount} سند صرف نثري موثق
+            {metrics.operationalExpensesCount} سند صرف نثري موثق
           </p>
+          {metrics.totalSafeDrops > 0 && (
+            <p className="text-[10px] text-indigo-300 font-bold">
+              🏦 توريد أمانات للخزنة (Safe Drop): {metrics.totalSafeDrops.toFixed(2)} ﷼ ({metrics.safeDropsCount})
+            </p>
+          )}
         </div>
 
         {/* Card 3: Float Added (Cash In) */}
@@ -824,7 +873,7 @@ onClick={() => loadOperationsData()}            title="تحديث البيانا
                     <th className="py-3 px-3">الكاشير المسؤول</th>
                     <th className="py-3 px-3">الفرع</th>
                     <th className="py-3 px-3">وقت الفتح / الإغلاق</th>
-                    <th className="py-3 px-3">إجمالي المبيعات</th>
+                    <th className="py-3 px-3">صافي المبيعات</th>
                     <th className="py-3 px-3">المبيعات (كاش / شبكة)</th>
                     <th className="py-3 px-3">المتوقع بالدرج</th>
                     <th className="py-3 px-3">الفعلي بالدرج</th>
@@ -837,6 +886,11 @@ onClick={() => loadOperationsData()}            title="تحديث البيانا
                   {filteredShifts.map((shift) => {
                     const diff = Number(shift.cash_difference || 0);
                     const isOpen = shift.status === 'open';
+                    const grossSales = Number(shift.total_sales || 0);
+                    const refundsAmt = Number(shift.total_refunds || 0);
+                    const netShiftSales = grossSales - refundsAmt;
+                    const netCash = Number(shift.cash_sales || 0) - Number(shift.cash_refunds || 0);
+                    const netCard = Number(shift.card_sales || 0) - Number(shift.card_refunds || 0);
 
                     return (
                       <tr key={shift.id} className="hover:bg-slate-800/40 transition">
@@ -871,15 +925,20 @@ onClick={() => loadOperationsData()}            title="تحديث البيانا
                           </p>
                         </td>
 
-                        {/* Total Sales */}
-                        <td className="py-3.5 px-3 font-mono font-bold text-amber-300">
-                          {Number(shift.total_sales || 0).toFixed(2)} ﷼
+                        {/* Net Sales */}
+                        <td className="py-3.5 px-3 font-mono font-bold text-amber-300 space-y-0.5">
+                          <div>{netShiftSales.toFixed(2)} ﷼</div>
+                          {refundsAmt > 0 && (
+                            <div className="text-[10px] text-rose-400 font-semibold">
+                              إجمالي {grossSales.toFixed(2)} | مرتجع -{refundsAmt.toFixed(2)} ﷼
+                            </div>
+                          )}
                         </td>
 
                         {/* Sales Breakdown */}
                         <td className="py-3.5 px-3 text-[11px] font-mono text-slate-400 space-y-0.5">
-                          <div>💵 كاش: {Number(shift.cash_sales || 0).toFixed(2)} ﷼</div>
-                          <div>💳 شبكة: {Number(shift.card_sales || 0).toFixed(2)} ﷼</div>
+                          <div>💵 كاش: {netCash.toFixed(2)} ﷼</div>
+                          <div>💳 شبكة: {netCard.toFixed(2)} ﷼</div>
                         </td>
 
                         {/* Expected Cash */}
@@ -989,6 +1048,7 @@ onClick={() => loadOperationsData()}            title="تحديث البيانا
                 <tbody className="divide-y divide-slate-800/60 font-medium">
                   {filteredMovements.map((mv) => {
                     const isOut = mv.type === 'cash_out';
+                    const isSafeDrop = isSafeDropMovement(mv);
 
                     return (
                       <tr key={mv.id} className="hover:bg-slate-800/40 transition">
@@ -1000,12 +1060,24 @@ onClick={() => loadOperationsData()}            title="تحديث البيانا
                         {/* Movement Type Badge */}
                         <td className="py-3.5 px-3">
                           <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border flex items-center gap-1 w-fit ${
-                            isOut
+                            isSafeDrop
+                              ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
+                              : isOut
                               ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
                               : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
                           }`}>
-                            {isOut ? <ArrowUpRight className="w-3 h-3 text-rose-400" /> : <ArrowDownLeft className="w-3 h-3 text-emerald-400" />}
-                            <span>{isOut ? 'صرف مصروف نثري 💸' : 'إيداع فكة / عهدة 🪙'}</span>
+                            {isOut ? (
+                              <ArrowUpRight className={`w-3 h-3 ${isSafeDrop ? 'text-indigo-400' : 'text-rose-400'}`} />
+                            ) : (
+                              <ArrowDownLeft className="w-3 h-3 text-emerald-400" />
+                            )}
+                            <span>
+                              {isSafeDrop
+                                ? 'توريد أمانات للإدارة (Safe Drop) 🏦'
+                                : isOut
+                                ? 'صرف مصروف نثري 💸'
+                                : 'إيداع فكة / عهدة 🪙'}
+                            </span>
                           </span>
                         </td>
 
@@ -1539,6 +1611,13 @@ onClick={() => loadOperationsData()}            title="تحديث البيانا
           {/* Printable Thermal Receipt (Visible in Print Only) */}
           <div className="hidden print:block print:w-[80mm] print:p-2 print:text-black print:bg-white text-xs font-mono">
             <div className="text-center pb-2 border-b border-black">
+              {store.logo_url && (
+                <img
+                  src={store.logo_url}
+                  alt={store.name}
+                  className="w-12 h-12 object-contain mx-auto rounded-xl mb-1"
+                />
+              )}
               <h2 className="text-base font-black">{store.name}</h2>
               <p className="text-[10px]">{viewingShift.branch_name || 'الفرع الرئيسي'}</p>
               <p className="font-black text-sm mt-1">تقرير إغلاق الصندوق (Z-REPORT)</p>
@@ -1579,6 +1658,10 @@ onClick={() => loadOperationsData()}            title="تحديث البيانا
                 <span>- إجمالي المرتجعات:</span>
                 <span>{Number(viewingShift.total_refunds || 0).toFixed(2)} ر.س</span>
               </div>
+              <div className="flex justify-between font-black pt-1 border-t border-dashed border-black">
+                <span>صافي المبيعات الفعلي:</span>
+                <span>{(Number(viewingShift.total_sales || 0) - Number(viewingShift.total_refunds || 0)).toFixed(2)} ر.س</span>
+              </div>
               {store.vat_enabled === true && (
                 <div className="flex justify-between text-gray-700">
                   <span>- ضريبة القيمة المضافة (15%):</span>
@@ -1592,6 +1675,16 @@ onClick={() => loadOperationsData()}            title="تحديث البيانا
                 <span>العهدة الافتتاحية:</span>
                 <span>{Number(viewingShift.opening_cash || 0).toFixed(2)} ر.س</span>
               </div>
+              <div className="flex justify-between">
+                <span>+ مبيعات الكاش:</span>
+                <span>+{Number(viewingShift.cash_sales || 0).toFixed(2)} ر.س</span>
+              </div>
+              {Number(viewingShift.cash_refunds || 0) > 0 && (
+                <div className="flex justify-between text-rose-700">
+                  <span>- مرتجع الكاش:</span>
+                  <span>-{Number(viewingShift.cash_refunds || 0).toFixed(2)} ر.س</span>
+                </div>
+              )}
               <div className="flex justify-between text-emerald-700">
                 <span>+ إيداعات فكة (Cash In):</span>
                 <span>+{Number(viewingShift.total_cash_in || 0).toFixed(2)} ر.س</span>
@@ -1664,6 +1757,10 @@ onClick={() => loadOperationsData()}            title="تحديث البيانا
                   <span>المرتجعات:</span>
                   <span className="font-mono text-rose-400">-{Number(viewingShift.total_refunds || 0).toFixed(2)} ﷼</span>
                 </div>
+                <div className="flex justify-between text-emerald-400 font-bold pt-2 border-t border-slate-800">
+                  <span>صافي المبيعات الفعلي:</span>
+                  <span className="font-mono text-sm">{(Number(viewingShift.total_sales || 0) - Number(viewingShift.total_refunds || 0)).toFixed(2)} ﷼</span>
+                </div>
               </div>
 
               {/* Cash Reconciliation Box */}
@@ -1672,6 +1769,16 @@ onClick={() => loadOperationsData()}            title="تحديث البيانا
                   <span>العهدة الافتتاحية:</span>
                   <span className="font-mono text-slate-200">{Number(viewingShift.opening_cash || 0).toFixed(2)} ﷼</span>
                 </div>
+                <div className="flex justify-between text-slate-400">
+                  <span>+ مبيعات الكاش:</span>
+                  <span className="font-mono text-slate-200">+{Number(viewingShift.cash_sales || 0).toFixed(2)} ﷼</span>
+                </div>
+                {Number(viewingShift.cash_refunds || 0) > 0 && (
+                  <div className="flex justify-between text-rose-400">
+                    <span>- مرتجع الكاش:</span>
+                    <span className="font-mono">-{Number(viewingShift.cash_refunds || 0).toFixed(2)} ﷼</span>
+                  </div>
+                )}
                 <div className="flex justify-between text-emerald-400">
                   <span>+ إيداعات فكة (Cash In):</span>
                   <span className="font-mono">+{Number(viewingShift.total_cash_in || 0).toFixed(2)} ﷼</span>
@@ -1734,10 +1841,21 @@ onClick={() => loadOperationsData()}            title="تحديث البيانا
           {/* Printable Voucher */}
           <div className="hidden print:block print:w-[80mm] print:p-2 print:text-black print:bg-white text-xs font-mono">
             <div className="text-center pb-2 border-b border-black">
+              {store.logo_url && (
+                <img
+                  src={store.logo_url}
+                  alt={store.name}
+                  className="w-12 h-12 object-contain mx-auto rounded-xl mb-1"
+                />
+              )}
               <h2 className="text-base font-black">{store.name}</h2>
               <p className="text-[10px]">{viewingMovement.branch_name || 'الفرع الرئيسي'}</p>
               <p className="font-black text-sm mt-1">
-                {viewingMovement.type === 'cash_out' ? 'سند صرف مصروفات نثرية' : 'سند إيداع فكة / عهدة'}
+                {isSafeDropMovement(viewingMovement)
+                  ? 'سند توريد أمانات للإدارة (Safe Drop)'
+                  : viewingMovement.type === 'cash_out'
+                  ? 'سند صرف مصروفات نثرية'
+                  : 'سند إيداع فكة / عهدة'}
               </p>
               <p className="text-[9px] text-gray-700">رقم السند: #{viewingMovement.id.slice(-8).toUpperCase()}</p>
             </div>
@@ -1791,7 +1909,11 @@ onClick={() => loadOperationsData()}            title="تحديث البيانا
               <div className="flex items-center gap-2.5">
                 <Printer className="w-5 h-5 text-amber-400" />
                 <h3 className="text-base font-black text-white">
-                  معاينة سند {viewingMovement.type === 'cash_out' ? 'صرف مصروف نثري' : 'إيداع فكة'}
+                  معاينة سند {isSafeDropMovement(viewingMovement)
+                    ? 'توريد أمانات (Safe Drop)'
+                    : viewingMovement.type === 'cash_out'
+                    ? 'صرف مصروف نثري'
+                    : 'إيداع فكة'}
                 </h3>
               </div>
               <button
@@ -1807,8 +1929,18 @@ onClick={() => loadOperationsData()}            title="تحديث البيانا
               <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-2">
                 <div className="flex justify-between items-center pb-2 border-b border-slate-800">
                   <span className="text-slate-400">نوع السند:</span>
-                  <span className={`font-black ${viewingMovement.type === 'cash_out' ? 'text-rose-400' : 'text-emerald-400'}`}>
-                    {viewingMovement.type === 'cash_out' ? 'صرف مصروفات نثرية 💸' : 'إيداع فكة وعهدة 🪙'}
+                  <span className={`font-black ${
+                    isSafeDropMovement(viewingMovement)
+                      ? 'text-indigo-400'
+                      : viewingMovement.type === 'cash_out'
+                      ? 'text-rose-400'
+                      : 'text-emerald-400'
+                  }`}>
+                    {isSafeDropMovement(viewingMovement)
+                      ? 'توريد أمانات للإدارة (Safe Drop) 🏦'
+                      : viewingMovement.type === 'cash_out'
+                      ? 'صرف مصروفات نثرية 💸'
+                      : 'إيداع فكة وعهدة 🪙'}
                   </span>
                 </div>
                 <div className="flex justify-between items-center pb-2 border-b border-slate-800">

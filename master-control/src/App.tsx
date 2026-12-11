@@ -39,9 +39,16 @@ import {
 import {
   masterSupabase,
   TenantRecord,
+  TenantOperatingMode,
+  TenantAllowedModules,
+  DEFAULT_ALLOWED_MODULES,
+  resolveAllowedModulesForMode,
+  MasterStoreRecord,
   SovereignWalletsConfig,
   DEFAULT_SOVEREIGN_WALLETS,
   fetchMasterTenants,
+  fetchMasterTenantStores,
+  executeMasterUpdateStoreControl,
   executeMasterKillSwitch,
   executeMasterUpdateTenant,
   executeMasterCreateTenant,
@@ -126,13 +133,34 @@ export const App: React.FC = () => {
   // Modals
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showCreatePassword, setShowCreatePassword] = useState(false);
-  const [createFormData, setCreateFormData] = useState({
+  const [createFormData, setCreateFormData] = useState<{
+    id: string;
+    name: string;
+    name_en: string;
+    slug: string;
+    custom_domain: string;
+    tagline: string;
+    operating_mode: TenantOperatingMode;
+    allowed_modules: TenantAllowedModules;
+    admin_name: string;
+    admin_phone: string;
+    admin_email: string;
+    admin_password: string;
+    support_phone: string;
+    support_whatsapp: string;
+    support_email: string;
+    primary_color_hex: string;
+    accent_color_hex: string;
+    logo_url: string;
+  }>({
     id: '',
     name: '',
     name_en: '',
     slug: '',
     custom_domain: '',
     tagline: 'منظومة الولاء ونقاط البيع السحابية الذكية',
+    operating_mode: 'full',
+    allowed_modules: { ...DEFAULT_ALLOWED_MODULES },
     admin_name: '',
     admin_phone: '',
     admin_email: '',
@@ -161,11 +189,28 @@ export const App: React.FC = () => {
 
   const [showEditModal, setShowEditModal] = useState(false);
   const [editTarget, setEditTarget] = useState<TenantRecord | null>(null);
-  const [editFormData, setEditFormData] = useState({
+  const [editFormData, setEditFormData] = useState<{
+    name: string;
+    name_en: string;
+    custom_domain: string;
+    tagline: string;
+    operating_mode: TenantOperatingMode;
+    allowed_modules: TenantAllowedModules;
+    admin_name: string;
+    admin_phone: string;
+    support_phone: string;
+    support_whatsapp: string;
+    support_email: string;
+    primary_color_hex: string;
+    accent_color_hex: string;
+    logo_url: string;
+  }>({
     name: '',
     name_en: '',
     custom_domain: '',
     tagline: '',
+    operating_mode: 'full',
+    allowed_modules: { ...DEFAULT_ALLOWED_MODULES },
     admin_name: '',
     admin_phone: '',
     support_phone: '',
@@ -175,6 +220,13 @@ export const App: React.FC = () => {
     accent_color_hex: '#10B981',
     logo_url: '',
   });
+
+  // 🏪 Sovereign Tenant Stores Governance Modal
+  const [showStoresModal, setShowStoresModal] = useState(false);
+  const [storesModalTenant, setStoresModalTenant] = useState<TenantRecord | null>(null);
+  const [tenantStores, setTenantStores] = useState<MasterStoreRecord[]>([]);
+  const [loadingTenantStores, setLoadingTenantStores] = useState(false);
+  const [updatingStoreId, setUpdatingStoreId] = useState<string | null>(null);
 
   // 🔑 Credentials Management Modal
   const [showCredentialsModal, setShowCredentialsModal] = useState(false);
@@ -203,6 +255,22 @@ FROM public.tenants;`);
   useEffect(() => {
     loadAllData();
   }, []);
+
+  useEffect(() => {
+    if (!showStoresModal || !storesModalTenant?.id) return;
+    const targetTenantId = storesModalTenant.id;
+    const refreshStoresOnFocus = () => {
+      fetchMasterTenantStores(targetTenantId)
+        .then((list) => setTenantStores(list))
+        .catch(() => {});
+    };
+    window.addEventListener('focus', refreshStoresOnFocus);
+    const interval = window.setInterval(refreshStoresOnFocus, 15000);
+    return () => {
+      window.removeEventListener('focus', refreshStoresOnFocus);
+      window.clearInterval(interval);
+    };
+  }, [showStoresModal, storesModalTenant?.id]);
 
   async function loadAllData() {
     setLoading(true);
@@ -394,6 +462,8 @@ FROM public.tenants;`);
           slug: '',
           custom_domain: '',
           tagline: 'منظومة الولاء ونقاط البيع السحابية الذكية',
+          operating_mode: 'full',
+          allowed_modules: { ...DEFAULT_ALLOWED_MODULES },
           admin_name: '',
           admin_phone: '',
           admin_email: '',
@@ -419,12 +489,16 @@ FROM public.tenants;`);
 
   // Edit Agency Submission
   function openEditModal(tenant: TenantRecord) {
+    const mode: TenantOperatingMode = tenant.operating_mode || 'full';
+    const modules = resolveAllowedModulesForMode(mode, tenant.allowed_modules);
     setEditTarget(tenant);
     setEditFormData({
       name: tenant.name,
       name_en: tenant.name_en || '',
       custom_domain: tenant.custom_domain || '',
       tagline: tenant.tagline || '',
+      operating_mode: mode,
+      allowed_modules: modules,
       admin_name: tenant.admin_name || '',
       admin_phone: tenant.admin_phone || tenant.support_whatsapp || '',
       support_phone: tenant.support_phone || '',
@@ -436,6 +510,112 @@ FROM public.tenants;`);
     });
     setEditLogoSavingsMsg(null);
     setShowEditModal(true);
+  }
+
+  // 🏪 Open Sovereign Tenant Stores Modal
+  async function openTenantStoresModal(tenant: TenantRecord) {
+    setStoresModalTenant(tenant);
+    setShowStoresModal(true);
+    setLoadingTenantStores(true);
+    setError(null);
+    try {
+      const list = await fetchMasterTenantStores(tenant.id);
+      setTenantStores(list);
+    } catch (err: any) {
+      setError(err?.message || 'فشل جلب متاجر الوكيل');
+      setTenantStores([]);
+    } finally {
+      setLoadingTenantStores(false);
+    }
+  }
+
+  async function handleMasterStoreModeChange(
+    store: MasterStoreRecord,
+    mode: 'full' | 'loyalty_only' | 'pos_only'
+  ) {
+    setUpdatingStoreId(store.id);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const res = await executeMasterUpdateStoreControl(store.id, { operating_mode: mode });
+      if (res.success) {
+        setSuccessMsg(
+          `تم تحديث موديل تشغيل المتجر "${store.name}" إلى (${
+            mode === 'loyalty_only' ? 'ولاء فقط' : mode === 'pos_only' ? 'مبيعات وكاشير فقط' : 'شامل'
+          }) بنجاح!`
+        );
+        if (storesModalTenant) {
+          const refreshed = await fetchMasterTenantStores(storesModalTenant.id);
+          setTenantStores(refreshed);
+        }
+      } else {
+        setError(res.error || 'فشل تحديث موديل المتجر');
+      }
+    } catch (err: any) {
+      setError(err?.message || 'خطأ أثناء تحديث المتجر');
+    } finally {
+      setUpdatingStoreId(null);
+    }
+  }
+
+  async function handleMasterStoreModuleToggle(
+    store: MasterStoreRecord,
+    moduleKey: 'loyalty' | 'pos' | 'orders' | 'bookings' | 'kds' | 'drivers' | 'inventory',
+    nextVal: boolean
+  ) {
+    setUpdatingStoreId(store.id);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const patch: Record<string, any> = {
+        [`owner_enable_${moduleKey}`]: nextVal,
+        [`enable_${moduleKey}`]: nextVal,
+      };
+      if (nextVal && moduleKey !== 'loyalty' && store.fulfillment_settings?.business_type === 'retail_loyalty') {
+        patch.business_type = 'custom';
+      }
+      const res = await executeMasterUpdateStoreControl(store.id, { fulfillment_patch: patch });
+      if (res.success) {
+        setSuccessMsg(`تم تحديث صلاحية النظام في متجر "${store.name}" بنجاح`);
+        if (storesModalTenant) {
+          const refreshed = await fetchMasterTenantStores(storesModalTenant.id);
+          setTenantStores(refreshed);
+        }
+      } else {
+        setError(res.error || 'فشل تحديث صلاحيات المتجر');
+      }
+    } catch (err: any) {
+      setError(err?.message || 'خطأ أثناء تحديث المتجر');
+    } finally {
+      setUpdatingStoreId(null);
+    }
+  }
+
+  async function handleMasterStoreStatusToggle(store: MasterStoreRecord) {
+    const nextStatus = store.status === 'suspended' ? 'active' : 'suspended';
+    setUpdatingStoreId(store.id);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const res = await executeMasterUpdateStoreControl(store.id, { status: nextStatus });
+      if (res.success) {
+        setSuccessMsg(
+          nextStatus === 'active'
+            ? `تم إعادة تفعيل متجر "${store.name}" بنجاح`
+            : `تم إيقاف متجر "${store.name}" إدارياً من المنصة الأم`
+        );
+        if (storesModalTenant) {
+          const refreshed = await fetchMasterTenantStores(storesModalTenant.id);
+          setTenantStores(refreshed);
+        }
+      } else {
+        setError(res.error || 'فشل تغيير حالة المتجر');
+      }
+    } catch (err: any) {
+      setError(err?.message || 'خطأ أثناء تغيير حالة المتجر');
+    } finally {
+      setUpdatingStoreId(null);
+    }
   }
 
   async function handleEditTenantSubmit(e: React.FormEvent) {
@@ -953,10 +1133,23 @@ FROM public.tenants;`);
 
                         {/* Statistics & Colors Details */}
                         <div className="grid grid-cols-2 gap-3 pt-1">
-                          <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800/80">
-                            <span className="text-[11px] text-slate-400 block">المتاجر التابعة</span>
-                            <span className="text-lg font-black text-white">{tenant.stores_count || 0} متجر</span>
-                          </div>
+                          <button
+                            type="button"
+                            onClick={() => openTenantStoresModal(tenant)}
+                            className="p-3 rounded-xl bg-slate-950/60 hover:bg-slate-800/80 border border-slate-800/80 hover:border-amber-500/40 text-right transition group"
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] text-slate-400 block">المتاجر التابعة للوكيل</span>
+                              <span className="text-[10px] font-bold text-amber-400 group-hover:translate-x-[-2px] transition flex items-center gap-0.5">
+                                <span>إدارة المتاجر</span>
+                                <ChevronRight className="w-3 h-3 rotate-180" />
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 mt-0.5">
+                              <Store className="w-4 h-4 text-amber-400" />
+                              <span className="text-lg font-black text-white">{tenant.stores_count || 0} متجر</span>
+                            </div>
+                          </button>
                           <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800/80">
                             <span className="text-[11px] text-slate-400 block">ألوان الهوية</span>
                             <div className="flex items-center gap-2 mt-1">
@@ -976,6 +1169,114 @@ FROM public.tenants;`);
                             </div>
                           </div>
                         </div>
+
+                        {/* 🎛️ Sovereign Operating Model Control Strip (موديل التشغيل المرخص للوكيل) */}
+                        {(() => {
+                          const currentMode: TenantOperatingMode = tenant.operating_mode || 'full';
+                          const currentMods = resolveAllowedModulesForMode(currentMode, tenant.allowed_modules);
+                          const isSwitchingMode = actionLoading === `mode-${tenant.id}`;
+
+                          return (
+                            <div className="p-3.5 rounded-2xl bg-slate-950/90 border border-slate-800 space-y-2.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-black text-white flex items-center gap-1.5">
+                                  <Sliders className="w-3.5 h-3.5 text-amber-400" />
+                                  <span>موديل التشغيل المرخص للوكيل:</span>
+                                </span>
+                                <span
+                                  className={`px-2.5 py-0.5 rounded-full text-[10px] font-black border ${
+                                    currentMode === 'loyalty_only'
+                                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                      : currentMode === 'pos_only'
+                                      ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+                                      : currentMode === 'custom'
+                                      ? 'bg-purple-500/20 text-purple-300 border-purple-500/40'
+                                      : 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                  }`}
+                                >
+                                  {currentMode === 'loyalty_only'
+                                    ? '🎁 نظام الولاء والبطاقات فقط'
+                                    : currentMode === 'pos_only'
+                                    ? '🧾 نظام المبيعات والكاشير فقط'
+                                    : currentMode === 'custom'
+                                    ? '🎛️ موديل مخصص بالوحدات'
+                                    : '👑 شامل (ولاء + مبيعات وكاشير)'}
+                                </span>
+                              </div>
+
+                              {/* 1-Click Operating Model Switcher */}
+                              <div className="grid grid-cols-3 gap-1.5">
+                                {[
+                                  { id: 'loyalty_only' as TenantOperatingMode, label: '🎁 ولاء فقط', activeClass: 'bg-emerald-500 text-slate-950 border-emerald-400 font-black' },
+                                  { id: 'pos_only' as TenantOperatingMode, label: '🧾 مبيعات وكاشير', activeClass: 'bg-sky-500 text-slate-950 border-sky-400 font-black' },
+                                  { id: 'full' as TenantOperatingMode, label: '👑 شامل الكل', activeClass: 'bg-amber-500 text-slate-950 border-amber-400 font-black' },
+                                ].map((opt) => (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    disabled={isSwitchingMode || currentMode === opt.id}
+                                    onClick={async () => {
+                                      setActionLoading(`mode-${tenant.id}`);
+                                      setError(null);
+                                      setSuccessMsg(null);
+                                      try {
+                                        const nextMods = resolveAllowedModulesForMode(opt.id);
+                                        const res = await executeMasterUpdateTenant(tenant.id, {
+                                          operating_mode: opt.id,
+                                          allowed_modules: nextMods,
+                                        });
+                                        if (res.success) {
+                                          setSuccessMsg(
+                                            `تم تحويل موديل تشغيل الوكيل "${tenant.name}" ومتاجره إلى (${opt.label}) فوراً!`
+                                          );
+                                          await loadAllData();
+                                        } else {
+                                          setError(res.error || 'فشل تغيير موديل التشغيل');
+                                        }
+                                      } catch (err: any) {
+                                        setError(err?.message || 'خطأ أثناء تغيير موديل التشغيل');
+                                      } finally {
+                                        setActionLoading(null);
+                                      }
+                                    }}
+                                    className={`py-1.5 px-2 rounded-xl border text-[11px] font-bold transition flex items-center justify-center gap-1 ${
+                                      currentMode === opt.id
+                                        ? opt.activeClass
+                                        : 'bg-slate-900 hover:bg-slate-800 text-slate-300 border-slate-800'
+                                    }`}
+                                  >
+                                    <span>{opt.label}</span>
+                                  </button>
+                                ))}
+                              </div>
+
+                              {/* Active Modules Pills */}
+                              <div className="flex items-center flex-wrap gap-1 pt-1">
+                                {[
+                                  { key: 'loyalty', label: 'الولاء والبطاقات', on: currentMods.loyalty },
+                                  { key: 'pos', label: 'الكاشير POS', on: currentMods.pos },
+                                  { key: 'orders', label: 'الطلبات والمنيو', on: currentMods.orders },
+                                  { key: 'bookings', label: 'الحجوزات', on: currentMods.bookings },
+                                  { key: 'kds', label: 'المطبخ KDS', on: currentMods.kds },
+                                  { key: 'drivers', label: 'السائقين', on: currentMods.drivers },
+                                  { key: 'inventory', label: 'المخزون', on: currentMods.inventory },
+                                ].map((m) => (
+                                  <span
+                                    key={m.key}
+                                    className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border ${
+                                      m.on
+                                        ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                                        : 'bg-slate-900 text-slate-500 border-slate-800 line-through'
+                                    }`}
+                                  >
+                                    {m.on ? '✓ ' : '✕ '}
+                                    {m.label}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        })()}
 
                         {/* Admin Account & Owner Info Strip */}
                         <div className="p-3.5 rounded-2xl bg-amber-500/5 border border-amber-500/20 space-y-2.5">
@@ -1037,28 +1338,37 @@ FROM public.tenants;`);
                       </div>
 
                       {/* Sovereign Control Actions Bar */}
-                      <div className="p-4 bg-slate-950/80 border-t border-slate-800 flex items-center justify-between gap-3">
+                      <div className="p-4 bg-slate-950/80 border-t border-slate-800 flex items-center justify-between gap-2 flex-wrap">
                         {/* Kill Switch Toggle */}
                         <button
                           onClick={() => handleKillSwitchToggle(tenant)}
                           disabled={actionLoading === `killswitch-${tenant.id}`}
-                          className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 transition ${
+                          className={`px-3.5 py-2.5 rounded-xl font-bold text-xs flex items-center gap-1.5 transition ${
                             isSuspended
                               ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-600/20'
                               : 'bg-rose-600/90 hover:bg-rose-600 text-white shadow-lg shadow-rose-600/20'
                           }`}
                         >
                           <Power className="w-4 h-4" />
-                          <span>{isSuspended ? 'إعادة تفعيل الوكيل' : 'Kill Switch (إيقاف فوري)'}</span>
+                          <span>{isSuspended ? 'إعادة تفعيل الوكيل' : 'إيقاف فوري'}</span>
                         </button>
 
                         <div className="flex items-center gap-2">
                           <button
-                            onClick={() => openEditModal(tenant)}
-                            className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold flex items-center gap-1.5 border border-slate-700 transition"
+                            type="button"
+                            onClick={() => openTenantStoresModal(tenant)}
+                            className="px-3 py-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-xs font-bold flex items-center gap-1.5 border border-amber-500/30 transition"
                           >
-                            <Palette className="w-4 h-4 text-amber-400" />
-                            <span>تخصيص الهوية والنطاق</span>
+                            <Store className="w-4 h-4 text-amber-400" />
+                            <span>متاجر الوكيل ({tenant.stores_count || 0})</span>
+                          </button>
+
+                          <button
+                            onClick={() => openEditModal(tenant)}
+                            className="px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold flex items-center gap-1.5 border border-slate-700 transition"
+                          >
+                            <Sliders className="w-4 h-4 text-amber-400" />
+                            <span>الهوية والموديل</span>
                           </button>
 
                           <a
@@ -1638,6 +1948,109 @@ FROM public.tenants;`);
                 </div>
               </div>
 
+              {/* Section 1.5: Sovereign Operating Model & Module License */}
+              <div className="p-4 rounded-2xl bg-slate-950/90 border border-emerald-500/30 space-y-3.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-black text-emerald-400 flex items-center gap-1.5">
+                    <Sliders className="w-3.5 h-3.5" />
+                    <span>2. موديل التشغيل ورخصة الأنظمة للوكيل (Sovereign Operating Model)</span>
+                  </span>
+                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 font-bold">
+                    تحكم سيادي من منصة الأثر
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {[
+                    {
+                      id: 'loyalty_only' as TenantOperatingMode,
+                      title: '🎁 ولاء وبطاقات فقط',
+                      desc: 'محفظة أبل/قوقل + نقاط وأختام وماسح',
+                      tagline: 'منظومة الولاء والبطاقات الرقمية الذكية',
+                    },
+                    {
+                      id: 'pos_only' as TenantOperatingMode,
+                      title: '🧾 مبيعات وكاشير فقط',
+                      desc: 'كاشير + طلبات + مطبخ + مخزون',
+                      tagline: 'منظومة نقاط البيع والكاشير السحابية الذكية',
+                    },
+                    {
+                      id: 'full' as TenantOperatingMode,
+                      title: '👑 شامل (ولاء + مبيعات)',
+                      desc: 'كامل أنظمة الولاء والكاشير معاً',
+                      tagline: 'منظومة الولاء ونقاط البيع السحابية الذكية',
+                    },
+                    {
+                      id: 'custom' as TenantOperatingMode,
+                      title: '🎛️ تخصيص بالوحدات',
+                      desc: 'اختيار يدوي لكل نظام فرعي',
+                      tagline: createFormData.tagline,
+                    },
+                  ].map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() =>
+                        setCreateFormData({
+                          ...createFormData,
+                          operating_mode: m.id,
+                          allowed_modules: resolveAllowedModulesForMode(m.id, createFormData.allowed_modules),
+                          tagline: m.tagline,
+                        })
+                      }
+                      className={`p-2.5 rounded-xl border text-right transition flex flex-col justify-between ${
+                        createFormData.operating_mode === m.id
+                          ? 'bg-emerald-500/20 border-emerald-400 text-white shadow-md'
+                          : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      <span className="text-xs font-black block">{m.title}</span>
+                      <span className="text-[10px] text-slate-400 mt-1 block leading-tight">{m.desc}</span>
+                    </button>
+                  ))}
+                </div>
+
+                {/* Individual 7 Modules Toggles */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+                  {[
+                    { key: 'loyalty' as keyof TenantAllowedModules, label: '🎁 الولاء والبطاقات' },
+                    { key: 'pos' as keyof TenantAllowedModules, label: '🧾 الكاشير والورديات' },
+                    { key: 'orders' as keyof TenantAllowedModules, label: '🛍️ الطلبات والمنيو' },
+                    { key: 'bookings' as keyof TenantAllowedModules, label: '📅 الحجوزات والمواعيد' },
+                    { key: 'kds' as keyof TenantAllowedModules, label: '🖥️ شاشة المطبخ KDS' },
+                    { key: 'drivers' as keyof TenantAllowedModules, label: '🚚 أسطول السائقين' },
+                    { key: 'inventory' as keyof TenantAllowedModules, label: '📦 المخزون والوصفات' },
+                  ].map((mod) => {
+                    const isOn = createFormData.allowed_modules[mod.key];
+                    return (
+                      <button
+                        key={mod.key}
+                        type="button"
+                        onClick={() => {
+                          const nextMods = {
+                            ...createFormData.allowed_modules,
+                            [mod.key]: !isOn,
+                          };
+                          setCreateFormData({
+                            ...createFormData,
+                            operating_mode: 'custom',
+                            allowed_modules: nextMods,
+                          });
+                        }}
+                        className={`px-2.5 py-2 rounded-xl border text-[11px] font-bold flex items-center justify-between transition ${
+                          isOn
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                            : 'bg-slate-900 text-slate-500 border-slate-800'
+                        }`}
+                      >
+                        <span className="truncate">{mod.label}</span>
+                        <span>{isOn ? '✅' : '🔒'}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Section 2: Owner & Manager Credentials (Saved in DB + Auth) */}
               <div className="p-4 rounded-2xl bg-amber-500/5 border border-amber-500/25 space-y-3.5">
                 <div className="flex items-center justify-between">
@@ -2202,6 +2615,103 @@ FROM public.tenants;`);
                 />
               </div>
 
+              {/* 🎛️ Sovereign Operating Model & Allowed Modules Selector */}
+              <div className="p-3.5 rounded-2xl bg-slate-950 border border-emerald-500/30 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-black text-emerald-400 flex items-center gap-1.5">
+                    <Sliders className="w-3.5 h-3.5" />
+                    <span>موديل التشغيل ورخصة الأنظمة للوكيل</span>
+                  </span>
+                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 font-bold">
+                    ينعكس فوراً على الوكيل ومتاجره
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {[
+                    {
+                      id: 'loyalty_only' as TenantOperatingMode,
+                      title: '🎁 ولاء فقط',
+                      desc: 'محفظة + نقاط وماسح',
+                    },
+                    {
+                      id: 'pos_only' as TenantOperatingMode,
+                      title: '🧾 مبيعات وكاشير',
+                      desc: 'كاشير + طلبات + مطبخ',
+                    },
+                    {
+                      id: 'full' as TenantOperatingMode,
+                      title: '👑 شامل الكل',
+                      desc: 'ولاء + مبيعات وكاشير',
+                    },
+                    {
+                      id: 'custom' as TenantOperatingMode,
+                      title: '🎛️ مخصص',
+                      desc: 'تحديد يدوي للوحدات',
+                    },
+                  ].map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() =>
+                        setEditFormData({
+                          ...editFormData,
+                          operating_mode: m.id,
+                          allowed_modules: resolveAllowedModulesForMode(m.id, editFormData.allowed_modules),
+                        })
+                      }
+                      className={`p-2 rounded-xl border text-right transition ${
+                        editFormData.operating_mode === m.id
+                          ? 'bg-emerald-500/20 border-emerald-400 text-white'
+                          : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      <span className="text-xs font-black block">{m.title}</span>
+                      <span className="text-[10px] text-slate-400 mt-0.5 block">{m.desc}</span>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-1">
+                  {[
+                    { key: 'loyalty' as keyof TenantAllowedModules, label: '🎁 الولاء' },
+                    { key: 'pos' as keyof TenantAllowedModules, label: '🧾 الكاشير' },
+                    { key: 'orders' as keyof TenantAllowedModules, label: '🛍️ الطلبات' },
+                    { key: 'bookings' as keyof TenantAllowedModules, label: '📅 الحجوزات' },
+                    { key: 'kds' as keyof TenantAllowedModules, label: '🖥️ المطبخ' },
+                    { key: 'drivers' as keyof TenantAllowedModules, label: '🚚 السائقين' },
+                    { key: 'inventory' as keyof TenantAllowedModules, label: '📦 المخزون' },
+                  ].map((mod) => {
+                    const isOn = editFormData.allowed_modules[mod.key];
+                    return (
+                      <button
+                        key={mod.key}
+                        type="button"
+                        onClick={() => {
+                          const nextMods = {
+                            ...editFormData.allowed_modules,
+                            [mod.key]: !isOn,
+                          };
+                          setEditFormData({
+                            ...editFormData,
+                            operating_mode: 'custom',
+                            allowed_modules: nextMods,
+                          });
+                        }}
+                        className={`px-2 py-1.5 rounded-xl border text-[11px] font-bold flex items-center justify-between transition ${
+                          isOn
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                            : 'bg-slate-900 text-slate-500 border-slate-800'
+                        }`}
+                      >
+                        <span className="truncate">{mod.label}</span>
+                        <span>{isOn ? '✅' : '🔒'}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Logo Upload with Canvas Compression & Zero-Flicker Preview */}
               <div className="space-y-2 p-3.5 rounded-2xl bg-slate-950 border border-slate-800">
                 <div className="flex items-center justify-between">
@@ -2556,6 +3066,216 @@ FROM public.tenants;`);
               >
                 <Copy className="w-4 h-4" />
                 <span>نسخ للحافظة</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* 🏪 MODAL: SOVEREIGN AGENT STORES GOVERNANCE (إدارة متاجر الوكيل مباشرة) */}
+      {/* ========================================================================= */}
+      {showStoresModal && storesModalTenant && (
+        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-3xl w-full p-6 space-y-5 shadow-2xl animate-in zoom-in-95 max-h-[92vh] overflow-y-auto my-auto">
+            <div className="flex items-center justify-between pb-4 border-b border-slate-800">
+              <div className="flex items-center gap-3">
+                <div className="p-2.5 rounded-2xl bg-amber-500/20 text-amber-400">
+                  <Store className="w-6 h-6" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-black text-white">
+                    إدارة متاجر وكالة: {storesModalTenant.name}
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    التحكم المباشر من منصة الأثر السحابية بموديل تشغيل وحالة كل متجر تابع للوكيل ({tenantStores.length} متجر)
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowStoresModal(false)}
+                className="p-1.5 rounded-xl bg-slate-800 text-slate-400 hover:text-white"
+              >
+                <XCircle className="w-5 h-5" />
+              </button>
+            </div>
+
+            {loadingTenantStores ? (
+              <div className="py-16 flex flex-col items-center justify-center text-slate-400">
+                <Loader2 className="w-8 h-8 animate-spin text-amber-400 mb-3" />
+                <p className="text-sm">جاري جلب متاجر الوكيل من قاعدة البيانات المركزية...</p>
+              </div>
+            ) : tenantStores.length === 0 ? (
+              <div className="p-10 rounded-2xl bg-slate-950 border border-slate-800 text-center space-y-2">
+                <Store className="w-10 h-10 text-slate-600 mx-auto" />
+                <h4 className="text-sm font-bold text-white">لا توجد متاجر مسجلة تحت هذا الوكيل بعد</h4>
+                <p className="text-xs text-slate-400">
+                  يمكن للوكيل إنشاء متاجره من لوحة الوكالة، وستظهر هنا تلقائياً للتحكم السيادي بها.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {tenantStores.map((st) => {
+                  const fs = st.fulfillment_settings || {};
+                  const isLoyaltyOnly =
+                    fs.business_type === 'retail_loyalty' ||
+                    (fs.owner_enable_loyalty !== false &&
+                      fs.owner_enable_pos === false &&
+                      fs.owner_enable_orders === false &&
+                      fs.owner_enable_bookings === false);
+                  const isPosOnly = fs.owner_enable_loyalty === false && fs.owner_enable_pos !== false;
+                  const storeModeLabel = isLoyaltyOnly
+                    ? '🎁 ولاء وبطاقات فقط'
+                    : isPosOnly
+                    ? '🧾 مبيعات وكاشير فقط'
+                    : '👑 شامل (ولاء + مبيعات)';
+                  const isUpdating = updatingStoreId === st.id;
+                  const isStoreSuspended = st.status === 'suspended';
+
+                  const modStates = {
+                    loyalty: !isPosOnly && fs.owner_enable_loyalty !== false,
+                    pos: !isLoyaltyOnly && fs.owner_enable_pos !== false,
+                    orders: !isLoyaltyOnly && fs.owner_enable_orders !== false,
+                    bookings: !isLoyaltyOnly && fs.owner_enable_bookings !== false,
+                    kds: !isLoyaltyOnly && fs.owner_enable_kds !== false,
+                    drivers: !isLoyaltyOnly && fs.owner_enable_drivers !== false,
+                    inventory: !isLoyaltyOnly && fs.owner_enable_inventory !== false,
+                  };
+
+                  return (
+                    <div
+                      key={st.id}
+                      className={`p-4 rounded-2xl border transition space-y-3.5 ${
+                        isStoreSuspended
+                          ? 'bg-rose-950/10 border-rose-500/40'
+                          : 'bg-slate-950/90 border-slate-800'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-3 flex-wrap">
+                        <div className="flex items-center gap-3">
+                          <div className="w-11 h-11 rounded-xl bg-slate-900 border border-slate-800 p-1 flex items-center justify-center overflow-hidden">
+                            <TenantLogo url={st.logo_url} name={st.name} primaryColor={storesModalTenant.primary_color_hex} />
+                          </div>
+                          <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <h4 className="text-sm font-black text-white">{st.name}</h4>
+                              {st.store_code && (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-mono">
+                                  {st.store_code}
+                                </span>
+                              )}
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-300 font-mono">
+                                /{st.slug}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                                  isStoreSuspended
+                                    ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                                    : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                }`}
+                              >
+                                {isStoreSuspended ? 'موقوف إدارياً' : 'نشط'}
+                              </span>
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                {storeModeLabel}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-400 mt-0.5">
+                              المدير: {st.manager_name || 'غير محدد'} • التواصل: {st.manager_contact || '—'}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <a
+                            href={`http://localhost:3000/?tenant=${storesModalTenant.slug}&store=${st.slug}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-bold flex items-center gap-1 border border-slate-700"
+                          >
+                            <span>فتح المتجر</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                          <button
+                            type="button"
+                            disabled={isUpdating}
+                            onClick={() => handleMasterStoreStatusToggle(st)}
+                            className={`px-3 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-1 transition ${
+                              isStoreSuspended
+                                ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                                : 'bg-rose-600/80 hover:bg-rose-600 text-white'
+                            }`}
+                          >
+                            <Power className="w-3.5 h-3.5" />
+                            <span>{isStoreSuspended ? 'تفعيل المتجر' : 'إيقاف المتجر'}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* 1-Click Store Operating Mode Switcher */}
+                      <div className="grid grid-cols-3 gap-2">
+                        {[
+                          { id: 'loyalty_only' as const, label: '🎁 تحويل إلى: ولاء فقط', active: isLoyaltyOnly },
+                          { id: 'pos_only' as const, label: '🧾 تحويل إلى: مبيعات وكاشير فقط', active: isPosOnly },
+                          { id: 'full' as const, label: '👑 تحويل إلى: شامل الكل', active: !isLoyaltyOnly && !isPosOnly },
+                        ].map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            disabled={isUpdating}
+                            onClick={() => handleMasterStoreModeChange(st, m.id)}
+                            className={`py-1.5 px-2.5 rounded-xl border text-[11px] font-bold transition ${
+                              m.active
+                                ? 'bg-amber-500 text-slate-950 border-amber-400 font-black'
+                                : 'bg-slate-900 hover:bg-slate-800 text-slate-300 border-slate-800'
+                            }`}
+                          >
+                            {m.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* 7 Individual Modules Toggles for this Store */}
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                        {[
+                          { key: 'loyalty' as const, label: '🎁 الولاء والبطاقات', on: modStates.loyalty },
+                          { key: 'pos' as const, label: '🧾 الكاشير POS', on: modStates.pos },
+                          { key: 'orders' as const, label: '🛍️ الطلبات والمنيو', on: modStates.orders },
+                          { key: 'bookings' as const, label: '📅 الحجوزات', on: modStates.bookings },
+                          { key: 'kds' as const, label: '🖥️ المطبخ KDS', on: modStates.kds },
+                          { key: 'drivers' as const, label: '🚚 السائقين', on: modStates.drivers },
+                          { key: 'inventory' as const, label: '📦 المخزون', on: modStates.inventory },
+                        ].map((mod) => (
+                          <button
+                            key={mod.key}
+                            type="button"
+                            disabled={isUpdating}
+                            onClick={() => handleMasterStoreModuleToggle(st, mod.key, !mod.on)}
+                            className={`px-2.5 py-1.5 rounded-xl border text-[10px] font-bold flex items-center justify-between transition ${
+                              mod.on
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                : 'bg-slate-900 text-slate-500 border-slate-800'
+                            }`}
+                          >
+                            <span>{mod.label}</span>
+                            <span>{mod.on ? '✅' : '🔒'}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="pt-3 flex items-center justify-end border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setShowStoresModal(false)}
+                className="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold"
+              >
+                إغلاق
               </button>
             </div>
           </div>

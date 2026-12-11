@@ -1,6 +1,14 @@
 import React, { useState, useMemo } from 'react';
 import { Store, StoreStaff, StoreBranch } from '../types';
-import { LoyaltyService } from '../lib/supabase';
+import {
+  renderSalesReceiptPng,
+  downloadReceiptPng,
+  sendReceiptPngViaWhatsApp,
+  formatReceiptDateTime,
+  isWalkInPlaceholderPhone,
+  canNativeShareFiles,
+  resolveReceiptBranchContact,
+} from '../lib/receiptImageGenerator';
 import {
   Receipt,
   Search,
@@ -16,6 +24,7 @@ import {
   Car,
   Utensils,
   RefreshCw,
+  Download,
 } from 'lucide-react';
 
 interface CashierRecentReceiptsModalProps {
@@ -24,6 +33,7 @@ interface CashierRecentReceiptsModalProps {
   store: Store;
   activeStaff: StoreStaff;
   activeBranch: StoreBranch | null;
+  storeBranches?: StoreBranch[];
   orders: any[];
   onReprintReceipt: (order: any) => void;
   onOpenRefundForOrder?: (order: any) => void;
@@ -35,11 +45,16 @@ export const CashierRecentReceiptsModal: React.FC<CashierRecentReceiptsModalProp
   store,
   activeStaff,
   activeBranch,
+  storeBranches = [],
   orders,
   onReprintReceipt,
   onOpenRefundForOrder,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
+  const [phonePromptOrderId, setPhonePromptOrderId] = useState<string | null>(null);
+  const [promptPhoneValue, setPromptPhoneValue] = useState('');
+  const [pngStatusMsg, setPngStatusMsg] = useState<string | null>(null);
 
   // Filter orders by search query and sort newest first
   const filteredOrders = useMemo(() => {
@@ -61,11 +76,74 @@ export const CashierRecentReceiptsModal: React.FC<CashierRecentReceiptsModalProp
     return list.slice(0, 50);
   }, [orders, searchQuery]);
 
-  // Handle WhatsApp
-  const handleShareWhatsApp = (order: any) => {
-    const phone = order.customer_phone || '';
-    const url = LoyaltyService.generateCustomerOrderWhatsAppUrl(store, order, phone);
-    window.open(url, '_blank');
+  const normalizeOrderForPng = (ord: any) => {
+    const contact = resolveReceiptBranchContact(ord, activeBranch, storeBranches);
+    return {
+      ...ord,
+      branch_name: ord.branch_name || activeBranch?.name || 'الفرع الرئيسي',
+      branch_address: ord.branch_address || contact.branchAddress,
+      branch_phone: ord.branch_phone || contact.branchPhone,
+      total_amount: ord.total_amount ?? ord.total_price ?? 0,
+      subtotal: ord.subtotal ?? ord.total_amount ?? ord.total_price ?? 0,
+    };
+  };
+
+  // Handle WhatsApp PNG
+  const handleShareWhatsApp = async (
+    order: any,
+    phoneOverride?: string,
+    preferNativeShare = false
+  ) => {
+    const orderKey = order.id || order.order_number;
+    const targetPhone = phoneOverride ?? order.customer_phone ?? '';
+    if (!preferNativeShare && isWalkInPlaceholderPhone(targetPhone)) {
+      setPhonePromptOrderId(orderKey);
+      setPromptPhoneValue('');
+      return;
+    }
+
+    setBusyOrderId(orderKey);
+    setPngStatusMsg(null);
+    try {
+      const blob = await renderSalesReceiptPng(store, normalizeOrderForPng(order), {
+        activeBranch,
+        branches: storeBranches,
+      });
+      const result = await sendReceiptPngViaWhatsApp({
+        blob,
+        filename: `invoice-${order.order_number || 'pos'}.png`,
+        phone: targetPhone,
+        title: `فاتورة ${store.name}`,
+        preferNativeShare,
+      });
+      if (result === 'copied_and_opened_wa') {
+        setPngStatusMsg('✅ تم نسخ صورة الفاتورة (PNG) وفتح محادثة العميل — اضغط لصق (Ctrl+V) لإرسالها!');
+      } else if (result === 'downloaded_and_opened_wa') {
+        setPngStatusMsg('📥 تم تحميل صورة الفاتورة (PNG) وفتح محادثة العميل — أرفقها في المحادثة.');
+      }
+      setPhonePromptOrderId(null);
+      setPromptPhoneValue('');
+    } catch (err) {
+      console.error('Failed to export receipt PNG', err);
+      setPngStatusMsg('تعذر تجهيز صورة الفاتورة حالياً.');
+    } finally {
+      setBusyOrderId(null);
+    }
+  };
+
+  const handleDownloadPng = async (order: any) => {
+    const orderKey = order.id || order.order_number;
+    setBusyOrderId(orderKey);
+    try {
+      const blob = await renderSalesReceiptPng(store, normalizeOrderForPng(order), {
+        activeBranch,
+        branches: storeBranches,
+      });
+      downloadReceiptPng(blob, `invoice-${order.order_number || 'pos'}.png`);
+      setPngStatusMsg('📥 تم تحميل صورة الفاتورة (PNG) بنجاح.');
+    } finally {
+      setBusyOrderId(null);
+    }
   };
 
   if (!isOpen) return null;
@@ -116,6 +194,11 @@ export const CashierRecentReceiptsModal: React.FC<CashierRecentReceiptsModalProp
 
         {/* Orders List */}
         <div className="p-4 overflow-y-auto space-y-2.5 flex-1">
+          {pngStatusMsg && (
+            <div className="p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-bold">
+              {pngStatusMsg}
+            </div>
+          )}
           {filteredOrders.length === 0 ? (
             <div className="text-center py-12 space-y-2">
               <Receipt className="w-10 h-10 text-slate-600 mx-auto" />
@@ -204,8 +287,8 @@ export const CashierRecentReceiptsModal: React.FC<CashierRecentReceiptsModalProp
                         )}
                       </span>
                       <span className="text-slate-600">•</span>
-                      <span className="text-slate-500 font-mono">
-                        {new Date(ord.created_at).toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit' })}
+                      <span className="text-slate-400 font-mono" dir="ltr">
+                        {formatReceiptDateTime(ord.created_at).fullStr}
                       </span>
                     </div>
                   </div>
@@ -223,12 +306,24 @@ export const CashierRecentReceiptsModal: React.FC<CashierRecentReceiptsModalProp
 
                     <button
                       type="button"
+                      disabled={busyOrderId === (ord.id || ord.order_number)}
                       onClick={() => handleShareWhatsApp(ord)}
-                      className="py-1.5 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 text-xs font-bold flex items-center justify-center gap-1.5 transition"
-                      title="إرسال الفاتورة عبر واتساب"
+                      className="py-1.5 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-50 text-emerald-300 border border-emerald-500/30 text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                      title="إرسال الفاتورة PNG عبر واتساب"
                     >
                       <Share2 className="w-3.5 h-3.5" />
-                      <span>واتساب</span>
+                      <span>{busyOrderId === (ord.id || ord.order_number) ? '...' : 'واتساب PNG'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={busyOrderId === (ord.id || ord.order_number)}
+                      onClick={() => handleDownloadPng(ord)}
+                      className="py-1.5 px-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-slate-200 border border-slate-700 text-xs font-bold flex items-center justify-center gap-1 transition"
+                      title="تحميل الفاتورة PNG"
+                    >
+                      <Download className="w-3.5 h-3.5 text-amber-400" />
+                      <span>PNG</span>
                     </button>
 
                     {!isRefunded && onOpenRefundForOrder && (
@@ -246,6 +341,46 @@ export const CashierRecentReceiptsModal: React.FC<CashierRecentReceiptsModalProp
                       </button>
                     )}
                   </div>
+
+                  {phonePromptOrderId === (ord.id || ord.order_number) && (
+                    <div className="p-2.5 rounded-xl bg-emerald-950/40 border border-emerald-500/30 space-y-2">
+                      <div className="flex gap-2">
+                        <input
+                          type="tel"
+                          dir="ltr"
+                          placeholder="05XXXXXXXX"
+                          value={promptPhoneValue}
+                          onChange={(e) => setPromptPhoneValue(e.target.value)}
+                          className="flex-1 bg-slate-950 border border-slate-700 focus:border-emerald-400 rounded-lg px-2.5 py-1 text-xs text-white font-mono outline-none"
+                          autoFocus
+                        />
+                        <button
+                          type="button"
+                          disabled={busyOrderId === (ord.id || ord.order_number)}
+                          onClick={() => handleShareWhatsApp(ord, promptPhoneValue)}
+                          className="px-3 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-black font-bold text-xs"
+                        >
+                          إرسال PNG 🚀
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPhonePromptOrderId(null)}
+                          className="px-2 py-1 rounded-lg bg-slate-800 text-slate-400 text-xs"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                      {canNativeShareFiles() && (
+                        <button
+                          type="button"
+                          onClick={() => handleShareWhatsApp(ord, undefined, true)}
+                          className="w-full py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-200 text-[11px] font-bold"
+                        >
+                          مشاركة ملف PNG مباشرة
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })

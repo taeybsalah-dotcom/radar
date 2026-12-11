@@ -1,6 +1,16 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Store, StoreStaff, StoreBranch, POSShift, POSRefund, POSRefundItem } from '../types';
 import { LoyaltyService, cleanBranchUUID } from '../lib/supabase';
+import { getActiveTenantConfig } from '../config/tenant';
+import {
+  renderCreditNotePng,
+  downloadReceiptPng,
+  sendReceiptPngViaWhatsApp,
+  formatReceiptDateTime,
+  isWalkInPlaceholderPhone,
+  getStoreCrNumber,
+  resolveReceiptBranchContact,
+} from '../lib/receiptImageGenerator';
 import { playBeepSound } from '../lib/sound';
 import { QRCodeSVG } from 'qrcode.react';
 import {
@@ -24,12 +34,14 @@ import {
   Plus,
   Minus,
   Trash2,
+  Download,
 } from 'lucide-react';
 
 interface CashierRefundModalProps {
   store: Store;
   activeStaff: StoreStaff;
   activeBranch: StoreBranch | null;
+  storeBranches?: StoreBranch[];
   activeShift: POSShift | null;
   isOpen: boolean;
   onClose: () => void;
@@ -40,6 +52,7 @@ export const CashierRefundModal: React.FC<CashierRefundModalProps> = ({
   store,
   activeStaff,
   activeBranch,
+  storeBranches = [],
   activeShift,
   isOpen,
   onClose,
@@ -67,6 +80,60 @@ export const CashierRefundModal: React.FC<CashierRefundModalProps> = ({
   const [processing, setProcessing] = useState(false);
   const [processedRefund, setProcessedRefund] = useState<POSRefund | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [isExportingRefundPng, setIsExportingRefundPng] = useState(false);
+  const [refundPngNotice, setRefundPngNotice] = useState<string | null>(null);
+  const [isRefundWaInputOpen, setIsRefundWaInputOpen] = useState(false);
+  const [refundWaPhone, setRefundWaPhone] = useState('');
+
+  const handleSendRefundPngWhatsApp = async (phoneOverride?: string) => {
+    if (!processedRefund || isExportingRefundPng) return;
+    const targetPhone = phoneOverride ?? refundWaPhone.trim() ?? processedRefund.customer_phone ?? '';
+    if (isWalkInPlaceholderPhone(targetPhone)) {
+      setIsRefundWaInputOpen(true);
+      return;
+    }
+    setIsExportingRefundPng(true);
+    setRefundPngNotice(null);
+    try {
+      const blob = await renderCreditNotePng(store, processedRefund, {
+        activeBranch,
+        branches: storeBranches,
+      });
+      const res = await sendReceiptPngViaWhatsApp({
+        blob,
+        filename: `credit-note-${processedRefund.credit_note_number || 'pos'}.png`,
+        phone: targetPhone,
+        title: `إشعار دائن - ${store.name}`,
+      });
+      if (res === 'copied_and_opened_wa') {
+        setRefundPngNotice('✅ تم نسخ صورة الإشعار الدائن (PNG) وفتح محادثة العميل — اضغط لصق (Ctrl+V) لإرسالها!');
+      } else if (res === 'downloaded_and_opened_wa') {
+        setRefundPngNotice('📥 تم تحميل صورة الإشعار الدائن (PNG) وفتح محادثة العميل — أرفق الصورة في المحادثة.');
+      }
+      setIsRefundWaInputOpen(false);
+      setRefundWaPhone('');
+    } catch (err) {
+      console.error('Failed to send refund PNG via WhatsApp', err);
+      setRefundPngNotice('تعذر تجهيز صورة الإشعار حالياً.');
+    } finally {
+      setIsExportingRefundPng(false);
+    }
+  };
+
+  const handleDownloadRefundPng = async () => {
+    if (!processedRefund || isExportingRefundPng) return;
+    setIsExportingRefundPng(true);
+    try {
+      const blob = await renderCreditNotePng(store, processedRefund, {
+        activeBranch,
+        branches: storeBranches,
+      });
+      downloadReceiptPng(blob, `credit-note-${processedRefund.credit_note_number || 'pos'}.png`);
+      setRefundPngNotice('📥 تم تحميل صورة الإشعار الدائن (PNG) على جهازك.');
+    } finally {
+      setIsExportingRefundPng(false);
+    }
+  };
 
   // Print ref
   const printReceiptRef = useRef<HTMLDivElement>(null);
@@ -732,6 +799,30 @@ export const CashierRefundModal: React.FC<CashierRefundModalProps> = ({
                   {processedRefund.branch_name && (
                     <p className="text-[10px] text-slate-600">فرع: {processedRefund.branch_name}</p>
                   )}
+                  {(() => {
+                    const refundBranchContact = resolveReceiptBranchContact(
+                      processedRefund,
+                      activeBranch,
+                      storeBranches
+                    );
+                    return (
+                      <>
+                        {refundBranchContact.branchAddress && (
+                          <p className="text-[10px] text-slate-600 leading-snug">
+                            {refundBranchContact.branchAddress}
+                          </p>
+                        )}
+                        {refundBranchContact.branchPhone && (
+                          <p className="text-[10px] font-mono text-slate-700">
+                            جوال الفرع: <span dir="ltr">{refundBranchContact.branchPhone}</span>
+                          </p>
+                        )}
+                      </>
+                    );
+                  })()}
+                  {getStoreCrNumber(store) && (
+                    <p className="text-[10px] text-slate-700 font-bold">السجل التجاري: {getStoreCrNumber(store)}</p>
+                  )}
                   {Number(processedRefund.tax_amount) > 0 && store.tax_number && (
                     <p className="text-[10px] text-slate-700 font-bold">الرقم الضريبي: {store.tax_number}</p>
                   )}
@@ -759,12 +850,8 @@ export const CashierRefundModal: React.FC<CashierRefundModalProps> = ({
                   </div>
                   <div className="flex justify-between">
                     <span>تاريخ الاسترجاع:</span>
-                    <span>
-                      {new Date(processedRefund.created_at).toLocaleDateString('ar-SA')} -{' '}
-                      {new Date(processedRefund.created_at).toLocaleTimeString('ar-SA', {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
+                    <span dir="ltr">
+                      {formatReceiptDateTime(processedRefund.created_at).fullStr}
                     </span>
                   </div>
                   {processedRefund.cashier_name && (
@@ -853,31 +940,87 @@ export const CashierRefundModal: React.FC<CashierRefundModalProps> = ({
                 )}
 
                 <div className="text-center text-[9px] text-slate-500 pt-1">
-                  Radar Cloud POS & Loyalty System
+                  {getActiveTenantConfig().brandName} Cloud POS
                 </div>
               </div>
 
+              {refundPngNotice && (
+                <div className="p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-bold text-right">
+                  {refundPngNotice}
+                </div>
+              )}
+
+              {store.enable_pos_whatsapp_receipt !== false && isRefundWaInputOpen && (
+                <div className="p-3 bg-emerald-950/40 border border-emerald-500/40 rounded-2xl space-y-2 text-right">
+                  <label className="text-[11px] font-bold text-emerald-300 block">
+                    أدخل رقم جوال العميل لإرسال صورة الإشعار الدائن (PNG):
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="tel"
+                      dir="ltr"
+                      placeholder="05XXXXXXXX"
+                      value={refundWaPhone}
+                      onChange={(e) => setRefundWaPhone(e.target.value)}
+                      className="flex-1 bg-slate-950 border border-slate-700 focus:border-emerald-400 rounded-xl px-3 py-1.5 text-xs text-white font-mono outline-none"
+                      autoFocus
+                    />
+                    <button
+                      type="button"
+                      disabled={isExportingRefundPng}
+                      onClick={() => handleSendRefundPngWhatsApp(refundWaPhone)}
+                      className="px-3.5 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-black font-bold text-xs rounded-xl transition"
+                    >
+                      إرسال PNG 🚀
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsRefundWaInputOpen(false)}
+                      className="px-2.5 py-1.5 bg-slate-800 text-slate-400 text-xs rounded-xl"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Action Buttons */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2">
                 <button
                   type="button"
                   onClick={handlePrintCreditNote}
                   className="py-3 px-4 rounded-2xl bg-white hover:bg-slate-100 text-slate-900 font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg transition"
                 >
                   <Printer className="w-4 h-4 text-slate-900" />
-                  <span>طباعة الإشعار الدائن (Print 80mm)</span>
+                  <span>طباعة (80mm)</span>
                 </button>
 
-                {store.enable_pos_whatsapp_receipt && processedRefund.customer_phone ? (
-                  <a
-                    href={LoyaltyService.generateCreditNoteWhatsAppUrl(store, processedRefund)}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="py-3 px-4 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/30 transition text-center"
+                <button
+                  type="button"
+                  disabled={isExportingRefundPng}
+                  onClick={handleDownloadRefundPng}
+                  className="py-3 px-4 rounded-2xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition"
+                >
+                  <Download className="w-4 h-4 text-amber-400" />
+                  <span>تحميل PNG</span>
+                </button>
+
+                {store.enable_pos_whatsapp_receipt !== false ? (
+                  <button
+                    type="button"
+                    disabled={isExportingRefundPng}
+                    onClick={() => {
+                      if (!isWalkInPlaceholderPhone(processedRefund.customer_phone)) {
+                        handleSendRefundPngWhatsApp(processedRefund.customer_phone || undefined);
+                      } else {
+                        setIsRefundWaInputOpen(true);
+                      }
+                    }}
+                    className="py-3 px-4 rounded-2xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/30 transition text-center"
                   >
                     <Send className="w-4 h-4" />
-                    <span>إرسال الإشعار للعميل عبر الواتساب</span>
-                  </a>
+                    <span>{isExportingRefundPng ? 'جاري التجهيز...' : 'واتساب PNG'}</span>
+                  </button>
                 ) : (
                   <button
                     type="button"
@@ -888,7 +1031,7 @@ export const CashierRefundModal: React.FC<CashierRefundModalProps> = ({
                     className="py-3 px-4 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition"
                   >
                     <RotateCcw className="w-4 h-4" />
-                    <span>استرجاع فاتورة أخرى</span>
+                    <span>استرجاع أخرى</span>
                   </button>
                 )}
               </div>

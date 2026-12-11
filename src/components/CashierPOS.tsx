@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Store, Customer, Tier, Privilege, DynamicQRToken, StoreStaff, CustomerCoupon, StoreBranch, POSShift, getStoreActiveModules, StoreDriver, DriverWorkStatus, StoreWalletPassConfig } from '../types';
 import { LoyaltyService, normalizePhone, getSupabaseClient, cleanBranchUUID, getTenantStoreCodePrefix } from '../lib/supabase';
 import { getActiveTenantConfig } from '../config/tenant';
+import { getBusinessTemplate } from '../config/businessTemplates';
 import { QRScannerModal } from './QRScannerModal';
 import { StaffLoginGate } from './StaffLoginGate';
 import { NotificationBell } from './NotificationBell';
@@ -71,6 +72,7 @@ import {
   Navigation,
   MapPin,
   Edit3,
+  Menu,
 } from 'lucide-react';
 import { DriverService } from '../lib/driverService';
 import { InventoryService } from '../lib/inventoryService';
@@ -192,6 +194,10 @@ export const CashierPOS: React.FC<CashierPOSProps> = ({ store, scannerOnlyMode }
 
   // 🎛️ Store Active Modules (SaaS & Merchant Settings)
   const activeModules = useMemo(() => getStoreActiveModules(store), [store]);
+  const businessTemplate = useMemo(
+    () => getBusinessTemplate(activeModules.businessType),
+    [activeModules.businessType]
+  );
   const isScannerOnly = Boolean(scannerOnlyMode) || !activeModules.pos;
 
   const [activeTab, setActiveTab] = useState<'register' | 'orders' | 'bookings' | 'scanner' | 'rewards'>(() =>
@@ -302,6 +308,7 @@ export const CashierPOS: React.FC<CashierPOSProps> = ({ store, scannerOnlyMode }
 
   // 🔑 Cashier Self-Service PIN Change State
   const [isChangePinModalOpen, setIsChangePinModalOpen] = useState(false);
+  const [isPosMenuOpen, setIsPosMenuOpen] = useState(false);
   const [changePinCurrent, setChangePinCurrent] = useState('');
   const [changePinNew, setChangePinNew] = useState('');
   const [changePinConfirm, setChangePinConfirm] = useState('');
@@ -2315,7 +2322,7 @@ ${portalUrl}`;
             تم إيقاف واجهة الكاشير لانتهاء اشتراك المتجر
           </h2>
           <p className="text-xs sm:text-sm text-slate-400 max-w-md mx-auto leading-relaxed">
-            انتهت فترة الاشتراك المخصصة لمتجر <strong className="text-white">({store.name})</strong>. تم إيقاف عمليات مسح الباركود وإضافة النقاط مؤقتاً.
+            انتهت فترة الاشتراك المخصصة لمتجر <strong className="text-white">({store.name})</strong>. تم إيقاف عمليات نقاط البيع ومسح بطاقات الولاء مؤقتاً.
           </p>
         </div>
 
@@ -2326,7 +2333,7 @@ ${portalUrl}`;
           </div>
           <div className="flex items-center space-x-2 rtl:space-x-reverse text-amber-300">
             <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>يتم استئناف الخدمة فوراً بمجرد قيام إدارة المتجر بسداد رسوم التجديد (195 ر.س).</span>
+            <span>يتم استئناف الخدمة فوراً بمجرد قيام إدارة المتجر بتجديد الاشتراك من لوحة التحكم.</span>
           </div>
         </div>
 
@@ -2352,13 +2359,16 @@ ${portalUrl}`;
   }
 
   return (
-    <div className="max-w-6xl mx-auto space-y-6 animate-fade-in pb-32 px-2 sm:px-0">
-      
-      {/* 🧭 Top POS Status Bar & Active Staff Switcher */}
+    <div
+      className={`${
+        activeTab === 'register' ? 'max-w-[1600px]' : 'max-w-6xl'
+      } mx-auto space-y-3 sm:space-y-4 animate-fade-in pb-36 lg:pb-6 px-2.5 sm:px-4 lg:pr-[88px] lg:pl-5 pt-2 sm:pt-3`}
+    >
+      {/* 🧭 Slim 1-Row Cockpit Header */}
       <div
-        className={`p-4 sm:p-5 rounded-3xl flex flex-col md:flex-row items-start md:items-center justify-between gap-4 shadow-sm border transition-colors duration-300 ${
+        className={`px-3 py-2 sm:px-4 sm:py-2.5 rounded-2xl flex items-center justify-between gap-2 shadow-sm border transition-colors duration-300 ${
           isDarkTheme
-            ? 'bg-slate-900/90 border-slate-800 shadow-xl'
+            ? 'bg-slate-900/95 border-slate-800 shadow-lg'
             : isWarmTheme
             ? 'bg-[#FCFAF6]/95 border-[#EFE6D8] shadow-sm'
             : 'bg-white/95 border-slate-200/90 shadow-sm'
@@ -2368,20 +2378,20 @@ ${portalUrl}`;
           borderRightColor: brandColors.secondary,
         }}
       >
-        {/* Right side: Store Logo + Name, with Cashier & Branch directly underneath */}
-        <div className="flex items-center space-x-3 rtl:space-x-reverse">
+        {/* Right side: Store Logo + Store Name + Branch + (Desktop Cashier Pill) */}
+        <div className="flex items-center gap-2.5 min-w-0">
           {store.logo_url ? (
             <img
               src={store.logo_url}
               alt={store.name}
-              className={`w-12 h-12 rounded-full object-cover border shrink-0 shadow-sm ${
+              className={`w-9 h-9 rounded-xl object-cover border shrink-0 shadow-xs ${
                 isDarkTheme ? 'bg-slate-950 border-slate-800' : 'bg-slate-100 border-slate-200'
               }`}
               style={{ borderColor: `${brandColors.secondary}50` }}
             />
           ) : (
             <div
-              className="w-12 h-12 rounded-full border flex items-center justify-center font-bold text-xl shrink-0 shadow-sm"
+              className="w-9 h-9 rounded-xl border flex items-center justify-center font-bold text-base shrink-0 shadow-xs"
               style={{
                 backgroundColor: brandColors.primary,
                 borderColor: brandColors.secondary,
@@ -2391,15 +2401,16 @@ ${portalUrl}`;
               ⚡
             </div>
           )}
-          <div>
-            <div className="flex items-center space-x-2 rtl:space-x-reverse">
-              <h3 className={`text-base sm:text-lg font-black tracking-tight ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>
+
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <h3 className={`text-sm sm:text-base font-black tracking-tight truncate ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>
                 {store.name}
               </h3>
               {(store.store_code || store.id) && (
                 <span
                   title="كود المتجر التعريفي السريع"
-                  className={`text-[10px] font-mono px-2 py-0.5 rounded-md border font-extrabold tracking-wider ${
+                  className={`hidden sm:inline-flex text-[10px] font-mono px-1.5 py-0.5 rounded-md border font-extrabold tracking-wider shrink-0 ${
                     isDarkTheme
                       ? 'bg-slate-800/80 border-slate-700 text-slate-300'
                       : 'bg-slate-100 border-slate-200 text-slate-700'
@@ -2409,21 +2420,25 @@ ${portalUrl}`;
                 </span>
               )}
               {isScannerOnly && (
-                <span className="text-[10px] font-black px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
-                  📷 بوابة ماسح الولاء
+                <span className="text-[10px] font-black px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 shrink-0">
+                  📷 بوابة ماسح
                 </span>
               )}
             </div>
-            
-            {/* Cashier & Branch underneath store name */}
-            <div className="flex flex-wrap items-center gap-2 text-xs mt-1">
-              <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-xs ${
-                isDarkTheme
-                  ? 'bg-slate-950/70 border-slate-800 text-slate-300'
-                  : 'bg-slate-100/90 border-slate-200 text-slate-700'
-              }`}>
-                <User className={`w-3.5 h-3.5 ${isDarkTheme ? 'text-slate-400' : 'text-slate-500'}`} />
-                <span>{isScannerOnly ? 'الموظف:' : 'الكاشير:'} <strong className={`font-bold ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>{activeStaff?.name || authenticatedCashier.name}</strong></span>
+
+            <div className="flex items-center gap-2 text-[11px] text-slate-400 truncate">
+              <span className="flex items-center gap-1 truncate">
+                <Building2 className="w-3 h-3 shrink-0" />
+                <span className="truncate font-bold">
+                  {activeBranchObj ? activeBranchObj.name : isGeneralManager ? 'كافة الفروع' : 'الفرع الرئيسي'}
+                </span>
+              </span>
+              <span className="hidden lg:inline opacity-40">•</span>
+              <span className="hidden lg:flex items-center gap-1 truncate">
+                <User className="w-3 h-3 shrink-0" />
+                <strong className={`font-bold truncate ${isDarkTheme ? 'text-slate-200' : 'text-slate-800'}`}>
+                  {activeStaff?.name || authenticatedCashier.name}
+                </strong>
                 <button
                   type="button"
                   onClick={() => {
@@ -2434,67 +2449,25 @@ ${portalUrl}`;
                     setChangePinError(null);
                     setChangePinSuccess(null);
                   }}
-                  className="text-slate-400 hover:text-amber-500 mr-1 transition"
+                  className="text-slate-400 hover:text-amber-500 mr-0.5 transition"
                   title="تغيير رمزي السري"
                 >
                   <KeyRound className="w-3 h-3" />
                 </button>
-              </div>
-
-              <div className={`flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-xs ${
-                isDarkTheme
-                  ? 'bg-slate-950/70 border-slate-800 text-slate-300'
-                  : 'bg-slate-100/90 border-slate-200 text-slate-700'
-              }`}>
-                <Building2 className={`w-3.5 h-3.5 ${isDarkTheme ? 'text-slate-400' : 'text-slate-500'}`} />
-                <span>الفرع: <strong className={`font-bold ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>{activeBranchObj ? activeBranchObj.name : isGeneralManager ? 'كافة الفروع' : 'الفرع الرئيسي'}</strong></span>
-                <span className="text-[10px] text-slate-400" title="الفرع معتمد ومقفل لوردية الكاشير">🔒</span>
-              </div>
+              </span>
             </div>
           </div>
         </div>
 
-        {/* Left side: System Controls & Integrated Logout Button */}
-        <div className="flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 text-xs">
-          <NotificationBell
-            portalName={isScannerOnly ? `ماسح الولاء (${store.name})` : `كاشير (${store.name})`}
-            portalFilter="cashier"
-            storeId={store.id}
-            userId={activeStaff?.id || authenticatedCashier?.id}
-          />
-
-          {/* 🔔 Live Audio Alert Toggle */}
-          {!isScannerOnly && (activeModules.orders || activeModules.bookings) && (
-            <button
-              type="button"
-              onClick={toggleSound}
-              className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center space-x-1.5 rtl:space-x-reverse transition shadow-sm ${
-                isSoundMuted
-                  ? isDarkTheme
-                    ? 'bg-rose-950/30 text-rose-300 border-rose-800/40 hover:bg-rose-900/40'
-                    : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
-                  : isDarkTheme
-                  ? 'bg-emerald-950/30 text-emerald-300 border-emerald-800/40 hover:bg-emerald-900/40 shadow-[0_0_12px_rgba(16,185,129,0.2)]'
-                  : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-              }`}
-              title={isSoundMuted ? 'تفعيل جرس التنبيه الصوتي' : 'كتم جرس التنبيه الصوتي'}
-            >
-              {isSoundMuted ? (
-                <VolumeX className="w-3.5 h-3.5 text-rose-500" />
-              ) : (
-                <Volume2 className="w-3.5 h-3.5 text-emerald-500 animate-pulse" />
-              )}
-              <span>{isSoundMuted ? 'صامت 🔕' : 'جرس التنبيه 🔔'}</span>
-            </button>
-          )}
-
-          {/* 🌐 Network & Offline Sync Status Pill */}
+        {/* Left side: Compact Live Status + Sound + Notifications + Menu Drawer */}
+        <div className="flex items-center gap-1.5 shrink-0 text-xs">
+          {/* Online / Offline Compact Pill */}
           <button
             type="button"
             onClick={() => {
               if (!isScannerOnly && activeModules.pos) setIsOfflineModalOpen(true);
             }}
-            className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center space-x-1.5 rtl:space-x-reverse transition shadow-sm ${
+            className={`px-2 sm:px-2.5 h-9 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 transition ${
               !OfflineSyncEngine.isOnline() || (!isScannerOnly && activeModules.pos && OfflineSyncEngine.getQueuedOrders(store.id).length > 0)
                 ? isDarkTheme
                   ? 'bg-amber-950/30 text-amber-300 border-amber-800/50 hover:bg-amber-900/40'
@@ -2503,14 +2476,14 @@ ${portalUrl}`;
                 ? 'bg-emerald-950/20 text-emerald-300 border-emerald-800/40 hover:bg-emerald-900/30'
                 : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
             }`}
-            title="حالة الاتصال بالشبكة"
+            title="حالة الاتصال بالشبكة والمزامنة"
           >
             {OfflineSyncEngine.isOnline() ? (
               <Wifi className="w-3.5 h-3.5 text-emerald-500" />
             ) : (
               <WifiOff className="w-3.5 h-3.5 text-amber-500 animate-pulse" />
             )}
-            <span>{OfflineSyncEngine.isOnline() ? 'أونلاين 🟢' : 'أوفلاين 🟡'}</span>
+            <span className="hidden sm:inline">{OfflineSyncEngine.isOnline() ? 'أونلاين' : 'أوفلاين'}</span>
             {!isScannerOnly && activeModules.pos && OfflineSyncEngine.getQueuedOrders(store.id).length > 0 && (
               <span className="w-4 h-4 rounded-full bg-amber-500 text-black font-black text-[10px] flex items-center justify-center animate-bounce">
                 {OfflineSyncEngine.getQueuedOrders(store.id).length}
@@ -2518,11 +2491,42 @@ ${portalUrl}`;
             )}
           </button>
 
-          {/* 🎫 Loyalty Card Customer QR Stand Button (Visible to all staff including Scanner-only) */}
+          {/* Compact Sound Toggle */}
+          {!isScannerOnly && (activeModules.orders || activeModules.bookings) && (
+            <button
+              type="button"
+              onClick={toggleSound}
+              className={`w-9 h-9 rounded-xl border flex items-center justify-center transition ${
+                isSoundMuted
+                  ? isDarkTheme
+                    ? 'bg-rose-950/30 text-rose-300 border-rose-800/40 hover:bg-rose-900/40'
+                    : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                  : isDarkTheme
+                  ? 'bg-emerald-950/30 text-emerald-300 border-emerald-800/40 hover:bg-emerald-900/40'
+                  : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+              }`}
+              title={isSoundMuted ? 'تفعيل جرس التنبيه الصوتي' : 'كتم جرس التنبيه الصوتي'}
+            >
+              {isSoundMuted ? (
+                <VolumeX className="w-4 h-4 text-rose-500" />
+              ) : (
+                <Volume2 className="w-4 h-4 text-emerald-500 animate-pulse" />
+              )}
+            </button>
+          )}
+
+          <NotificationBell
+            portalName={isScannerOnly ? `ماسح الولاء (${store.name})` : `كاشير (${store.name})`}
+            portalFilter="cashier"
+            storeId={store.id}
+            userId={activeStaff?.id || authenticatedCashier?.id}
+          />
+
+          {/* Desktop Quick Shortcuts */}
           <button
             type="button"
             onClick={() => setIsLoyaltyQrModalOpen(true)}
-            className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center space-x-1.5 rtl:space-x-reverse transition shadow-sm ${
+            className={`hidden xl:flex items-center gap-1.5 px-2.5 h-9 rounded-xl border text-[11px] font-bold transition ${
               isDarkTheme
                 ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/40'
                 : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
@@ -2530,51 +2534,14 @@ ${portalUrl}`;
             title="عرض باركود تحميل بطاقة الولاء أمام العميل"
           >
             <QrCode className="w-3.5 h-3.5 text-emerald-400" />
-            <span>باركود الولاء للعميل</span>
+            <span>باركود الولاء</span>
           </button>
 
-          {isWarrantyEnabled && (
-            <button
-              type="button"
-              onClick={() => setIsIssueWarrantyOpen(true)}
-              className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center space-x-1.5 rtl:space-x-reverse transition shadow-sm ${
-                isDarkTheme
-                  ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border-emerald-500/45'
-                  : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
-              }`}
-              title="إصدار شهادة ضمان رقمية جديدة وإرسالها للعميل"
-            >
-              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-              <span>إصدار ضمان</span>
-            </button>
-          )}
-
-          {/* 📱 Screens Barcode Modal Button (for kitchen/salon tablets) */}
-          {!isScannerOnly && (activeModules.orders || activeModules.bookings) && (
-            <button
-              type="button"
-              onClick={() => {
-                setScreensModalBranchId(activeBranchId || 'ALL');
-                setIsScreensModalOpen(true);
-              }}
-              className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center space-x-1.5 rtl:space-x-reverse transition shadow-sm ${
-                isDarkTheme
-                  ? 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
-                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
-              }`}
-              title="عرض باركود شاشات العرض للتابلت"
-            >
-              <QrCode className="w-3.5 h-3.5 text-slate-400" />
-              <span>باركود الشاشات 📱</span>
-            </button>
-          )}
-
-          {/* 🔒 Cashier Shift Close & Z-Report Button */}
           {!isScannerOnly && activeModules.pos && (
             <button
               type="button"
               onClick={() => setIsShiftCloseModalOpen(true)}
-              className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center space-x-1.5 rtl:space-x-reverse transition shadow-sm ${
+              className={`hidden xl:flex items-center gap-1.5 px-2.5 h-9 rounded-xl border text-[11px] font-bold transition ${
                 isDarkTheme
                   ? 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
                   : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
@@ -2582,26 +2549,209 @@ ${portalUrl}`;
               title="تقفيل الصندوق وجرد الوردية (Z-Report)"
             >
               <Lock className="w-3.5 h-3.5 text-amber-500" />
-              <span>تقفيل الصندوق (Z-Report) 🔒</span>
+              <span>تقفيل الصندوق</span>
             </button>
           )}
 
-          {/* Logout Button (Unified in line) */}
+          {/* Operations Slide-Over Drawer Button */}
           <button
             type="button"
-            onClick={handleLogout}
-            className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center space-x-1 rtl:space-x-reverse transition shrink-0 ${
+            onClick={() => setIsPosMenuOpen(true)}
+            className={`px-2.5 h-9 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition active:scale-95 ${
               isDarkTheme
-                ? 'bg-rose-950/30 hover:bg-rose-900/50 text-rose-300 border-rose-800/40'
-                : 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200'
+                ? 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700'
+                : 'bg-slate-100 hover:bg-slate-200 text-slate-800 border-slate-200'
             }`}
-            title="تسجيل خروج الكاشير"
+            title="القائمة والأدوات الإدارية"
           >
-            <LogOut className="w-3.5 h-3.5" />
-            <span>خروج 🚪</span>
+            <Menu className="w-4 h-4" />
+            <span className="hidden sm:inline">القائمة</span>
           </button>
         </div>
       </div>
+
+      {/* 📂 Slide-Over Operations Drawer */}
+      {isPosMenuOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex justify-start animate-fade-in"
+          dir="rtl"
+          onClick={() => setIsPosMenuOpen(false)}
+        >
+          <div
+            className={`w-full max-w-xs h-full border-l shadow-2xl flex flex-col justify-between p-4 overflow-y-auto ${
+              isDarkTheme ? 'bg-slate-950 border-slate-800 text-white' : 'bg-white border-slate-200 text-slate-900'
+            }`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="space-y-4">
+              {/* Drawer Header */}
+              <div className={`flex items-center justify-between pb-3 border-b ${isDarkTheme ? 'border-slate-800' : 'border-slate-200'}`}>
+                <div className="flex items-center gap-2.5 min-w-0">
+                  {store.logo_url ? (
+                    <img src={store.logo_url} alt={store.name} className="w-10 h-10 rounded-xl object-cover border border-slate-700 shrink-0" />
+                  ) : (
+                    <div className="w-10 h-10 rounded-xl bg-amber-500/20 text-amber-400 flex items-center justify-center font-bold shrink-0">⚡</div>
+                  )}
+                  <div className="min-w-0">
+                    <h4 className="font-black text-sm truncate">{store.name}</h4>
+                    <span className="text-[10px] font-mono text-slate-400">
+                      {store.store_code || `${getTenantStoreCodePrefix((store as any).tenant_id)}-${store.id.replace(/-/g, '').substring(0, 4).toUpperCase()}`}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsPosMenuOpen(false)}
+                  className={`w-8 h-8 rounded-full flex items-center justify-center border ${
+                    isDarkTheme ? 'bg-slate-900 border-slate-800 text-slate-300' : 'bg-slate-100 border-slate-200 text-slate-600'
+                  }`}
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Staff & Branch Identity */}
+              <div className={`p-3 rounded-2xl border space-y-2 text-xs ${
+                isDarkTheme ? 'bg-slate-900/80 border-slate-800' : 'bg-slate-50 border-slate-200'
+              }`}>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400 flex items-center gap-1.5">
+                    <User className="w-3.5 h-3.5" />
+                    <span>{isScannerOnly ? 'الموظف:' : 'الكاشير:'}</span>
+                  </span>
+                  <strong className="font-black">{activeStaff?.name || authenticatedCashier.name}</strong>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400 flex items-center gap-1.5">
+                    <Building2 className="w-3.5 h-3.5" />
+                    <span>الفرع:</span>
+                  </span>
+                  <strong className="font-bold">
+                    {activeBranchObj ? activeBranchObj.name : isGeneralManager ? 'كافة الفروع' : 'الفرع الرئيسي'} 🔒
+                  </strong>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsPosMenuOpen(false);
+                    setIsChangePinModalOpen(true);
+                    setChangePinCurrent('');
+                    setChangePinNew('');
+                    setChangePinConfirm('');
+                    setChangePinError(null);
+                    setChangePinSuccess(null);
+                  }}
+                  className={`w-full py-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition ${
+                    isDarkTheme ? 'bg-slate-950 hover:bg-slate-800 border-slate-800 text-amber-400' : 'bg-white hover:bg-slate-100 border-slate-200 text-amber-700'
+                  }`}
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>تغيير الرمز السري</span>
+                </button>
+              </div>
+
+              {/* Drawer Actions */}
+              <div className="space-y-2 text-xs font-bold">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsPosMenuOpen(false);
+                    setIsLoyaltyQrModalOpen(true);
+                  }}
+                  className={`w-full p-3 rounded-2xl border flex items-center gap-3 transition ${
+                    isDarkTheme ? 'bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border-emerald-500/30' : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
+                  }`}
+                >
+                  <QrCode className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>باركود الولاء للعميل</span>
+                </button>
+
+                {isWarrantyEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsPosMenuOpen(false);
+                      setIsIssueWarrantyOpen(true);
+                    }}
+                    className={`w-full p-3 rounded-2xl border flex items-center gap-3 transition ${
+                      isDarkTheme ? 'bg-slate-900 hover:bg-slate-800 text-emerald-300 border-slate-800' : 'bg-slate-50 hover:bg-slate-100 text-emerald-800 border-slate-200'
+                    }`}
+                  >
+                    <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <span>إصدار شهادة ضمان</span>
+                  </button>
+                )}
+
+                {!isScannerOnly && (activeModules.orders || activeModules.bookings) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsPosMenuOpen(false);
+                      setScreensModalBranchId(activeBranchId || 'ALL');
+                      setIsScreensModalOpen(true);
+                    }}
+                    className={`w-full p-3 rounded-2xl border flex items-center gap-3 transition ${
+                      isDarkTheme ? 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-800' : 'bg-slate-50 hover:bg-slate-100 text-slate-800 border-slate-200'
+                    }`}
+                  >
+                    <QrCode className="w-4 h-4 text-slate-400 shrink-0" />
+                    <span>باركود الشاشات (المطبخ / التابلت)</span>
+                  </button>
+                )}
+
+                {!isScannerOnly && activeModules.pos && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsPosMenuOpen(false);
+                      setIsOfflineModalOpen(true);
+                    }}
+                    className={`w-full p-3 rounded-2xl border flex items-center justify-between transition ${
+                      isDarkTheme ? 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-800' : 'bg-slate-50 hover:bg-slate-100 text-slate-800 border-slate-200'
+                    }`}
+                  >
+                    <span className="flex items-center gap-3">
+                      {OfflineSyncEngine.isOnline() ? <Wifi className="w-4 h-4 text-emerald-500" /> : <WifiOff className="w-4 h-4 text-amber-500" />}
+                      <span>حالة الاتصال والمزامنة</span>
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-400">
+                      {OfflineSyncEngine.isOnline() ? 'أونلاين' : 'أوفلاين'}
+                    </span>
+                  </button>
+                )}
+
+                {!isScannerOnly && activeModules.pos && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsPosMenuOpen(false);
+                      setIsShiftCloseModalOpen(true);
+                    }}
+                    className={`w-full p-3 rounded-2xl border flex items-center gap-3 transition ${
+                      isDarkTheme ? 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border-amber-500/30' : 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-200'
+                    }`}
+                  >
+                    <Lock className="w-4 h-4 text-amber-500 shrink-0" />
+                    <span>تقفيل الصندوق (Z-Report)</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setIsPosMenuOpen(false);
+                handleLogout();
+              }}
+              className="w-full p-3 mt-4 rounded-2xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 text-xs font-black flex items-center justify-center gap-2 transition"
+            >
+              <LogOut className="w-4 h-4" />
+              <span>تسجيل الخروج 🚪</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* 🔔 Background Notification Permission Banner (For Mobile Background Alerts) */}
       {!isScannerOnly && (activeModules.orders || activeModules.bookings) && notificationPermission !== 'granted' && (
@@ -2672,7 +2822,7 @@ ${portalUrl}`;
                   className="px-3.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black font-black text-xs transition shadow-lg shrink-0 flex items-center gap-1"
                 >
                   <ChefHat className="w-3.5 h-3.5" />
-                  <span>قبول وإرسال للمطبخ 👨‍🍳</span>
+                  <span>{businessTemplate.relevantModules.kds ? 'قبول وإرسال للمطبخ 👨‍🍳' : 'قبول وبدء التنفيذ ✅'}</span>
                 </button>
                 <button
                   type="button"
@@ -2759,7 +2909,9 @@ ${portalUrl}`;
           store={store}
           activeStaff={(activeStaff || authenticatedCashier)!}
           activeBranch={activeBranchObj || null}
+          storeBranches={storeBranches}
           activeShift={activeShift}
+          onShiftResolved={setActiveShift}
           customer={customer}
           tiers={tiers}
           setCustomer={setCustomer}
@@ -3205,6 +3357,7 @@ ${portalUrl}`;
             {/* ══════════════════════════════════════════════ */}
             {/* 🛵 FLEET LIVE RADAR (رادار الأسطول وسائقي الفرع) */}
             {/* ══════════════════════════════════════════════ */}
+            {activeModules.drivers && (
             <div className="bg-slate-900/95 rounded-3xl border border-slate-800 p-4 shadow-xl space-y-3.5 backdrop-blur-md">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
                 <div className="flex items-center gap-2.5">
@@ -3447,6 +3600,7 @@ ${portalUrl}`;
                 </div>
               )}
             </div>
+            )}
 
             {/* ══════════════════════════════════════════════ */}
             {/* MENU ORDERS LIST (طلبات المنيو) */}
@@ -3523,6 +3677,14 @@ ${portalUrl}`;
                       const isReady = order.status === 'ready';
                       const isDone = order.status === 'completed';
                       const isCancelled = order.status === 'cancelled';
+                      const isDirectPos =
+                        order.order_source === 'pos' ||
+                        (Boolean(order.cashier_id) && order.order_source !== 'customer_app');
+                      const isAppPaidOnline =
+                        Boolean(order.is_app_paid) ||
+                        (order.order_source === 'customer_app' &&
+                          order.payment_status === 'paid' &&
+                          (!order.payment_method || order.payment_method === 'online'));
 
                       return (
                         <div
@@ -3556,14 +3718,28 @@ ${portalUrl}`;
                                   </span>
                                 </div>
                                 <div className="flex items-center gap-1.5 flex-wrap">
-                                  {order.order_source === 'customer_app' && (
+                                  {!isDirectPos ? (
                                     <span className="text-[9px] px-1.5 py-0.5 rounded-md font-bold bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-500/30">
-                                      📱 تطبيق
+                                      📱 طلب تطبيق الويب
+                                    </span>
+                                  ) : (
+                                    <span className="text-[9px] px-1.5 py-0.5 rounded-md font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                                      🏬 كاشير مباشر
                                     </span>
                                   )}
                                   {order.payment_status === 'paid' ? (
                                     <span className="text-[9px] px-1.5 py-0.5 rounded-md font-bold bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30">
-                                      مدفوع بالتطبيق ✅
+                                      {isAppPaidOnline
+                                        ? 'مدفوع أونلاين بالتطبيق ✅'
+                                        : order.payment_method === 'cash'
+                                        ? '💵 مدفوع كاش (كاشير)'
+                                        : order.payment_method === 'card'
+                                        ? '💳 مدفوع مدى / شبكة'
+                                        : order.payment_method === 'split'
+                                        ? '⚡ مدفوع مجزأ (كاش+شبكة)'
+                                        : order.payment_method === 'points'
+                                        ? '👑 مدفوع بنقاط الولاء'
+                                        : '✅ مدفوع (كاشير)'}
                                     </span>
                                   ) : (
                                     <span className="text-[9px] px-1.5 py-0.5 rounded-md font-bold bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-500/30">
@@ -3590,7 +3766,7 @@ ${portalUrl}`;
                                     : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-700'
                                 }`}
                               >
-                                {isPending ? '🔴 بانتظار الموافقة' : isAccepted ? '👨‍🍳 بالمطبخ' : isPrep ? '🟡 قيد التحضير' : isReady ? '🟢 جاهز للتسليم' : isCancelled ? '❌ ملغي' : '🏁 مكتمل'}
+                                {isPending ? '🔴 بانتظار الموافقة' : isAccepted ? (businessTemplate.relevantModules.kds ? '👨‍🍳 بالمطبخ' : '⚙️ قيد التنفيذ') : isPrep ? '🟡 قيد التحضير' : isReady ? '🟢 جاهز للتسليم' : isCancelled ? '❌ ملغي' : '🏁 مكتمل'}
                               </span>
                             </div>
 
@@ -3792,8 +3968,8 @@ ${portalUrl}`;
                             </div>
                           )}
 
-                          {/* Transfer to POS Cart & Invoice (ONLY for Dine-in / Takeaway orders, NOT Delivery) */}
-                          {!isDone && !isCancelled && order.order_type !== 'delivery' && order.fulfillment_type !== 'delivery' && (
+                          {/* Transfer to POS Cart & Invoice (ONLY for non-direct-POS Dine-in / Takeaway orders, NOT Delivery) */}
+                          {!isDone && !isCancelled && !isDirectPos && order.order_type !== 'delivery' && order.fulfillment_type !== 'delivery' && (
                             <button
                               type="button"
                               onClick={() => handleTransferOrderToPOS(order)}
@@ -3817,7 +3993,7 @@ ${portalUrl}`;
                                       className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white keep-white font-black text-xs transition shadow-md shadow-emerald-900/20 flex items-center justify-center gap-1.5 active:scale-95"
                                     >
                                       <ChefHat className="w-3.5 h-3.5" />
-                                      <span>قبول وإرسال للمطبخ والكابتن 👨‍🍳🛵</span>
+                                      <span>{businessTemplate.relevantModules.kds ? 'قبول وإرسال للمطبخ والكابتن 👨‍🍳🛵' : 'قبول وإسناد للكابتن ✅'}</span>
                                     </button>
                                     <button
                                       type="button"
@@ -3891,7 +4067,7 @@ ${portalUrl}`;
                                       className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white keep-white font-black text-xs transition shadow-md shadow-emerald-900/20 flex items-center justify-center gap-1.5 active:scale-95"
                                     >
                                       <ChefHat className="w-3.5 h-3.5" />
-                                      <span>قبول وإرسال للمطبخ 👨‍🍳</span>
+                                      <span>{businessTemplate.relevantModules.kds ? 'قبول وإرسال للمطبخ 👨‍🍳' : 'قبول وبدء التنفيذ ✅'}</span>
                                     </button>
                                     <button
                                       type="button"
@@ -4581,153 +4757,374 @@ ${portalUrl}`;
       })()}
 
 
-      {/* 📱 Bottom Navigation Dock */}
-      <div className="fixed bottom-3 left-3 right-3 z-40 max-w-lg mx-auto">
-        <nav className={`glass-dock rounded-3xl p-1.5 flex items-center justify-around relative transition-colors duration-300 ${
-          isDarkTheme
-            ? 'shadow-[0_-8px_30px_rgba(0,0,0,0.5)] bg-slate-950/95 backdrop-blur-3xl border border-white/10'
-            : 'shadow-[0_-4px_25px_rgba(0,0,0,0.08)] bg-white/95 backdrop-blur-3xl border border-slate-200/90'
-        }`}>
-          {!isScannerOnly && activeModules.pos && (
-            <button
-              type="button"
-              onClick={() => setActiveTab('register')}
-              style={activeTab === 'register' ? {
-                backgroundColor: brandColors.secondary,
-                color: brandColors.contrastOnSecondary,
-                boxShadow: `0 6px 18px -3px ${brandColors.glow}`
-              } : undefined}
-              className={`flex-1 py-2 px-1 rounded-2xl text-[10px] sm:text-xs flex flex-col items-center justify-center gap-1 transition-all duration-300 relative ${
-                activeTab === 'register'
-                  ? `font-black scale-105 ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
-                  : isDarkTheme ? 'font-bold text-slate-400 hover:text-white hover:scale-105' : 'font-bold text-slate-500 hover:text-slate-900 hover:scale-105'
+      {/* 🖥️ Desktop Fixed Right Vertical Icon Rail + 📱 Mobile/Tablet Floating Dock */}
+      {(() => {
+        const ordersCount = liveOrders.filter(
+          (o) =>
+            (o.status === 'pending' || o.status === 'accepted' || o.status === 'preparing' || o.status === 'ready') &&
+            (isGeneralManager || (o.branch_id ? o.branch_id === activeBranchId : Boolean(activeBranchObj?.is_main)))
+        ).length;
+        const bookingsCount = liveBookings.filter(
+          (b) =>
+            (b.status === 'pending' || b.status === 'confirmed') &&
+            (isGeneralManager || (b.branch_id ? b.branch_id === activeBranchId : Boolean(activeBranchObj?.is_main)))
+        ).length;
+
+        return (
+          <>
+            {/* 🖥️ Desktop Side Rail */}
+            <aside
+              className={`hidden lg:flex flex-col items-center justify-between fixed top-0 right-0 bottom-0 w-[72px] z-40 py-3 px-1.5 border-l backdrop-blur-2xl transition-colors ${
+                isDarkTheme
+                  ? 'bg-slate-950/95 border-slate-800/90 shadow-[-8px_0_30px_rgba(0,0,0,0.45)]'
+                  : 'bg-white/95 border-slate-200/90 shadow-[-4px_0_24px_rgba(0,0,0,0.06)]'
               }`}
             >
-              <Receipt className="w-5 h-5 sm:w-6 sm:h-6" />
-              <span>نقطة البيع</span>
-              {activeTab === 'register' && (
-                <span className="w-4 h-0.5 rounded-full bg-current opacity-80" />
-              )}
-            </button>
-          )}
+              <div className="flex flex-col items-center gap-2 w-full">
+                {store.logo_url ? (
+                  <img
+                    src={store.logo_url}
+                    alt={store.name}
+                    className="w-10 h-10 rounded-xl object-cover border border-slate-700/60 shadow-sm mb-1"
+                  />
+                ) : (
+                  <div
+                    className="w-10 h-10 rounded-xl flex items-center justify-center font-bold text-base border mb-1"
+                    style={{
+                      backgroundColor: brandColors.primary,
+                      borderColor: brandColors.secondary,
+                      color: brandColors.contrastOnPrimary,
+                    }}
+                  >
+                    ⚡
+                  </div>
+                )}
 
-          {/* Orders Button (ShoppingBag) */}
-          {!isScannerOnly && activeModules.orders && (
-            <button
-              type="button"
-              onClick={() => setActiveTab('orders')}
-              style={activeTab === 'orders' ? {
-                backgroundColor: brandColors.secondary,
-                color: brandColors.contrastOnSecondary,
-                boxShadow: `0 6px 18px -3px ${brandColors.glow}`
-              } : undefined}
-              className={`flex-1 py-2 px-1 rounded-2xl text-[10px] sm:text-xs flex flex-col items-center justify-center gap-1 transition-all duration-300 relative ${
-                activeTab === 'orders'
-                  ? `font-black scale-105 ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
-                  : isDarkTheme ? 'font-bold text-slate-400 hover:text-white hover:scale-105' : 'font-bold text-slate-500 hover:text-slate-900 hover:scale-105'
-              }`}
-            >
-              <ShoppingBag className="w-5 h-5 sm:w-6 sm:h-6" />
-              <span>الطلبات</span>
-              {activeTab === 'orders' && (
-                <span className="w-4 h-0.5 rounded-full bg-current opacity-80" />
-              )}
-              {(() => {
-                const ordersCount = liveOrders.filter(
-                  (o) =>
-                    (o.status === 'pending' || o.status === 'accepted' || o.status === 'preparing' || o.status === 'ready') &&
-                    (isGeneralManager || (o.branch_id ? o.branch_id === activeBranchId : Boolean(activeBranchObj?.is_main)))
-                ).length;
-                return ordersCount > 0 ? (
-                  <span className="absolute top-0 right-3 sm:right-5 w-4 h-4 rounded-full bg-rose-500 text-white text-[10px] font-black flex items-center justify-center shadow-sm animate-pulse">
-                    {ordersCount}
-                  </span>
-                ) : null;
-              })()}
-            </button>
-          )}
+                {!isScannerOnly && activeModules.pos && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('register')}
+                    style={
+                      activeTab === 'register'
+                        ? {
+                            backgroundColor: brandColors.secondary,
+                            color: brandColors.contrastOnSecondary,
+                            boxShadow: `0 6px 18px -3px ${brandColors.glow}`,
+                          }
+                        : undefined
+                    }
+                    className={`w-full py-2 px-1 rounded-2xl text-[10px] flex flex-col items-center justify-center gap-1 transition-all ${
+                      activeTab === 'register'
+                        ? `font-black ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
+                        : isDarkTheme
+                        ? 'font-bold text-slate-400 hover:text-white hover:bg-slate-900'
+                        : 'font-bold text-slate-500 hover:text-slate-900 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Receipt className="w-5 h-5" />
+                    <span>البيع</span>
+                  </button>
+                )}
 
-          {/* Bookings Button (Calendar) */}
-          {!isScannerOnly && activeModules.bookings && (
-            <button
-              type="button"
-              onClick={() => setActiveTab('bookings')}
-              style={activeTab === 'bookings' ? {
-                backgroundColor: brandColors.secondary,
-                color: brandColors.contrastOnSecondary,
-                boxShadow: `0 6px 18px -3px ${brandColors.glow}`
-              } : undefined}
-              className={`flex-1 py-2 px-1 rounded-2xl text-[10px] sm:text-xs flex flex-col items-center justify-center gap-1 transition-all duration-300 relative ${
-                activeTab === 'bookings'
-                  ? `font-black scale-105 ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
-                  : isDarkTheme ? 'font-bold text-slate-400 hover:text-white hover:scale-105' : 'font-bold text-slate-500 hover:text-slate-900 hover:scale-105'
-              }`}
-            >
-              <Calendar className="w-5 h-5 sm:w-6 sm:h-6" />
-              <span>المواعيد</span>
-              {activeTab === 'bookings' && (
-                <span className="w-4 h-0.5 rounded-full bg-current opacity-80" />
-              )}
-              {(() => {
-                const bookingsCount = liveBookings.filter(
-                  (b) =>
-                    (b.status === 'pending' || b.status === 'confirmed') &&
-                    (isGeneralManager || (b.branch_id ? b.branch_id === activeBranchId : Boolean(activeBranchObj?.is_main)))
-                ).length;
-                return bookingsCount > 0 ? (
-                  <span className="absolute top-0 right-3 sm:right-5 w-4 h-4 rounded-full bg-purple-500 text-white text-[10px] font-black flex items-center justify-center shadow-sm animate-pulse">
-                    {bookingsCount}
-                  </span>
-                ) : null;
-              })()}
-            </button>
-          )}
+                {!isScannerOnly && activeModules.orders && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('orders')}
+                    style={
+                      activeTab === 'orders'
+                        ? {
+                            backgroundColor: brandColors.secondary,
+                            color: brandColors.contrastOnSecondary,
+                            boxShadow: `0 6px 18px -3px ${brandColors.glow}`,
+                          }
+                        : undefined
+                    }
+                    className={`w-full py-2 px-1 rounded-2xl text-[10px] flex flex-col items-center justify-center gap-1 transition-all relative ${
+                      activeTab === 'orders'
+                        ? `font-black ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
+                        : isDarkTheme
+                        ? 'font-bold text-slate-400 hover:text-white hover:bg-slate-900'
+                        : 'font-bold text-slate-500 hover:text-slate-900 hover:bg-slate-100'
+                    }`}
+                  >
+                    <ShoppingBag className="w-5 h-5" />
+                    <span>الطلبات</span>
+                    {ordersCount > 0 && (
+                      <span className="absolute top-1 left-1.5 w-4 h-4 rounded-full bg-rose-500 text-white text-[9px] font-black flex items-center justify-center animate-pulse">
+                        {ordersCount}
+                      </span>
+                    )}
+                  </button>
+                )}
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('scanner')}
-            style={activeTab === 'scanner' ? {
-              backgroundColor: brandColors.secondary,
-              color: brandColors.contrastOnSecondary,
-              boxShadow: `0 6px 18px -3px ${brandColors.glow}`
-            } : undefined}
-            className={`flex-1 py-2 px-1 rounded-2xl text-[10px] sm:text-xs flex flex-col items-center justify-center gap-1 transition-all duration-300 relative ${
-              activeTab === 'scanner'
-                ? `font-black scale-105 ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
-                : isDarkTheme ? 'font-bold text-slate-400 hover:text-white hover:scale-105' : 'font-bold text-slate-500 hover:text-slate-900 hover:scale-105'
-            }`}
-          >
-            <QrCode className="w-5 h-5 sm:w-6 sm:h-6" />
-            <span>الماسح</span>
-            {activeTab === 'scanner' && (
-              <span className="w-4 h-0.5 rounded-full bg-current opacity-80" />
-            )}
-          </button>
+                {!isScannerOnly && activeModules.bookings && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('bookings')}
+                    style={
+                      activeTab === 'bookings'
+                        ? {
+                            backgroundColor: brandColors.secondary,
+                            color: brandColors.contrastOnSecondary,
+                            boxShadow: `0 6px 18px -3px ${brandColors.glow}`,
+                          }
+                        : undefined
+                    }
+                    className={`w-full py-2 px-1 rounded-2xl text-[10px] flex flex-col items-center justify-center gap-1 transition-all relative ${
+                      activeTab === 'bookings'
+                        ? `font-black ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
+                        : isDarkTheme
+                        ? 'font-bold text-slate-400 hover:text-white hover:bg-slate-900'
+                        : 'font-bold text-slate-500 hover:text-slate-900 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Calendar className="w-5 h-5" />
+                    <span>المواعيد</span>
+                    {bookingsCount > 0 && (
+                      <span className="absolute top-1 left-1.5 w-4 h-4 rounded-full bg-purple-500 text-white text-[9px] font-black flex items-center justify-center animate-pulse">
+                        {bookingsCount}
+                      </span>
+                    )}
+                  </button>
+                )}
 
-          {activeModules.loyalty && (
-            <button
-              type="button"
-              onClick={() => setActiveTab('rewards')}
-              style={activeTab === 'rewards' ? {
-                backgroundColor: brandColors.secondary,
-                color: brandColors.contrastOnSecondary,
-                boxShadow: `0 6px 18px -3px ${brandColors.glow}`
-              } : undefined}
-              className={`flex-1 py-2 px-1 rounded-2xl text-[10px] sm:text-xs flex flex-col items-center justify-center gap-1 transition-all duration-300 relative ${
-                activeTab === 'rewards'
-                  ? `font-black scale-105 ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
-                  : isDarkTheme ? 'font-bold text-slate-400 hover:text-white hover:scale-105' : 'font-bold text-slate-500 hover:text-slate-900 hover:scale-105'
-              }`}
-            >
-              <Gift className="w-5 h-5 sm:w-6 sm:h-6" />
-              <span>العروض</span>
-              {activeTab === 'rewards' && (
-                <span className="w-4 h-0.5 rounded-full bg-current opacity-80" />
-              )}
-            </button>
-          )}
-        </nav>
-      </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('scanner')}
+                  style={
+                    activeTab === 'scanner'
+                      ? {
+                          backgroundColor: brandColors.secondary,
+                          color: brandColors.contrastOnSecondary,
+                          boxShadow: `0 6px 18px -3px ${brandColors.glow}`,
+                        }
+                      : undefined
+                  }
+                  className={`w-full py-2 px-1 rounded-2xl text-[10px] flex flex-col items-center justify-center gap-1 transition-all ${
+                    activeTab === 'scanner'
+                      ? `font-black ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
+                      : isDarkTheme
+                      ? 'font-bold text-slate-400 hover:text-white hover:bg-slate-900'
+                      : 'font-bold text-slate-500 hover:text-slate-900 hover:bg-slate-100'
+                  }`}
+                >
+                  <QrCode className="w-5 h-5" />
+                  <span>الماسح</span>
+                </button>
+
+                {activeModules.loyalty && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('rewards')}
+                    style={
+                      activeTab === 'rewards'
+                        ? {
+                            backgroundColor: brandColors.secondary,
+                            color: brandColors.contrastOnSecondary,
+                            boxShadow: `0 6px 18px -3px ${brandColors.glow}`,
+                          }
+                        : undefined
+                    }
+                    className={`w-full py-2 px-1 rounded-2xl text-[10px] flex flex-col items-center justify-center gap-1 transition-all ${
+                      activeTab === 'rewards'
+                        ? `font-black ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
+                        : isDarkTheme
+                        ? 'font-bold text-slate-400 hover:text-white hover:bg-slate-900'
+                        : 'font-bold text-slate-500 hover:text-slate-900 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Gift className="w-5 h-5" />
+                    <span>العروض</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Bottom Rail Quick Actions */}
+              <div className="flex flex-col items-center gap-1.5 w-full pt-2 border-t border-slate-800/60">
+                <button
+                  type="button"
+                  onClick={() => setIsPosMenuOpen(true)}
+                  className={`w-full py-2 rounded-xl flex items-center justify-center transition ${
+                    isDarkTheme ? 'text-slate-400 hover:text-white hover:bg-slate-900' : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                  }`}
+                  title="القائمة والأدوات"
+                >
+                  <Menu className="w-4 h-4" />
+                </button>
+                {!isScannerOnly && activeModules.pos && (
+                  <button
+                    type="button"
+                    onClick={() => setIsShiftCloseModalOpen(true)}
+                    className={`w-full py-2 rounded-xl flex items-center justify-center transition ${
+                      isDarkTheme ? 'text-amber-400 hover:bg-amber-500/10' : 'text-amber-700 hover:bg-amber-50'
+                    }`}
+                    title="تقفيل الصندوق (Z-Report)"
+                  >
+                    <Lock className="w-4 h-4" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="w-full py-2 rounded-xl flex items-center justify-center text-rose-400 hover:bg-rose-500/10 transition"
+                  title="تسجيل خروج الكاشير"
+                >
+                  <LogOut className="w-4 h-4" />
+                </button>
+              </div>
+            </aside>
+
+            {/* 📱 Mobile & Tablet Bottom Navigation Dock */}
+            <div className="lg:hidden fixed bottom-2.5 left-2.5 right-2.5 z-40 max-w-md mx-auto">
+              <nav
+                className={`glass-dock rounded-2xl p-1 flex items-center justify-around relative transition-colors duration-300 ${
+                  isDarkTheme
+                    ? 'shadow-[0_-8px_30px_rgba(0,0,0,0.55)] bg-slate-950/95 backdrop-blur-3xl border border-white/10'
+                    : 'shadow-[0_-4px_25px_rgba(0,0,0,0.08)] bg-white/95 backdrop-blur-3xl border border-slate-200/90'
+                }`}
+              >
+                {!isScannerOnly && activeModules.pos && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('register')}
+                    style={
+                      activeTab === 'register'
+                        ? {
+                            backgroundColor: brandColors.secondary,
+                            color: brandColors.contrastOnSecondary,
+                            boxShadow: `0 6px 18px -3px ${brandColors.glow}`,
+                          }
+                        : undefined
+                    }
+                    className={`flex-1 py-1.5 px-1 rounded-xl text-[10px] flex flex-col items-center justify-center gap-0.5 transition-all duration-200 relative ${
+                      activeTab === 'register'
+                        ? `font-black ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
+                        : isDarkTheme
+                        ? 'font-bold text-slate-400 hover:text-white'
+                        : 'font-bold text-slate-500 hover:text-slate-900'
+                    }`}
+                  >
+                    <Receipt className="w-4 h-4 sm:w-5 sm:h-5" />
+                    <span>نقطة البيع</span>
+                  </button>
+                )}
+
+                {!isScannerOnly && activeModules.orders && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('orders')}
+                    style={
+                      activeTab === 'orders'
+                        ? {
+                            backgroundColor: brandColors.secondary,
+                            color: brandColors.contrastOnSecondary,
+                            boxShadow: `0 6px 18px -3px ${brandColors.glow}`,
+                          }
+                        : undefined
+                    }
+                    className={`flex-1 py-1.5 px-1 rounded-xl text-[10px] flex flex-col items-center justify-center gap-0.5 transition-all duration-200 relative ${
+                      activeTab === 'orders'
+                        ? `font-black ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
+                        : isDarkTheme
+                        ? 'font-bold text-slate-400 hover:text-white'
+                        : 'font-bold text-slate-500 hover:text-slate-900'
+                    }`}
+                  >
+                    <ShoppingBag className="w-4 h-4 sm:w-5 sm:h-5" />
+                    <span>الطلبات</span>
+                    {ordersCount > 0 && (
+                      <span className="absolute top-0.5 right-3 w-4 h-4 rounded-full bg-rose-500 text-white text-[9px] font-black flex items-center justify-center shadow-sm animate-pulse">
+                        {ordersCount}
+                      </span>
+                    )}
+                  </button>
+                )}
+
+                {!isScannerOnly && activeModules.bookings && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('bookings')}
+                    style={
+                      activeTab === 'bookings'
+                        ? {
+                            backgroundColor: brandColors.secondary,
+                            color: brandColors.contrastOnSecondary,
+                            boxShadow: `0 6px 18px -3px ${brandColors.glow}`,
+                          }
+                        : undefined
+                    }
+                    className={`flex-1 py-1.5 px-1 rounded-xl text-[10px] flex flex-col items-center justify-center gap-0.5 transition-all duration-200 relative ${
+                      activeTab === 'bookings'
+                        ? `font-black ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
+                        : isDarkTheme
+                        ? 'font-bold text-slate-400 hover:text-white'
+                        : 'font-bold text-slate-500 hover:text-slate-900'
+                    }`}
+                  >
+                    <Calendar className="w-4 h-4 sm:w-5 sm:h-5" />
+                    <span>المواعيد</span>
+                    {bookingsCount > 0 && (
+                      <span className="absolute top-0.5 right-3 w-4 h-4 rounded-full bg-purple-500 text-white text-[9px] font-black flex items-center justify-center shadow-sm animate-pulse">
+                        {bookingsCount}
+                      </span>
+                    )}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('scanner')}
+                  style={
+                    activeTab === 'scanner'
+                      ? {
+                          backgroundColor: brandColors.secondary,
+                          color: brandColors.contrastOnSecondary,
+                          boxShadow: `0 6px 18px -3px ${brandColors.glow}`,
+                        }
+                      : undefined
+                  }
+                  className={`flex-1 py-1.5 px-1 rounded-xl text-[10px] flex flex-col items-center justify-center gap-0.5 transition-all duration-200 relative ${
+                    activeTab === 'scanner'
+                      ? `font-black ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
+                      : isDarkTheme
+                      ? 'font-bold text-slate-400 hover:text-white'
+                      : 'font-bold text-slate-500 hover:text-slate-900'
+                  }`}
+                >
+                  <QrCode className="w-4 h-4 sm:w-5 sm:h-5" />
+                  <span>الماسح</span>
+                </button>
+
+                {activeModules.loyalty && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('rewards')}
+                    style={
+                      activeTab === 'rewards'
+                        ? {
+                            backgroundColor: brandColors.secondary,
+                            color: brandColors.contrastOnSecondary,
+                            boxShadow: `0 6px 18px -3px ${brandColors.glow}`,
+                          }
+                        : undefined
+                    }
+                    className={`flex-1 py-1.5 px-1 rounded-xl text-[10px] flex flex-col items-center justify-center gap-0.5 transition-all duration-200 relative ${
+                      activeTab === 'rewards'
+                        ? `font-black ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
+                        : isDarkTheme
+                        ? 'font-bold text-slate-400 hover:text-white'
+                        : 'font-bold text-slate-500 hover:text-slate-900'
+                    }`}
+                  >
+                    <Gift className="w-4 h-4 sm:w-5 sm:h-5" />
+                    <span>العروض</span>
+                  </button>
+                )}
+              </nav>
+            </div>
+          </>
+        );
+      })()}
     
 
 {/* 💰 MODAL: Separated Stamps Modal vs Financial Points Modal (فصل تام بين وضع الأختام ووضع النقاط المالي) */}
@@ -5502,6 +5899,7 @@ ${portalUrl}`;
           store={store}
           activeStaff={(activeStaff || authenticatedCashier)!}
           activeBranch={activeBranchObj || null}
+          storeBranches={storeBranches}
           activeShift={activeShift}
           isOpen={isRefundModalOpen}
           onClose={() => setIsRefundModalOpen(false)}
@@ -5534,6 +5932,7 @@ ${portalUrl}`;
           activeStaff={(activeStaff || authenticatedCashier)!}
           activeBranch={activeBranchObj || null}
           activeShift={activeShift}
+          onShiftResolved={setActiveShift}
           initialType={cashMovementInitialType}
           isOpen={isCashMovementModalOpen}
           onClose={() => setIsCashMovementModalOpen(false)}

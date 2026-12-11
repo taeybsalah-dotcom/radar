@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Store, StoreStaff, StoreBranch, POSShift, POSCashMovement } from '../types';
 import { LoyaltyService, cleanBranchUUID } from '../lib/supabase';
+import { getActiveTenantConfig } from '../config/tenant';
 import { playBeepSound } from '../lib/sound';
 import confetti from 'canvas-confetti';
 import {
@@ -33,6 +34,7 @@ interface CashierCashMovementModalProps {
   activeShift?: POSShift | null;
   initialType?: 'cash_in' | 'cash_out';
   onMovementRecorded?: (movement: POSCashMovement) => void;
+  onShiftResolved?: (shift: POSShift) => void;
 }
 
 export const CASH_OUT_CATEGORIES = [
@@ -64,6 +66,7 @@ export const CashierCashMovementModal: React.FC<CashierCashMovementModalProps> =
   activeShift,
   initialType = 'cash_out',
   onMovementRecorded,
+  onShiftResolved,
 }) => {
   const [movementType, setMovementType] = useState<'cash_in' | 'cash_out'>(initialType);
   const [amount, setAmount] = useState<number | ''>('');
@@ -85,37 +88,72 @@ export const CashierCashMovementModal: React.FC<CashierCashMovementModalProps> =
   const [completedMovement, setCompletedMovement] = useState<POSCashMovement | null>(null);
 
   // Shift History State
+  const [resolvedShift, setResolvedShift] = useState<POSShift | null>(activeShift || null);
   const [shiftMovements, setShiftMovements] = useState<POSCashMovement[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
 
+  // Sync resolvedShift with prop
+  useEffect(() => {
+    setResolvedShift(activeShift || null);
+  }, [activeShift]);
+
   // Update movementType if initialType changes upon opening
   useEffect(() => {
-    if (initialType) {
+    if (isOpen && initialType) {
       setMovementType(initialType);
     }
   }, [initialType, isOpen]);
 
-  // Load Shift Movements
-  const loadMovements = async () => {
-    setLoadingHistory(true);
-    try {
-      const data = await LoyaltyService.getStoreCashMovements(store.id, {
-        branchId: cleanBranchUUID(activeBranch?.id || activeStaff.branch_id),
-        shiftOpenedAt: activeShift?.opened_at,
-        limit: 20,
-      });
-      setShiftMovements(data);
-    } catch (err) {
-      console.warn('Failed to load cash movements:', err);
-    } finally {
-      setLoadingHistory(false);
-    }
-  };
-
+  // Reset form, ensure active shift exists, and load current shift movements when opened
   useEffect(() => {
     if (!isOpen) return;
-    loadMovements();
-  }, [isOpen, movementType, store.id]);
+
+    setCompletedMovement(null);
+    setAmount('');
+    setRecipientName('');
+    setInvoiceRef('');
+    setCustomReason('');
+    setNotes('');
+    setErrorMsg(null);
+
+    let cancelled = false;
+    const initAndLoad = async () => {
+      setLoadingHistory(true);
+      try {
+        let currentShift = activeShift || null;
+        if (!currentShift || !currentShift.id) {
+          currentShift = await LoyaltyService.getOrCreateActiveShift(store, activeStaff, activeBranch);
+          if (!cancelled && currentShift) {
+            setResolvedShift(currentShift);
+            if (onShiftResolved) onShiftResolved(currentShift);
+          }
+        } else {
+          setResolvedShift(currentShift);
+        }
+
+        if (currentShift?.id) {
+          const data = await LoyaltyService.getStoreCashMovements(store.id, {
+            branchId: cleanBranchUUID(activeBranch?.id || activeStaff.branch_id),
+            shiftId: currentShift.id,
+            limit: 50,
+          });
+          if (!cancelled) setShiftMovements(data);
+        } else if (!cancelled) {
+          setShiftMovements([]);
+        }
+      } catch (err) {
+        console.warn('Failed to load cash movements:', err);
+        if (!cancelled) setShiftMovements([]);
+      } finally {
+        if (!cancelled) setLoadingHistory(false);
+      }
+    };
+
+    initAndLoad();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, store.id, activeShift?.id]);
 
   const effectiveReason =
     movementType === 'cash_in'
@@ -139,19 +177,29 @@ export const CashierCashMovementModal: React.FC<CashierCashMovementModalProps> =
     setErrorMsg(null);
 
     try {
+      const currentShift = resolvedShift || activeShift || null;
       const res = await LoyaltyService.recordPOSCashMovement({
         store,
         activeStaff,
         activeBranch,
-        activeShift,
+        activeShift: currentShift,
         type: movementType,
         amount: numAmount,
         reason: effectiveReason,
-        category: movementType === 'cash_out' ? selectedCategory : undefined,
+        category: movementType === 'cash_out' ? selectedCategory : selectedCashInReason,
         recipient_name: recipientName.trim() || undefined,
         invoice_ref: invoiceRef.trim() || undefined,
         notes: notes.trim() || undefined,
       });
+
+      if (!currentShift?.id && res.shift_id) {
+        LoyaltyService.getOrCreateActiveShift(store, activeStaff, activeBranch)
+          .then((freshShift) => {
+            setResolvedShift(freshShift);
+            if (onShiftResolved) onShiftResolved(freshShift);
+          })
+          .catch(() => {});
+      }
 
       playBeepSound('commission');
       confetti({
@@ -202,7 +250,7 @@ export const CashierCashMovementModal: React.FC<CashierCashMovementModalProps> =
       `🏢 *الفرع:* ${completedMovement.branch_name || 'الرئيسي'}\n` +
       `⏰ *الوقت:* ${new Date(completedMovement.created_at).toLocaleTimeString('ar-SA')}\n` +
       `--------------------------------\n` +
-      `_تم التوثيق عبر Radar POS_`;
+      `_تم التوثيق عبر ${getActiveTenantConfig().brandName} POS_`;
 
     const targetPhone = store.manager_contact || '';
     const cleanPhone = targetPhone.replace(/\D/g, '');
@@ -225,6 +273,13 @@ export const CashierCashMovementModal: React.FC<CashierCashMovementModalProps> =
       {completedMovement && (
         <div className="hidden print:block print:w-[80mm] print:p-2 print:text-black print:bg-white text-xs font-mono">
           <div className="text-center pb-2 border-b border-black">
+            {store.logo_url && (
+              <img
+                src={store.logo_url}
+                alt={store.name}
+                className="w-12 h-12 object-contain mx-auto rounded-xl mb-1"
+              />
+            )}
             <h2 className="text-base font-black">{store.name}</h2>
             <p className="text-[10px]">{completedMovement.branch_name || 'الفرع الرئيسي'}</p>
             <p className="font-black text-sm mt-1">
@@ -284,7 +339,7 @@ export const CashierCashMovementModal: React.FC<CashierCashMovementModalProps> =
           </div>
 
           <div className="text-center text-[8px] text-gray-600 pt-2">
-            تم التوثيق عبر نظام Radar POS السحابي
+            تم التوثيق عبر نظام {getActiveTenantConfig().brandName} POS السحابي
           </div>
         </div>
       )}
@@ -349,7 +404,9 @@ export const CashierCashMovementModal: React.FC<CashierCashMovementModalProps> =
                   تم تسجيل {completedMovement.type === 'cash_out' ? 'سند صرف المصروف' : 'سند إيداع الفكة'} بنجاح!
                 </h3>
                 <p className="text-xs text-slate-400 mt-1">
-                  تم خصم المبلغ من الرصيد المتوقع للدرج وضبط جرد الوردية الحالية تلقائياً
+                  {completedMovement.type === 'cash_out'
+                    ? 'تم خصم المبلغ من الرصيد المتوقع للدرج وضبط جرد الوردية الحالية تلقائياً'
+                    : 'تم إضافة المبلغ إلى الرصيد المتوقع للدرج وضبط جرد الوردية الحالية تلقائياً'}
                 </p>
               </div>
 
@@ -527,13 +584,13 @@ export const CashierCashMovementModal: React.FC<CashierCashMovementModalProps> =
                           setCustomReason('');
                         }}
                         className={`p-2.5 rounded-xl text-right text-xs font-bold border transition flex items-center justify-between ${
-                          selectedCategory === cat.label && !customReason
+                          selectedCategory === cat.label
                             ? 'bg-rose-500/20 text-rose-300 border-rose-500/50 shadow-sm'
                             : 'bg-slate-950/80 text-slate-400 border-slate-800 hover:border-slate-700 hover:text-slate-200'
                         }`}
                       >
                         <span className="truncate">{cat.label}</span>
-                        {selectedCategory === cat.label && !customReason && (
+                        {selectedCategory === cat.label && (
                           <Check className="w-3.5 h-3.5 shrink-0 text-rose-400" />
                         )}
                       </button>
@@ -550,13 +607,13 @@ export const CashierCashMovementModal: React.FC<CashierCashMovementModalProps> =
                           setCustomReason('');
                         }}
                         className={`p-2.5 rounded-xl text-right text-xs font-bold border transition flex items-center justify-between ${
-                          selectedCashInReason === rsn && !customReason
+                          selectedCashInReason === rsn
                             ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/50 shadow-sm'
                             : 'bg-slate-950/80 text-slate-400 border-slate-800 hover:border-slate-700 hover:text-slate-200'
                         }`}
                       >
                         <span className="truncate">{rsn}</span>
-                        {selectedCashInReason === rsn && !customReason && (
+                        {selectedCashInReason === rsn && (
                           <Check className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
                         )}
                       </button>
@@ -642,7 +699,7 @@ export const CashierCashMovementModal: React.FC<CashierCashMovementModalProps> =
                   <span>جاري تسجيل السند والاعتماد...</span>
                 ) : (
                   <>
-                    <span>{movementType === 'cash_out' ? 'صرف المصروف وطباعة السند 💸' : 'إيداع الفكة واعتماد الرصيد 🪙'}</span>
+                    <span>{movementType === 'cash_out' ? 'اعتماد صرف المصروف 💸' : 'إيداع الفكة واعتماد الرصيد 🪙'}</span>
                   </>
                 )}
               </button>

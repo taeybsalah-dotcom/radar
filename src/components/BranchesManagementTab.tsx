@@ -1348,7 +1348,7 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-slate-300 block">هاتف الفرع</label>
+                  <label className="text-xs font-bold text-slate-300 block">هاتف الفرع (للعرض فقط)</label>
                   <input
                     type="text"
                     value={branchFormPhone}
@@ -1356,11 +1356,12 @@ export const BranchesManagementTab: React.FC<BranchesManagementTabProps> = ({
                     placeholder="05XXXXXXXX"
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-white outline-none focus:border-amber-500/50"
                   />
+                  <p className="text-[10px] text-slate-500">يظهر في الفواتير وتطبيق العميل فقط (منفصل عن رقم دخول المدير).</p>
                 </div>
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-xs font-bold text-slate-300 block">العنوان بالتفصيل</label>
+                <label className="text-xs font-bold text-slate-300 block">عنوان الفرع بالتفصيل (للعرض في الفاتورة والتطبيق)</label>
                 <input
                   type="text"
                   value={branchFormAddress}

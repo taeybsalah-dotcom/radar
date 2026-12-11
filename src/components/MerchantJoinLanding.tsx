@@ -504,36 +504,40 @@ export const MerchantJoinLanding: React.FC = () => {
           {/* Quick Nav Anchors & Action CTA */}
           <div className="flex items-center gap-3 sm:gap-4">
             {showPosSections && (
-              <a
-                href="#pos"
+              <button
+                type="button"
+                onClick={() => document.getElementById('pos')?.scrollIntoView({ behavior: 'smooth' })}
                 className="text-xs font-semibold text-slate-300 hover:text-[#CCFF00] transition hidden md:block px-2 py-1"
               >
                 الكاشير الأوفلاين
-              </a>
+              </button>
             )}
             {showBookingsSection && (
-              <a
-                href="#bookings"
+              <button
+                type="button"
+                onClick={() => document.getElementById('bookings')?.scrollIntoView({ behavior: 'smooth' })}
                 className="text-xs font-semibold text-slate-300 hover:text-[#CCFF00] transition hidden md:block px-2 py-1"
               >
                 الحجوزات
-              </a>
+              </button>
             )}
             {showLoyaltySections && (
-              <a
-                href="#loyalty"
+              <button
+                type="button"
+                onClick={() => document.getElementById('loyalty')?.scrollIntoView({ behavior: 'smooth' })}
                 className="text-xs font-semibold text-slate-300 hover:text-[#CCFF00] transition hidden md:block px-2 py-1"
               >
                 محفظة الولاء
-              </a>
+              </button>
             )}
             {showPlansSection && (
-              <a
-                href="#pricing"
+              <button
+                type="button"
+                onClick={() => document.getElementById('pricing')?.scrollIntoView({ behavior: 'smooth' })}
                 className="text-xs font-semibold text-slate-300 hover:text-[#CCFF00] transition hidden md:block px-2 py-1"
               >
                 الباقات
-              </a>
+              </button>
             )}
 
             <button
@@ -1282,36 +1286,38 @@ export const MerchantJoinLanding: React.FC = () => {
               : 'اختر الباقة المناسبة لنشاطك وانطلق فوراً دون أي عقود طويلة.'}
           </p>
 
-          {/* Monthly / Annual Period Switch */}
-          <div className="pt-3 flex items-center justify-center">
-            <div className="p-1 rounded-full bg-slate-900/90 border border-slate-800 flex items-center text-xs font-bold shadow-2xl backdrop-blur-md">
-              <button
-                type="button"
-                onClick={() => setBillingPeriod('MONTHLY')}
-                className={`px-6 py-2.5 rounded-full transition-all duration-200 ${
-                  billingPeriod === 'MONTHLY'
-                    ? 'bg-slate-800 text-white font-black shadow-md'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                شهري
-              </button>
-              <button
-                type="button"
-                onClick={() => setBillingPeriod('ANNUAL')}
-                className={`px-6 py-2.5 rounded-full transition-all duration-200 flex items-center gap-2 ${
-                  billingPeriod === 'ANNUAL'
-                    ? 'bg-[#CCFF00] text-slate-950 font-black shadow-lg shadow-[#CCFF00]/20'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <span>سنوي</span>
-                <span className="text-[10px] bg-slate-950 text-[#CCFF00] px-2 py-0.5 rounded-full font-black">
-                  شهرين مجاناً
-                </span>
-              </button>
+          {/* Monthly / Annual Period Switch (hidden automatically when all plans are annual-only) */}
+          {dynamicPlans.some((p) => Number(p.monthly_amount || 0) > 0) && (
+            <div className="pt-3 flex items-center justify-center">
+              <div className="p-1 rounded-full bg-slate-900/90 border border-slate-800 flex items-center text-xs font-bold shadow-2xl backdrop-blur-md">
+                <button
+                  type="button"
+                  onClick={() => setBillingPeriod('MONTHLY')}
+                  className={`px-6 py-2.5 rounded-full transition-all duration-200 ${
+                    billingPeriod === 'MONTHLY'
+                      ? 'bg-slate-800 text-white font-black shadow-md'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  شهري
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBillingPeriod('ANNUAL')}
+                  className={`px-6 py-2.5 rounded-full transition-all duration-200 flex items-center gap-2 ${
+                    billingPeriod === 'ANNUAL'
+                      ? 'bg-[#CCFF00] text-slate-950 font-black shadow-lg shadow-[#CCFF00]/20'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <span>سنوي</span>
+                  <span className="text-[10px] bg-slate-950 text-[#CCFF00] px-2 py-0.5 rounded-full font-black">
+                    شهرين مجاناً
+                  </span>
+                </button>
+              </div>
             </div>
-          </div>
+          )}
         </div>
 
         {/* Dynamic Pricing Cards (Respects hidden/shown plans 100%) */}
@@ -1446,14 +1452,20 @@ export const MerchantJoinLanding: React.FC = () => {
                                   isFeaturedLime ? 'bg-slate-950 text-white' : 'bg-[#CCFF00] text-slate-950'
                                 }`}
                               >
-                                وفّر {(savings > 0 ? savings : monthlyVal * 2).toLocaleString()} بالسنة
+                                {monthlyVal > 0
+                                  ? `وفّر ${(savings > 0 ? savings : monthlyVal * 2).toLocaleString()} بالسنة`
+                                  : `تُعادل ${Math.round(yearlyVal / 12)} ر.س/شهر — تدفع سنوياً`}
                               </span>
                             </div>
                           )}
 
                           <p className={`text-xs mt-2 ${isFeaturedLime ? 'text-slate-800 font-bold' : isDarkPro ? 'text-slate-300 font-medium' : 'text-slate-500 font-medium'}`}>
                             {isDarkPro ? 'فرعين مشمولة' : 'فرع واحد'} +{' '}
-                            {billingPeriod === 'ANNUAL' ? (extraBranch * 10).toLocaleString() : extraBranch.toLocaleString()} لكل فرع زيادة
+                            {(billingPeriod === 'ANNUAL'
+                              ? Number(plan.extra_branch_yearly_price || extraBranch * 10)
+                              : extraBranch
+                            ).toLocaleString()}{' '}
+                            لكل فرع زيادة
                           </p>
                         </div>
 

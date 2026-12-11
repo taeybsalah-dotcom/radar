@@ -21,6 +21,86 @@ export const masterSupabase: SupabaseClient = createClient(MASTER_SUPABASE_URL, 
   },
 });
 
+export type TenantOperatingMode = 'full' | 'loyalty_only' | 'pos_only' | 'custom';
+
+export interface TenantAllowedModules {
+  loyalty: boolean;
+  pos: boolean;
+  orders: boolean;
+  bookings: boolean;
+  kds: boolean;
+  drivers: boolean;
+  inventory: boolean;
+}
+
+export const DEFAULT_ALLOWED_MODULES: TenantAllowedModules = {
+  loyalty: true,
+  pos: true,
+  orders: true,
+  bookings: true,
+  kds: true,
+  drivers: true,
+  inventory: true,
+};
+
+export function resolveAllowedModulesForMode(
+  mode: TenantOperatingMode,
+  custom?: Partial<TenantAllowedModules> | null
+): TenantAllowedModules {
+  if (mode === 'loyalty_only') {
+    return {
+      loyalty: true,
+      pos: false,
+      orders: false,
+      bookings: false,
+      kds: false,
+      drivers: false,
+      inventory: false,
+    };
+  }
+  if (mode === 'pos_only') {
+    return {
+      loyalty: false,
+      pos: true,
+      orders: true,
+      bookings: true,
+      kds: true,
+      drivers: true,
+      inventory: true,
+    };
+  }
+  if (mode === 'custom') {
+    return {
+      loyalty: custom?.loyalty !== false,
+      pos: custom?.pos !== false,
+      orders: custom?.orders !== false,
+      bookings: custom?.bookings !== false,
+      kds: custom?.kds !== false,
+      drivers: custom?.drivers !== false,
+      inventory: custom?.inventory !== false,
+    };
+  }
+  return { ...DEFAULT_ALLOWED_MODULES };
+}
+
+export interface MasterStoreRecord {
+  id: string;
+  name: string;
+  slug: string;
+  store_code?: string | null;
+  logo_url?: string | null;
+  status: string;
+  subscription_status?: string;
+  subscription_plan?: string;
+  manager_name?: string | null;
+  manager_contact?: string | null;
+  custom_domain?: string | null;
+  tenant_id: string;
+  fulfillment_settings?: Record<string, any>;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface TenantRecord {
   id: string; // 'radar', 'sadeem', etc.
   name: string; // 'رادار', 'سديم الأثر'
@@ -38,6 +118,8 @@ export interface TenantRecord {
   pwa_name?: string | null;
   copyright_holder?: string | null;
   status: 'active' | 'suspended' | 'maintenance';
+  operating_mode?: TenantOperatingMode;
+  allowed_modules?: TenantAllowedModules;
   admin_name?: string | null;
   admin_phone?: string | null;
   admin_email?: string | null;
@@ -543,4 +625,53 @@ export async function uploadLogoToStorage(file: File): Promise<string> {
 
   const { data: urlData } = masterSupabase.storage.from(bucketName).getPublicUrl(filePath);
   return urlData.publicUrl;
+}
+
+/**
+ * 🏪 Fetch All Stores Belonging to a Specific Tenant (or All Tenants)
+ */
+export async function fetchMasterTenantStores(tenantId?: string): Promise<MasterStoreRecord[]> {
+  const { data, error } = await masterSupabase.rpc('master_get_tenant_stores', {
+    p_master_token: SOVEREIGN_MASTER_TOKEN,
+    p_tenant_id: tenantId || null,
+  });
+
+  if (error) {
+    console.error('[Master Control] master_get_tenant_stores RPC error:', error);
+    throw new Error(error.message || 'فشل استعلام متاجر الوكيل');
+  }
+
+  return Array.isArray(data) ? (data as MasterStoreRecord[]) : [];
+}
+
+/**
+ * 🎛️ Sovereign Store Control (Status & Operating Mode / Modules from Mother Platform)
+ */
+export async function executeMasterUpdateStoreControl(
+  storeId: string,
+  payload: {
+    status?: 'active' | 'suspended';
+    operating_mode?: 'full' | 'loyalty_only' | 'pos_only';
+    fulfillment_patch?: Record<string, any>;
+  }
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    const { data, error } = await masterSupabase.rpc('master_update_store_control', {
+      p_master_token: SOVEREIGN_MASTER_TOKEN,
+      p_store_id: storeId,
+      p_data: payload,
+    });
+
+    if (error) {
+      return { success: false, error: error.message };
+    }
+
+    if ((data as any)?.success === false) {
+      return { success: false, error: (data as any)?.error || 'فشل تحديث المتجر' };
+    }
+
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'حدث خطأ أثناء تحديث المتجر' };
+  }
 }

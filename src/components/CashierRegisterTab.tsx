@@ -1,12 +1,12 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { Store, StoreStaff, StoreBranch, Customer, CatalogItem, Tier, POSCartDiscount, POSCashMovement, POSShift, StoreSpecialist, ServiceBooking, getStoreActiveModules } from '../types';
 import { LoyaltyService, cleanBranchUUID } from '../lib/supabase';
+import { getBusinessTemplate } from '../config/businessTemplates';
 import { WalletPassService } from '../lib/walletPassService';
 import { LoyaltyEvents } from '../lib/events';
 import { playBeepSound } from '../lib/sound';
 import { generateZatcaTLVQR } from '../lib/zatcaQR';
 import { QRCodeSVG } from 'qrcode.react';
-import confetti from 'canvas-confetti';
 import {
   ShoppingBag,
   Search,
@@ -49,9 +49,25 @@ import {
   Radio,
   Tablet,
   Smartphone,
+  Download,
+  Share2,
+  Zap,
+  ChevronUp,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { OfflineSyncEngine } from '../lib/offlineSync';
 import { InventoryService } from '../lib/inventoryService';
+import {
+  renderSalesReceiptPng,
+  downloadReceiptPng,
+  sendReceiptPngViaWhatsApp,
+  formatReceiptDateTime,
+  isWalkInPlaceholderPhone,
+  canNativeShareFiles,
+  getStoreCrNumber,
+  getStoreLoyaltyQrUrl,
+  resolveReceiptBranchContact,
+} from '../lib/receiptImageGenerator';
 import { OfflineSyncModal } from './OfflineSyncModal';
 import { CashierDiscountModal } from './CashierDiscountModal';
 import { CashierRecentReceiptsModal } from './CashierRecentReceiptsModal';
@@ -60,6 +76,17 @@ import { CashierTableSelectorModal } from './CashierTableSelectorModal';
 import { CashierCashMovementModal } from './CashierCashMovementModal';
 import { CashierAppointmentsModal } from './CashierAppointmentsModal';
 import { DriverService } from '../lib/driverService';
+
+function sanitizeDecimalInput(raw: string): string {
+  const ascii = String(raw || '')
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[،,]/g, '.')
+    .replace(/[^0-9.]/g, '');
+  const dotIdx = ascii.indexOf('.');
+  if (dotIdx === -1) return ascii;
+  return ascii.slice(0, dotIdx + 1) + ascii.slice(dotIdx + 1).replace(/\./g, '');
+}
 
 export interface POSCartItem {
   id: string; // unique cart entry id
@@ -89,6 +116,7 @@ interface CashierRegisterTabProps {
   store: Store;
   activeStaff: StoreStaff;
   activeBranch: StoreBranch | null;
+  storeBranches?: StoreBranch[];
   customer: Customer | null;
   tiers: Tier[];
   setCustomer: (cust: Customer | null) => void;
@@ -99,6 +127,7 @@ interface CashierRegisterTabProps {
   liveOrders?: any[];
   liveBookings?: ServiceBooking[];
   activeShift?: POSShift | null;
+  onShiftResolved?: (shift: POSShift) => void;
   transferredOrder?: any | null;
   onClearTransferredOrder?: () => void;
 }
@@ -107,6 +136,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
   store,
   activeStaff,
   activeBranch,
+  storeBranches = [],
   customer,
   tiers,
   setCustomer,
@@ -117,6 +147,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
   liveOrders = [],
   liveBookings = [],
   activeShift,
+  onShiftResolved,
   transferredOrder,
   onClearTransferredOrder,
 }) => {
@@ -143,6 +174,10 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
 
   // Active store modules based on merchant activity & permissions
   const activeModules = useMemo(() => getStoreActiveModules(store), [store]);
+  const businessTemplate = useMemo(
+    () => getBusinessTemplate(activeModules.businessType),
+    [activeModules.businessType]
+  );
 
   // Catalog State
   const [catalogItems, setCatalogItems] = useState<CatalogItem[]>([]);
@@ -153,6 +188,12 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
   // Cart State
   const [cartItems, setCartItems] = useState<POSCartItem[]>([]);
   const [orderType, setOrderType] = useState<'dine_in' | 'takeaway' | 'delivery' | 'car'>('dine_in');
+
+  useEffect(() => {
+    if (!businessTemplate.fulfillmentChannels.dine_in.supported && orderType === 'dine_in') {
+      setOrderType('takeaway');
+    }
+  }, [businessTemplate.fulfillmentChannels.dine_in.supported, orderType]);
   const [tableNumber, setTableNumber] = useState('');
   const [carPlate, setCarPlate] = useState('');
   const [selectedDriverId, setSelectedDriverId] = useState<string>('');
@@ -242,10 +283,13 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
 
   // Checkout Modal State
   const [isCheckoutModalOpen, setIsCheckoutModalOpen] = useState(false);
+  const [isMobileCartOpen, setIsMobileCartOpen] = useState(false);
+  const [isQuickToolsOpen, setIsQuickToolsOpen] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [paymentMethod, setPaymentMethod] = useState<'card' | 'cash' | 'points' | 'split'>('card');
-  const [cashTendered, setCashTendered] = useState<number | ''>('');
-  const [splitCashAmount, setSplitCashAmount] = useState<number | ''>('');
-  const [splitCardAmount, setSplitCardAmount] = useState<number | ''>('');
+  const [cashTendered, setCashTendered] = useState<string>('');
+  const [splitCashAmount, setSplitCashAmount] = useState<string>('');
+  const [splitCardAmount, setSplitCardAmount] = useState<string>('');
   const [isSubmittingCheckout, setIsSubmittingCheckout] = useState(false);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
 
@@ -261,6 +305,13 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
   const [isReceiptModalOpen, setIsReceiptModalOpen] = useState(false);
   const [isWhatsAppInputOpen, setIsWhatsAppInputOpen] = useState(false);
   const [customWhatsAppPhone, setCustomWhatsAppPhone] = useState('');
+  const [isExportingReceiptPng, setIsExportingReceiptPng] = useState(false);
+  const [receiptPngNotice, setReceiptPngNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    setReceiptPngNotice(null);
+    setIsWhatsAppInputOpen(false);
+  }, [completedOrder?.order_number, isReceiptModalOpen]);
 
   // ⏸️ Parked / Held Orders State (تعليق واسترجاع الفواتير)
   const branchKey = activeBranch?.id || activeStaff.branch_id || 'default';
@@ -729,6 +780,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
   // Cash Change Calculation
   const changeDue = useMemo(() => {
     if (paymentMethod !== 'cash') return 0;
+    if (cashTendered.trim() === '') return 0;
     const num = Number(cashTendered) || 0;
     return Math.max(0, Math.round((num - cartGrandTotal) * 100) / 100);
   }, [paymentMethod, cashTendered, cartGrandTotal]);
@@ -771,19 +823,21 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
   };
 
   // Complete Checkout Sale
-  const handleCompleteSale = async () => {
+  const handleCompleteSale = async (overrideMethod?: 'card' | 'cash' | 'points' | 'split') => {
     if (cartItems.length === 0 || isSubmittingCheckout) return;
+    const effectivePaymentMethod: 'card' | 'cash' | 'points' | 'split' =
+      typeof overrideMethod === 'string' ? overrideMethod : paymentMethod;
 
     if (!transferredMetadata?.isAppPrepaid) {
-      if (paymentMethod === 'cash') {
-        const tendered = Number(cashTendered) || 0;
+      if (effectivePaymentMethod === 'cash') {
+        const tendered = cashTendered.trim() === '' ? cartGrandTotal : (Number(cashTendered) || 0);
         if (tendered < cartGrandTotal) {
           setCheckoutError(`المبلغ المدفوع كاش (${tendered} ﷼) أقل من إجمالي الفاتورة (${cartGrandTotal} ﷼)`);
           return;
         }
       }
 
-      if (paymentMethod === 'split') {
+      if (effectivePaymentMethod === 'split') {
         const c = Number(splitCashAmount) || 0;
         const k = Number(splitCardAmount) || 0;
         if (Math.abs(c + k - cartGrandTotal) > 0.1) {
@@ -829,8 +883,8 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
         fulfillment_details: {
           table_number: orderType === 'dine_in' ? tableNumber.trim() || undefined : undefined,
           car_plate: orderType === 'car' ? carPlate.trim() || undefined : undefined,
-          split_cash: paymentMethod === 'split' ? Number(splitCashAmount || 0) : undefined,
-          split_card: paymentMethod === 'split' ? Number(splitCardAmount || 0) : undefined,
+          split_cash: effectivePaymentMethod === 'split' ? Number(splitCashAmount || 0) : undefined,
+          split_card: effectivePaymentMethod === 'split' ? Number(splitCardAmount || 0) : undefined,
         },
         driver_id: orderType === 'delivery' && selectedDriverId ? selectedDriverId : undefined,
         driver_name: orderType === 'delivery' && selectedDriver ? selectedDriver.name : undefined,
@@ -842,9 +896,9 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
         tax_amount: cartVatAmount,
         total_amount: cartGrandTotal,
         total_price: cartGrandTotal,
-        payment_method: transferredMetadata?.isAppPrepaid ? 'online' : paymentMethod,
+        payment_method: transferredMetadata?.isAppPrepaid ? 'online' : effectivePaymentMethod,
         payment_status: 'paid',
-        status: 'pending',
+        status: activeModules.kds || orderType === 'delivery' ? 'accepted' : 'completed',
         cashier_id: activeStaff.id,
         cashier_name: activeStaff.name,
         shift_id: activeShift?.id || null,
@@ -867,7 +921,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
           const updateFields: any = {
             status: 'accepted', // 👨‍🍳 معتمد من الكاشير - يرسل للمطبخ في بداية التحضير
             payment_status: 'paid', // 💰 مسدد
-            payment_method: transferredMetadata?.isAppPrepaid ? 'online' : paymentMethod,
+            payment_method: transferredMetadata?.isAppPrepaid ? 'online' : effectivePaymentMethod,
             points_awarded: true,
             cashier_id: activeStaff.id,
             cashier_name: activeStaff.name,
@@ -978,7 +1032,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
           customerPhone: customer?.phone,
           customerName: customer?.name,
           cartGrandTotal,
-          paymentMethod,
+          paymentMethod: effectivePaymentMethod,
           activeStaff: { id: activeStaff.id, name: activeStaff.name },
           branchId: cleanBranchUUID(activeBranch?.id) || null,
           branchName: activeBranch?.name || null,
@@ -1101,14 +1155,8 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
         console.warn('Inventory auto-deduction error on POS checkout:', invErr);
       }
 
-      // 3. Play celebratory cash register ka-ching & throw confetti
+      // 3. Play cash register ka-ching
       playBeepSound('commission');
-      confetti({
-        particleCount: 90,
-        spread: 70,
-        origin: { y: 0.6 },
-        colors: [brandSecondary, '#10B981', '#38BDF8', '#FFFFFF'],
-      });
 
       // 4. Prepare completed order for printable receipt
       const finalReceiptTotal = savedOrder?.total_amount ?? cartGrandTotal;
@@ -1125,14 +1173,15 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
         pointsEarned: isAlreadyAwarded ? Number(transferredOrder?.loyalty_points_earned || 0) : pointsEarned,
         is_already_rewarded: isAlreadyAwarded,
         is_offline: isOfflineOrder,
-        cashTendered: paymentMethod === 'cash' ? Number(cashTendered) : undefined,
-        changeDue: paymentMethod === 'cash' ? changeDue : undefined,
-        softpos_auth: paymentMethod === 'card' && softPosAuthReference ? softPosAuthReference : undefined,
-        card_channel: paymentMethod === 'card' ? (softPosAuthReference ? 'softpos' : 'external_pos') : undefined,
+        cashTendered: effectivePaymentMethod === 'cash' ? (cashTendered.trim() === '' ? cartGrandTotal : Number(cashTendered)) : undefined,
+        changeDue: effectivePaymentMethod === 'cash' ? changeDue : undefined,
+        softpos_auth: effectivePaymentMethod === 'card' && softPosAuthReference ? softPosAuthReference : undefined,
+        card_channel: effectivePaymentMethod === 'card' ? (softPosAuthReference ? 'softpos' : 'external_pos') : undefined,
       };
 
       setCompletedOrder(completeInfo);
       setIsCheckoutModalOpen(false);
+      setIsMobileCartOpen(false);
       setIsReceiptModalOpen(true);
 
       // 5. If this invoice was converted from an app booking, confirm the booking
@@ -1189,15 +1238,76 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
     );
   }, [completedOrder, store]);
 
-  // Handle Sending WhatsApp Receipt
-  const handleSendWhatsAppReceipt = () => {
-    if (!completedOrder) return;
-    const phone = customWhatsAppPhone.trim() || completedOrder.customer_phone || '';
-    if (!phone) return;
-    const url = LoyaltyService.generateCustomerOrderWhatsAppUrl(store, completedOrder, phone);
-    window.open(url, '_blank');
-    setIsWhatsAppInputOpen(false);
-    setCustomWhatsAppPhone('');
+  const storeCrNumber = getStoreCrNumber(store);
+  const receiptBranchContact = useMemo(
+    () => resolveReceiptBranchContact(completedOrder, activeBranch, storeBranches),
+    [completedOrder, activeBranch, storeBranches]
+  );
+  const loyaltyReceiptQrUrl = useMemo(
+    () => (!isVatEnabled && activeModules.loyalty ? getStoreLoyaltyQrUrl(store) : ''),
+    [isVatEnabled, activeModules.loyalty, store]
+  );
+
+  // Handle Sending WhatsApp PNG Receipt
+  const handleSendPngWhatsApp = async (
+    phoneOverride?: string,
+    preferNativeShare = false
+  ) => {
+    if (!completedOrder || isExportingReceiptPng) return;
+    const targetPhone = phoneOverride ?? customWhatsAppPhone.trim() ?? completedOrder.customer_phone ?? '';
+    if (!preferNativeShare && isWalkInPlaceholderPhone(targetPhone)) {
+      setIsWhatsAppInputOpen(true);
+      return;
+    }
+
+    setIsExportingReceiptPng(true);
+    setReceiptPngNotice(null);
+    try {
+      const blob = await renderSalesReceiptPng(store, completedOrder, {
+        isVatEnabled,
+        zatcaQrValue,
+        activeBranch,
+        branches: storeBranches,
+      });
+      const result = await sendReceiptPngViaWhatsApp({
+        blob,
+        filename: `invoice-${completedOrder.order_number || 'pos'}.png`,
+        phone: targetPhone,
+        title: `فاتورة ${store.name}`,
+        preferNativeShare,
+      });
+      if (result === 'copied_and_opened_wa') {
+        setReceiptPngNotice('✅ تم نسخ صورة الفاتورة (PNG) وفتح محادثة العميل — اضغط لصق (Ctrl+V) في واتساب لإرسالها فوراً!');
+      } else if (result === 'downloaded_and_opened_wa') {
+        setReceiptPngNotice('📥 تم تحميل صورة الفاتورة (PNG) وفتح محادثة العميل — أرفق الصورة في المحادثة.');
+      }
+      setIsWhatsAppInputOpen(false);
+      setCustomWhatsAppPhone('');
+    } catch (err) {
+      console.error('Failed to export receipt PNG', err);
+      setReceiptPngNotice('تعذر تجهيز صورة الفاتورة حالياً، يمكنك استخدام الطباعة الحرارية.');
+    } finally {
+      setIsExportingReceiptPng(false);
+    }
+  };
+
+  const handleDownloadReceiptPng = async () => {
+    if (!completedOrder || isExportingReceiptPng) return;
+    setIsExportingReceiptPng(true);
+    try {
+      const blob = await renderSalesReceiptPng(store, completedOrder, {
+        isVatEnabled,
+        zatcaQrValue,
+        activeBranch,
+        branches: storeBranches,
+      });
+      downloadReceiptPng(blob, `invoice-${completedOrder.order_number || 'pos'}.png`);
+      setReceiptPngNotice('📥 تم تحميل صورة الفاتورة (PNG) على جهازك بنجاح.');
+    } catch (err) {
+      console.error('Failed to download receipt PNG', err);
+    } finally {
+      setIsExportingReceiptPng(false);
+    }
   };
 
   // ⏸️ Handlers for Parking / Holding Orders
@@ -1266,822 +1376,945 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
     setParkedOrders((prev) => prev.filter((p) => p.id !== parkedId));
   };
 
-  return (
-    <div className="space-y-4 animate-fade-in text-right" dir="rtl">
-      
-      {/* 🚀 Bar 1: Order Type & Catalog Search */}
-      <div className={`border rounded-2xl p-3 flex flex-wrap items-center justify-between gap-3 shadow-sm backdrop-blur-md transition-colors ${
-        isDarkTheme ? 'bg-slate-900/80 border-slate-800' : isWarmTheme ? 'bg-[#FCFAF6] border-[#EFE6D8]' : 'bg-white border-slate-200'
-      }`}>
-        
-        {/* Order Type Selector (Only for Stores with Orders / Food / Retail) */}
-        {activeModules.orders && (
-          <div className="flex flex-wrap items-center gap-2">
-            <div className={`flex items-center gap-1 p-1 rounded-xl border text-xs font-bold ${
-              isDarkTheme ? 'bg-slate-950 border-slate-800' : 'bg-slate-100 border-slate-200'
-            }`}>
-              <button
-                type="button"
-                onClick={() => setOrderType('dine_in')}
-                style={orderType === 'dine_in' ? {
-                  backgroundColor: brandColors.secondary,
-                  color: brandColors.contrastOnSecondary,
-                  boxShadow: `0 4px 12px ${brandColors.glow}`
-                } : undefined}
-                className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition ${
-                  orderType === 'dine_in'
-                    ? `font-black shadow-sm ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
-                    : isDarkTheme ? 'text-slate-400 hover:text-white' : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Utensils className="w-3.5 h-3.5" />
-                <span>محلي 🍽️</span>
-              </button>
+  const handleExpressCardPay = () => {
+    if (cartItems.length === 0 || isSubmittingCheckout) return;
+    setPaymentMethod('card');
+    if (isSoftPosEnabled && useSoftPosForCard) {
+      setCheckoutError(null);
+      setIsCheckoutModalOpen(true);
+      return;
+    }
+    void handleCompleteSale('card');
+  };
 
-              <button
-                type="button"
-                onClick={() => setOrderType('takeaway')}
-                style={orderType === 'takeaway' ? {
-                  backgroundColor: brandColors.secondary,
-                  color: brandColors.contrastOnSecondary,
-                  boxShadow: `0 4px 12px ${brandColors.glow}`
-                } : undefined}
-                className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition ${
-                  orderType === 'takeaway'
-                    ? `font-black shadow-sm ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
-                    : isDarkTheme ? 'text-slate-400 hover:text-white' : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Package className="w-3.5 h-3.5" />
-                <span>سفري 🥡</span>
-              </button>
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'F2') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      } else if (e.key === 'F8') {
+        if (cartItems.length > 0 && !isCheckoutModalOpen && !isReceiptModalOpen) {
+          e.preventDefault();
+          setCashTendered('');
+          setSplitCashAmount('');
+          setSplitCardAmount('');
+          setCheckoutError(null);
+          setIsCheckoutModalOpen(true);
+        }
+      } else if (e.key === 'F9') {
+        if (cartItems.length > 0 && !isDiscountModalOpen) {
+          e.preventDefault();
+          setIsDiscountModalOpen(true);
+        }
+      } else if (e.key === 'Escape') {
+        setIsQuickToolsOpen(false);
+        setIsMobileCartOpen(false);
+        setIsCustomerLookupOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [cartItems.length, isCheckoutModalOpen, isReceiptModalOpen, isDiscountModalOpen]);
 
-              <button
-                type="button"
-                onClick={() => setOrderType('car')}
-                style={orderType === 'car' ? {
-                  backgroundColor: brandColors.secondary,
-                  color: brandColors.contrastOnSecondary,
-                  boxShadow: `0 4px 12px ${brandColors.glow}`
-                } : undefined}
-                className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition ${
-                  orderType === 'car'
-                    ? `font-black shadow-sm ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
-                    : isDarkTheme ? 'text-slate-400 hover:text-white' : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Car className="w-3.5 h-3.5" />
-                <span>سيارة 🚗</span>
-              </button>
+  const renderCartPanelContent = (isSheet: boolean) => (
+    <div className="flex flex-col h-full min-h-0">
+      {/* Ticket Header */}
+      <div className={`flex items-center justify-between pb-2.5 border-b shrink-0 ${isDarkTheme ? 'border-slate-800' : 'border-slate-200'}`}>
+        <div className="flex items-center gap-2">
+          <Receipt className="w-4 h-4 text-amber-500" />
+          <h3 className={`text-sm font-black ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>تذكرة الفاتورة</h3>
+          {cartItems.length > 0 && (
+            <span
+              className={`text-[10px] px-2 py-0.5 rounded-full font-black tabular-nums ${
+                brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'
+              }`}
+              style={{ backgroundColor: brandColors.secondary }}
+            >
+              {cartItems.reduce((s, it) => s + it.quantity, 0)}
+            </span>
+          )}
+        </div>
 
+        <div className="flex items-center gap-1.5">
+          {cartItems.length > 0 && (
+            <button
+              type="button"
+              onClick={handleOpenParkModal}
+              className="text-amber-500 hover:text-amber-600 text-[11px] font-bold flex items-center gap-1 transition px-2 py-1 rounded-lg bg-amber-500/10 border border-amber-500/30 hover:bg-amber-500/20"
+              title="تعليق هذا الطلب لخدمة عميل آخر في الطابور"
+            >
+              <Pause className="w-3 h-3" />
+              <span>تعليق</span>
+            </button>
+          )}
+
+          {cartItems.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setCartItems([]);
+                setCustomer(null);
+                setAppliedDiscount(null);
+              }}
+              className="text-rose-500 hover:text-rose-600 text-[11px] font-bold flex items-center gap-1 transition px-1.5 py-1"
+              title="تفريغ السلة بالكامل"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>تفريغ</span>
+            </button>
+          )}
+
+          {isSheet && (
+            <button
+              type="button"
+              onClick={() => setIsMobileCartOpen(false)}
+              className={`w-7 h-7 rounded-full flex items-center justify-center border ${
+                isDarkTheme ? 'bg-slate-800 border-slate-700 text-slate-300' : 'bg-slate-100 border-slate-200 text-slate-700'
+              }`}
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Scrollable Middle: Transferred Banner + Customer + Items */}
+      <div className="flex-1 min-h-0 overflow-y-auto space-y-2.5 py-2.5 pr-0.5">
+        {transferredMetadata && (
+          <div className="p-2.5 rounded-2xl bg-gradient-to-r from-blue-950 via-slate-900 to-indigo-950 border border-blue-500/50 space-y-1 shadow-md animate-fade-in">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5 text-xs font-black text-blue-300">
+                <span>{transferredMetadata.orderSource === 'customer_app_booking' ? '📅 حجز موعد تطبيق' : '📱 طلب أونلاين عبر التطبيق'}</span>
+                <span className="font-mono text-white">#{transferredMetadata.appOrderNumber}</span>
+              </div>
               <button
                 type="button"
-                onClick={() => setOrderType('delivery')}
-                style={orderType === 'delivery' ? {
-                  backgroundColor: brandColors.secondary,
-                  color: brandColors.contrastOnSecondary,
-                  boxShadow: `0 4px 12px ${brandColors.glow}`
-                } : undefined}
-                className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition ${
-                  orderType === 'delivery'
-                    ? `font-black shadow-sm ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
-                    : isDarkTheme ? 'text-slate-400 hover:text-white' : 'text-slate-600 hover:text-slate-900'
-                }`}
+                onClick={() => {
+                  setTransferredMetadata(null);
+                  if (onClearTransferredOrder) onClearTransferredOrder();
+                }}
+                className="text-slate-400 hover:text-white p-1 rounded-md text-[10px] transition"
+                title="فصل ارتباط الطلب"
               >
-                <span>🛵 توصيل</span>
+                <X className="w-3.5 h-3.5" />
               </button>
             </div>
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-slate-400">حالة السداد:</span>
+              {transferredMetadata.isAppPrepaid ? (
+                <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold">
+                  ✅ مدفوع بالتطبيق
+                </span>
+              ) : (
+                <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold">
+                  ⏳ الدفع بالفرع
+                </span>
+              )}
+            </div>
+          </div>
+        )}
 
-            {/* Dynamic Detail input based on order type */}
-            {orderType === 'dine_in' && (
-              <div className="flex items-center gap-1.5 animate-fade-in">
-                <span className={`text-xs font-bold ${isDarkTheme ? 'text-slate-400' : 'text-slate-600'}`}>الطاولة:</span>
-                <input
-                  type="text"
-                  placeholder="رقم 1, 2..."
-                  value={tableNumber}
-                  onChange={(e) => setTableNumber(e.target.value)}
-                  className={`rounded-xl px-3 py-1.5 text-xs font-bold w-20 outline-none border transition ${
-                    isDarkTheme
-                      ? 'bg-slate-950 border-slate-800 focus:border-slate-600 text-white'
-                      : 'bg-slate-50 border-slate-200 focus:border-slate-400 text-slate-900'
-                  }`}
-                />
+        {/* 👤 Customer Loyalty Capsule */}
+        <div className={`rounded-2xl p-2 border space-y-1.5 ${isDarkTheme ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200'}`}>
+          {customer ? (
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 min-w-0">
+                <div
+                  className="w-8 h-8 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 border"
+                  style={{ backgroundColor: `${brandColors.secondary}15`, borderColor: `${brandColors.secondary}35`, color: isDarkTheme ? brandColors.secondary : brandColors.textOnLightHex }}
+                >
+                  👤
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <p className={`text-xs font-black truncate ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>{customer.name || 'عميل مميز'}</p>
+                    {customerTier && (
+                      <span className="text-[9px] px-1.5 rounded bg-amber-500/20 text-amber-600 dark:text-amber-300 font-bold border border-amber-500/30">
+                        {customerTier.tier_name}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 text-[10px] text-slate-500 font-mono">
+                    <span dir="ltr">{customer.phone}</span>
+                    <span className="font-bold" style={{ color: isDarkTheme ? brandColors.secondary : brandColors.textOnLightHex }}>
+                      {(() => {
+                        const wCfg = WalletPassService.getWalletConfig(store);
+                        if (wCfg.loyalty_mode === 'stamps') {
+                          const target = wCfg.stamps_target || 6;
+                          const bal = customer.wallet_balance || 0;
+                          const cur = bal > 0 && bal % target === 0 ? target : bal % target;
+                          return `${wCfg.stamps_icon || '☕'} ${cur}/${target} أختام`;
+                        }
+                        return `⭐ ${customer.wallet_balance} نقطة`;
+                      })()}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setCustomer(null)}
+                className="text-slate-400 hover:text-rose-500 p-1 text-xs"
+                title="فك ربط العميل"
+              >
+                ✕
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onOpenCustomerScanner}
+                style={{
+                  backgroundColor: `${brandColors.secondary}15`,
+                  borderColor: `${brandColors.secondary}35`,
+                  color: isDarkTheme ? brandColors.secondary : brandColors.textOnLightHex
+                }}
+                className="flex-1 py-1.5 px-2.5 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1.5 transition active:scale-95"
+              >
+                <QrCode className="w-3.5 h-3.5" />
+                <span>باركود العميل</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsCustomerLookupOpen(true)}
+                className={`py-1.5 px-2.5 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 transition ${
+                  isDarkTheme
+                    ? 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-300'
+                    : 'bg-white hover:bg-slate-100 border-slate-200 text-slate-700'
+                }`}
+              >
+                <User className="w-3.5 h-3.5 text-slate-400" />
+                <span>رقم الجوال</span>
+              </button>
+            </div>
+          )}
+
+          {customerDiscountPct > 0 && (
+            <div className="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold flex items-center justify-between bg-emerald-500/10 px-2 py-1 rounded-lg border border-emerald-500/25">
+              <span>✨ خصم رتبة العضوية:</span>
+              <span>%{customerDiscountPct}</span>
+            </div>
+          )}
+        </div>
+
+        {/* Cart Items List */}
+        <div className="space-y-2">
+          {cartItems.length === 0 ? (
+            <div className="py-10 text-center text-slate-400 space-y-2">
+              <ShoppingBag className="w-9 h-9 mx-auto text-slate-400 opacity-50" />
+              <p className={`text-xs font-bold ${isDarkTheme ? 'text-slate-300' : 'text-slate-700'}`}>السلة فارغة</p>
+              <p className="text-[10px] text-slate-400">اضغط على أي صنف لإضافته فوراً</p>
+            </div>
+          ) : (
+            cartItems.map((item) => (
+              <div
+                key={item.id}
+                className={`p-2.5 rounded-2xl border space-y-1.5 transition ${
+                  isDarkTheme
+                    ? 'bg-slate-950/70 border-slate-800/80 hover:border-slate-700'
+                    : 'bg-slate-50 border-slate-200/80 hover:border-slate-300'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <p className={`text-xs font-bold leading-snug line-clamp-2 ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>{item.catalog_item.name}</p>
+                      {item.catalog_item.item_type === 'service' && (
+                        <span className="text-[9px] bg-purple-500/15 text-purple-600 dark:text-purple-300 border border-purple-500/30 px-1.5 rounded-md font-bold">
+                          خدمة
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[10px] text-slate-500 font-mono tabular-nums">
+                      {item.unit_price.toFixed(2)} ﷼
+                    </p>
+                  </div>
+
+                  <span className={`text-xs font-black font-mono tabular-nums shrink-0 ${isDarkTheme ? 'text-amber-400' : 'text-slate-900'}`}>
+                    {item.total_price.toFixed(2)} ﷼
+                  </span>
+                </div>
+
+                {item.catalog_item.item_type === 'service' && (
+                  <div className="pt-1 flex items-center gap-1.5 text-[11px] bg-purple-500/10 px-2 py-1 rounded-xl border border-purple-500/20">
+                    <Scissors className="w-3 h-3 text-purple-500 shrink-0" />
+                    <span className="text-purple-600 dark:text-purple-300 font-bold shrink-0 text-[10px]">المختص:</span>
+                    <select
+                      value={item.specialist_id || ''}
+                      onChange={(e) => handleSetItemSpecialist(item.id, e.target.value)}
+                      className={`rounded-lg px-2 py-0.5 text-[10px] font-bold outline-none flex-1 truncate cursor-pointer border ${
+                        isDarkTheme
+                          ? 'bg-slate-900 border-slate-700 text-white'
+                          : 'bg-white border-slate-200 text-slate-900'
+                      }`}
+                    >
+                      <option value="">أي مختص متاح</option>
+                      {specialists.map((spec) => (
+                        <option key={spec.id} value={spec.id}>
+                          {spec.name} {spec.specialty ? `(${spec.specialty})` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <div className={`flex items-center justify-between pt-1 border-t text-xs ${isDarkTheme ? 'border-slate-800' : 'border-slate-200'}`}>
+                  <div className={`flex items-center gap-1.5 px-2 py-0.5 rounded-lg border ${
+                    isDarkTheme ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
+                  }`}>
+                    <button
+                      type="button"
+                      onClick={() => handleUpdateQty(item.id, -1)}
+                      className="w-6 h-6 rounded flex items-center justify-center text-slate-400 hover:text-slate-900 dark:hover:text-white font-black"
+                    >
+                      -
+                    </button>
+                    <span className={`w-6 text-center font-black font-mono tabular-nums ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>{item.quantity}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleUpdateQty(item.id, 1)}
+                      className="w-6 h-6 rounded flex items-center justify-center text-amber-500 hover:text-amber-600 font-black"
+                    >
+                      +
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleOpenItemNote(item)}
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${
+                        item.notes
+                          ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300 border-amber-500/40'
+                          : isDarkTheme
+                          ? 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+                          : 'bg-white text-slate-600 border-slate-200 hover:text-slate-900'
+                      }`}
+                    >
+                      {item.notes ? `ملاحظة: ${item.notes}` : '+ ملاحظة'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveItem(item.id)}
+                      className="text-slate-400 hover:text-rose-500 p-1 transition"
+                      title="حذف الصنف"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+
+      {/* Pinned Footer: Discount + Totals + Express Pay */}
+      <div className={`pt-2.5 border-t space-y-2.5 shrink-0 ${isDarkTheme ? 'border-slate-800' : 'border-slate-200'}`}>
+        {appliedDiscount ? (
+          <div className="p-2 rounded-xl bg-gradient-to-r from-amber-500/15 via-amber-500/5 to-transparent border border-amber-500/30 flex items-center justify-between text-xs">
+            <div className="flex items-center gap-1.5 text-amber-700 dark:text-amber-300 min-w-0">
+              <Tag className="w-3.5 h-3.5 shrink-0 text-amber-500" />
+              <span className="font-bold truncate">
+                {appliedDiscount.type === 'complimentary'
+                  ? 'ضيافة 100%'
+                  : appliedDiscount.type === 'percentage'
+                  ? `خصم ${appliedDiscount.value}%`
+                  : appliedDiscount.coupon_code
+                  ? `كوبون [${appliedDiscount.coupon_code}]`
+                  : `خصم ${appliedDiscount.amount} ﷼`}
+              </span>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <span className="font-mono font-black text-rose-500">-{cartDiscountAmount.toFixed(2)} ﷼</span>
+              <button
+                type="button"
+                onClick={() => setAppliedDiscount(null)}
+                className="p-0.5 text-slate-400 hover:text-rose-500 transition"
+                title="إلغاء الخصم"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button
+            type="button"
+            disabled={cartItems.length === 0}
+            onClick={() => setIsDiscountModalOpen(true)}
+            className={`w-full py-1.5 px-3 rounded-xl border text-xs font-bold flex items-center justify-between transition disabled:opacity-40 ${
+              isDarkTheme
+                ? 'bg-slate-950 hover:bg-slate-900 text-slate-400 hover:text-amber-300 border-slate-800'
+                : 'bg-slate-50 hover:bg-slate-100 text-slate-600 hover:text-slate-900 border-slate-200'
+            }`}
+          >
+            <span className="flex items-center gap-1.5">
+              <Percent className="w-3.5 h-3.5 text-amber-500" />
+              <span>تطبيق خصم أو كوبون</span>
+            </span>
+            <span className="text-[10px] text-slate-500 font-mono">F9</span>
+          </button>
+        )}
+
+        <div className={`space-y-1 text-xs ${isDarkTheme ? 'text-slate-400' : 'text-slate-600'}`}>
+          {isVatEnabled && (
+            <>
+              <div className="flex justify-between">
+                <span>المجموع قبل الضريبة:</span>
+                <span className="font-mono tabular-nums">{cartNetBeforeVat.toFixed(2)} ﷼</span>
+              </div>
+              <div className="flex justify-between">
+                <span>ضريبة القيمة المضافة (15%):</span>
+                <span className="font-mono tabular-nums">{cartVatAmount.toFixed(2)} ﷼</span>
+              </div>
+            </>
+          )}
+
+          {cartDiscountAmount > 0 && (
+            <div className="flex justify-between text-emerald-500 font-bold">
+              <span>إجمالي الخصم:</span>
+              <span className="font-mono tabular-nums">-{cartDiscountAmount.toFixed(2)} ﷼</span>
+            </div>
+          )}
+
+          <div className={`flex justify-between items-center text-base font-black pt-1.5 border-t ${
+            isDarkTheme ? 'border-slate-800 text-white' : 'border-slate-200 text-slate-900'
+          }`}>
+            <span>الإجمالي الصافي:</span>
+            <span className={`text-xl font-mono font-black tabular-nums ${isDarkTheme ? 'text-amber-400' : 'text-slate-900'}`}>
+              {cartGrandTotal.toFixed(2)} ﷼
+            </span>
+          </div>
+        </div>
+
+        {/* Action Buttons: 1-Tap Express Card + Cash/Split */}
+        {transferredMetadata?.isAppPrepaid ? (
+          <button
+            type="button"
+            disabled={cartItems.length === 0 || isSubmittingCheckout}
+            onClick={() => setIsCheckoutModalOpen(true)}
+            className="w-full py-3 rounded-2xl bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-500 text-white keep-white font-black text-sm transition shadow-lg shadow-emerald-500/25 active:scale-95 disabled:opacity-40 flex items-center justify-center gap-2"
+          >
+            <Printer className="w-4 h-4 text-white" />
+            <span>إصدار فاتورة الطلب المسدد ({cartGrandTotal.toFixed(2)} ﷼)</span>
+          </button>
+        ) : (
+          <div className="grid grid-cols-12 gap-2">
+            <button
+              type="button"
+              disabled={cartItems.length === 0 || isSubmittingCheckout}
+              onClick={handleExpressCardPay}
+              style={{
+                background: brandColors.buttonGradient,
+                color: brandColors.contrastOnSecondary,
+                boxShadow: `0 8px 20px -4px ${brandColors.glow}`,
+              }}
+              className={`col-span-7 py-3 px-2.5 rounded-2xl font-black text-xs sm:text-sm transition active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 ${
+                brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'
+              }`}
+              title="تحصيل مباشر بضغطة واحدة عبر مدى / الشبكة"
+            >
+              <Zap className="w-4 h-4 shrink-0" />
+              <span className="truncate">
+                {isSubmittingCheckout ? 'جاري الإصدار...' : `مدى فوري (${cartGrandTotal.toFixed(2)})`}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={cartItems.length === 0 || isSubmittingCheckout}
+              onClick={() => {
+                setPaymentMethod('cash');
+                setCashTendered('');
+                setSplitCashAmount('');
+                setSplitCardAmount('');
+                setCheckoutError(null);
+                setIsCheckoutModalOpen(true);
+              }}
+              className={`col-span-5 py-3 px-2 rounded-2xl border font-black text-xs transition active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 ${
+                isDarkTheme
+                  ? 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-900 border-slate-300'
+              }`}
+              title="فتح خيارات الكاش وتقسيم الدفع (F8)"
+            >
+              <Banknote className="w-4 h-4 text-emerald-500 shrink-0" />
+              <span>كاش / تقسيم</span>
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="space-y-2.5 sm:space-y-3 animate-fade-in text-right" dir="rtl">
+      {/* 🚀 Compact Unified Control Bar */}
+      <div className={`border rounded-2xl p-2 sm:p-2.5 space-y-2 shadow-sm backdrop-blur-md transition-colors ${
+        isDarkTheme ? 'bg-slate-900/90 border-slate-800' : isWarmTheme ? 'bg-[#FCFAF6] border-[#EFE6D8]' : 'bg-white border-slate-200'
+      }`}>
+        {/* Row 1: Single-line Channel Pills + Search + Custom Item + Mobile Tools */}
+        <div className="flex flex-wrap items-center gap-2">
+          {activeModules.orders && (
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar max-w-full">
+              <div className={`flex items-center gap-1 p-1 rounded-xl border text-[11px] sm:text-xs font-bold shrink-0 ${
+                isDarkTheme ? 'bg-slate-950 border-slate-800' : 'bg-slate-100 border-slate-200'
+              }`}>
+                {businessTemplate.fulfillmentChannels.dine_in.supported && (
+                  <button
+                    type="button"
+                    onClick={() => setOrderType('dine_in')}
+                    style={orderType === 'dine_in' ? {
+                      backgroundColor: brandColors.secondary,
+                      color: brandColors.contrastOnSecondary,
+                      boxShadow: `0 4px 12px ${brandColors.glow}`
+                    } : undefined}
+                    className={`px-2.5 py-1.5 rounded-lg flex items-center gap-1 whitespace-nowrap shrink-0 transition ${
+                      orderType === 'dine_in'
+                        ? `font-black shadow-sm ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
+                        : isDarkTheme ? 'text-slate-400 hover:text-white' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Utensils className="w-3.5 h-3.5 shrink-0" />
+                    <span>محلي</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={() => setIsTableSelectorModalOpen(true)}
-                  className={`px-2.5 py-1.5 rounded-xl border text-xs font-bold transition flex items-center gap-1 shadow-sm ${
-                    isDarkTheme
-                      ? 'bg-slate-900 hover:bg-slate-800 text-slate-300 border-slate-700'
-                      : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
+                  onClick={() => setOrderType('takeaway')}
+                  style={orderType === 'takeaway' ? {
+                    backgroundColor: brandColors.secondary,
+                    color: brandColors.contrastOnSecondary,
+                    boxShadow: `0 4px 12px ${brandColors.glow}`
+                  } : undefined}
+                  className={`px-2.5 py-1.5 rounded-lg flex items-center gap-1 whitespace-nowrap shrink-0 transition ${
+                    orderType === 'takeaway'
+                      ? `font-black shadow-sm ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
+                      : isDarkTheme ? 'text-slate-400 hover:text-white' : 'text-slate-600 hover:text-slate-900'
                   }`}
-                  title="خريطة واختيار الطاولات"
                 >
-                  <Utensils className="w-3.5 h-3.5" />
-                  <span>خريطة 🪑</span>
+                  <Package className="w-3.5 h-3.5 shrink-0" />
+                  <span>{businessTemplate.id === 'restaurant_cafe' || businessTemplate.id === 'custom' ? 'سفري' : businessTemplate.fulfillmentChannels.takeaway.title}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setOrderType('car')}
+                  style={orderType === 'car' ? {
+                    backgroundColor: brandColors.secondary,
+                    color: brandColors.contrastOnSecondary,
+                    boxShadow: `0 4px 12px ${brandColors.glow}`
+                  } : undefined}
+                  className={`px-2.5 py-1.5 rounded-lg flex items-center gap-1 whitespace-nowrap shrink-0 transition ${
+                    orderType === 'car'
+                      ? `font-black shadow-sm ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
+                      : isDarkTheme ? 'text-slate-400 hover:text-white' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Car className="w-3.5 h-3.5 shrink-0" />
+                  <span>سيارة</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setOrderType('delivery')}
+                  style={orderType === 'delivery' ? {
+                    backgroundColor: brandColors.secondary,
+                    color: brandColors.contrastOnSecondary,
+                    boxShadow: `0 4px 12px ${brandColors.glow}`
+                  } : undefined}
+                  className={`px-2.5 py-1.5 rounded-lg flex items-center gap-1 whitespace-nowrap shrink-0 transition ${
+                    orderType === 'delivery'
+                      ? `font-black shadow-sm ${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'}`
+                      : isDarkTheme ? 'text-slate-400 hover:text-white' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <span>{businessTemplate.fulfillmentChannels.delivery.icon} {businessTemplate.id === 'restaurant_cafe' || businessTemplate.id === 'custom' ? 'توصيل' : businessTemplate.fulfillmentChannels.delivery.title}</span>
                 </button>
               </div>
-            )}
 
-            {orderType === 'car' && (
-              <div className="flex items-center gap-1.5 animate-fade-in">
-                <span className={`text-xs font-bold ${isDarkTheme ? 'text-slate-400' : 'text-slate-600'}`}>لوحة/نوع السيارة:</span>
+              {orderType === 'dine_in' && businessTemplate.fulfillmentChannels.dine_in.supported && (
+                <div className="flex items-center gap-1 shrink-0">
+                  <input
+                    type="text"
+                    placeholder="طاولة..."
+                    value={tableNumber}
+                    onChange={(e) => setTableNumber(e.target.value)}
+                    className={`rounded-xl px-2.5 py-1.5 text-xs font-bold w-16 outline-none border ${
+                      isDarkTheme ? 'bg-slate-950 border-slate-800 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setIsTableSelectorModalOpen(true)}
+                    className={`px-2 py-1.5 rounded-xl border text-xs font-bold whitespace-nowrap ${
+                      isDarkTheme ? 'bg-slate-900 text-slate-300 border-slate-700' : 'bg-slate-100 text-slate-700 border-slate-200'
+                    }`}
+                  >
+                    🪑
+                  </button>
+                </div>
+              )}
+
+              {orderType === 'car' && (
                 <input
                   type="text"
-                  placeholder="كامري أبيض 1234"
+                  placeholder="اللوحة / السيارة..."
                   value={carPlate}
                   onChange={(e) => setCarPlate(e.target.value)}
-                  className={`rounded-xl px-3 py-1.5 text-xs font-bold w-40 outline-none border transition ${
-                    isDarkTheme
-                      ? 'bg-slate-950 border-slate-800 focus:border-slate-600 text-white'
-                      : 'bg-slate-50 border-slate-200 focus:border-slate-400 text-slate-900'
+                  className={`rounded-xl px-2.5 py-1.5 text-xs font-bold w-32 outline-none border shrink-0 ${
+                    isDarkTheme ? 'bg-slate-950 border-slate-800 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'
                   }`}
                 />
-              </div>
-            )}
+              )}
 
-            {orderType === 'delivery' && (
-              <div className="flex items-center gap-1.5 animate-fade-in flex-wrap">
-                <span className={`text-xs font-bold ${isDarkTheme ? 'text-slate-400' : 'text-slate-600'}`}>كابتن الفرع:</span>
+              {orderType === 'delivery' && (
                 <select
                   value={selectedDriverId}
                   onChange={(e) => setSelectedDriverId(e.target.value)}
-                  className={`rounded-xl px-2.5 py-1.5 text-xs font-bold outline-none max-w-[200px] border transition ${
-                    isDarkTheme
-                      ? 'bg-slate-950 border-slate-800 text-white'
-                      : 'bg-slate-50 border-slate-200 text-slate-900'
+                  className={`rounded-xl px-2.5 py-1.5 text-xs font-bold outline-none max-w-[150px] border shrink-0 ${
+                    isDarkTheme ? 'bg-slate-950 border-slate-800 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'
                   }`}
                 >
-                  <option value="">بدون إسناد (متاح لكل سائقي الفرع)</option>
+                  <option value="">أي سائق بالفرع</option>
                   {branchDrivers.map((d) => (
                     <option key={d.id} value={d.id}>
                       {d.name} ({DriverService.getVehicleLabel(d.vehicle_type)})
                     </option>
                   ))}
                 </select>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Salon / Service Center Badge */}
-        {!activeModules.orders && activeModules.bookings && (
-          <div className="flex items-center gap-2 bg-purple-500/10 border border-purple-500/30 px-3.5 py-1.5 rounded-xl text-xs text-purple-600 dark:text-purple-300 font-bold shadow-sm">
-            <Scissors className="w-4 h-4 text-purple-500" />
-            <span>خدمات ومواعيد المركز 💇‍♂️</span>
-          </div>
-        )}
-
-        {/* Search Input & Items Count */}
-        <div className="flex items-center gap-2 flex-1 max-w-md justify-end">
-          <div className="relative flex-1">
-            <input
-              type="text"
-              placeholder="ابحث بالاسم أو السعر... 🔍"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && filteredItems.length === 1) {
-                  e.preventDefault();
-                  handleAddToCart(filteredItems[0]);
-                  setSearchQuery('');
-                }
-              }}
-              className={`w-full rounded-xl px-3.5 py-1.5 text-xs outline-none transition border ${
-                isDarkTheme
-                  ? 'bg-slate-950 border-slate-800 focus:border-slate-600 text-white placeholder-slate-500'
-                  : 'bg-slate-50 border-slate-200 focus:border-slate-400 text-slate-900 placeholder-slate-400'
-              }`}
-            />
-            {searchQuery && (
-              <button
-                onClick={() => setSearchQuery('')}
-                className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-white text-xs"
-              >
-                ✕
-              </button>
-            )}
-          </div>
-
-          <div className={`hidden sm:flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-xl border shrink-0 ${
-            isDarkTheme ? 'text-slate-400 bg-slate-950 border-slate-800' : 'text-slate-600 bg-slate-50 border-slate-200'
-          }`}>
-            <Layers className="w-3.5 h-3.5 text-slate-400" />
-            <span>الأصناف: <strong className={isDarkTheme ? 'text-white' : 'text-slate-900'}>{filteredItems.length}</strong></span>
-          </div>
-        </div>
-      </div>
-
-      {/* ⚡ Bar 2: Fast Invoicing Utilities & Cash Accounts (Grouped Near Cart / Invoicing) */}
-      <div className={`border rounded-2xl p-2.5 flex flex-wrap items-center justify-between gap-2 shadow-sm backdrop-blur-md transition-colors ${
-        isDarkTheme ? 'bg-slate-900/70 border-slate-800' : isWarmTheme ? 'bg-[#FCFAF6] border-[#EFE6D8]' : 'bg-white border-slate-200'
-      }`}>
-        <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
-          {/* Electronic Cash Drawer Kick Button */}
-          <button
-            type="button"
-            onClick={handleKickCashDrawer}
-            className={`px-3 py-1.5 rounded-xl border transition flex items-center gap-1.5 shadow-sm active:scale-95 ${
-              isDarkTheme
-                ? 'bg-slate-950 hover:bg-slate-800 text-slate-200 border-slate-800'
-                : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
-            }`}
-            title="إرسال أمر فتح درج الكاشير الإلكتروني (Drawer Kick)"
-          >
-            <Unlock className="w-3.5 h-3.5 text-emerald-500" />
-            <span>فتح الدرج 🔓</span>
-          </button>
-
-          {/* Custom Open Price Item */}
-          <button
-            type="button"
-            onClick={() => setIsCustomItemModalOpen(true)}
-            className={`px-3 py-1.5 rounded-xl border transition flex items-center gap-1.5 shadow-sm active:scale-95 ${
-              isDarkTheme
-                ? 'bg-slate-950 hover:bg-slate-800 text-slate-200 border-slate-800'
-                : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
-            }`}
-            title="إضافة صنف مخصص أو خدمة بسعر حر"
-          >
-            <Plus className="w-3.5 h-3.5 text-amber-500" />
-            <span>صنف حر ➕</span>
-          </button>
-
-          {/* Refund & Returns */}
-          {onOpenRefund && (
-            <button
-              type="button"
-              onClick={onOpenRefund}
-              className={`px-3 py-1.5 rounded-xl border transition flex items-center gap-1.5 shadow-sm active:scale-95 ${
-                isDarkTheme
-                  ? 'bg-slate-950 hover:bg-slate-800 text-rose-300 border-slate-800 hover:border-rose-800/40'
-                  : 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200'
-              }`}
-              title={isVatEnabled ? 'استرجاع فاتورة وإصدار إشعار دائن ضريبي معتمد' : 'استرجاع فاتورة وإصدار إشعار دائن'}
-            >
-              <RotateCcw className="w-3.5 h-3.5 text-rose-500" />
-              <span>المرتجع (إشعار دائن) 🔄</span>
-            </button>
+              )}
+            </div>
           )}
 
-          {/* Parked Orders Button */}
-          <button
-            type="button"
-            onClick={() => setIsParkedOrdersModalOpen(true)}
-            className={`px-3 py-1.5 rounded-xl border transition flex items-center gap-1.5 shadow-sm relative active:scale-95 ${
-              parkedOrders.length > 0
-                ? isDarkTheme
-                  ? 'bg-amber-950/40 text-amber-300 border-amber-800/60 shadow-[0_0_12px_rgba(245,158,11,0.25)]'
-                  : 'bg-amber-50 text-amber-800 border-amber-300 shadow-sm'
-                : isDarkTheme
-                ? 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white'
-                : 'bg-slate-100 text-slate-600 border-slate-200 hover:text-slate-900'
-            }`}
-            title="عرض واسترجاع الفواتير المعلقة"
-          >
-            <Pause className="w-3.5 h-3.5 text-amber-500" />
-            <span>الفواتير المعلقة ⏸️</span>
-            {parkedOrders.length > 0 && (
-              <span className="w-4 h-4 rounded-full bg-amber-500 text-black font-black text-[10px] flex items-center justify-center animate-pulse">
-                {parkedOrders.length}
-              </span>
-            )}
-          </button>
-
-          {/* Recent Shift Receipts */}
-          <button
-            type="button"
-            onClick={() => setIsRecentReceiptsModalOpen(true)}
-            className={`px-3 py-1.5 rounded-xl border transition flex items-center gap-1.5 shadow-sm active:scale-95 ${
-              isDarkTheme
-                ? 'bg-slate-950 hover:bg-slate-800 text-slate-200 border-slate-800'
-                : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
-            }`}
-            title="سجل فواتير الوردية وإعادة الطباعة"
-          >
-            <Receipt className="w-3.5 h-3.5 text-blue-500" />
-            <span>فواتير الوردية 🧾</span>
-          </button>
-        </div>
-
-        {/* 💸 Unified Petty Cash & Float Movements Button */}
-        <button
-          type="button"
-          onClick={() => {
-            setCashMovementInitialType('cash_out');
-            setIsCashMovementModalOpen(true);
-          }}
-          className={`px-3.5 py-1.5 rounded-xl border text-xs font-black flex items-center gap-1.5 transition shadow-sm active:scale-95 ${
-            isDarkTheme
-              ? 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
-              : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
-          }`}
-          title="تسجيل المصروفات النثرية وإيداع الفكة والعهدة في الصندوق"
-        >
-          <Coins className="w-3.5 h-3.5 text-amber-500" />
-          <span>حسابات الفرع والنثريات 💸</span>
-        </button>
-      </div>
-
-      {/* 🌟 Master 3-Column POS Workspace Layout */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-        
-        {/* ======================================================== */}
-        {/* 1️⃣ LEFT COLUMN: LIVE TICKET / CART (lg:col-span-4)         */}
-        {/* ======================================================== */}
-        <div className={`lg:col-span-4 border rounded-3xl p-4 flex flex-col justify-between shadow-xl backdrop-blur-xl relative transition-colors ${
-          isDarkTheme ? 'bg-slate-900/90 border-slate-800' : isWarmTheme ? 'bg-[#FCFAF6] border-[#EFE6D8]' : 'bg-white border-slate-200'
-        }`}>
-          
-          <div className="space-y-3.5">
-            
-            {/* Ticket Header */}
-            <div className={`flex items-center justify-between pb-3 border-b ${isDarkTheme ? 'border-slate-800' : 'border-slate-200'}`}>
-              <div className="flex items-center gap-2">
-                <Receipt className="w-5 h-5 text-amber-500" />
-                <h3 className={`text-sm font-black ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>تذكرة الفاتورة الحية</h3>
-                {cartItems.length > 0 && (
-                  <span
-                    className={`text-[10px] px-2 py-0.5 rounded-full font-black ${
-                      brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'
-                    }`}
-                    style={{ backgroundColor: brandColors.secondary }}
-                  >
-                    {cartItems.reduce((s, it) => s + it.quantity, 0)}
-                  </span>
-                )}
-              </div>
-
-              <div className="flex items-center gap-2">
-                {cartItems.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleOpenParkModal}
-                    className="text-amber-500 hover:text-amber-600 text-xs font-bold flex items-center gap-1 transition px-2 py-1 rounded-lg bg-amber-500/10 border border-amber-500/30 hover:bg-amber-500/20"
-                    title="تعليق هذا الطلب لخدمة عميل آخر في الطابور"
-                  >
-                    <Pause className="w-3.5 h-3.5" />
-                    <span>تعليق ⏸️</span>
-                  </button>
-                )}
-
-                {cartItems.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCartItems([]);
-                      setCustomer(null);
-                      setAppliedDiscount(null);
-                    }}
-                    className="text-rose-500 hover:text-rose-600 text-xs font-bold flex items-center gap-1 transition"
-                    title="تفريغ السلة بالكامل"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>تفريغ</span>
-                  </button>
-                )}
-              </div>
+          {!activeModules.orders && activeModules.bookings && (
+            <div className="flex items-center gap-1.5 bg-purple-500/10 border border-purple-500/30 px-3 py-1.5 rounded-xl text-xs text-purple-600 dark:text-purple-300 font-bold shrink-0">
+              <Scissors className="w-3.5 h-3.5 text-purple-500" />
+              <span>خدمات ومواعيد</span>
             </div>
+          )}
 
-            {/* 📱 Transferred Online Order / Booking Banner */}
-            {transferredMetadata && (
-              <div className="p-3 rounded-2xl bg-gradient-to-r from-blue-950 via-slate-900 to-indigo-950 border border-blue-500/50 space-y-1.5 shadow-lg animate-fade-in relative">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-1.5 text-xs font-black text-blue-300">
-                    <span>{transferredMetadata.orderSource === 'customer_app_booking' ? '📅 حجز موعد تطبيق' : '📱 طلب أونلاين عبر التطبيق'}</span>
-                    <span className="font-mono text-white">#{transferredMetadata.appOrderNumber}</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTransferredMetadata(null);
-                      if (onClearTransferredOrder) onClearTransferredOrder();
-                    }}
-                    className="text-slate-400 hover:text-white p-1 rounded-md text-[10px] transition"
-                    title="فصل ارتباط الطلب"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-slate-400">حالة السداد:</span>
-                  {transferredMetadata.isAppPrepaid ? (
-                    <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold flex items-center gap-1">
-                      <span>✅ مدفوع إلكترونياً بالتطبيق</span>
-                    </span>
-                  ) : (
-                    <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold flex items-center gap-1">
-                      <span>⏳ الدفع عند الاستلام بالفرع</span>
-                    </span>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* 👤 Customer Loyalty Capsule */}
-            <div className={`rounded-2xl p-2.5 border space-y-2 ${isDarkTheme ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200'}`}>
-              {customer ? (
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <div
-                      className="w-9 h-9 rounded-xl flex items-center justify-center font-bold text-sm shrink-0 border"
-                      style={{ backgroundColor: `${brandColors.secondary}15`, borderColor: `${brandColors.secondary}35`, color: isDarkTheme ? brandColors.secondary : brandColors.textOnLightHex }}
-                    >
-                      👤
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <p className={`text-xs font-black truncate ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>{customer.name || 'عميل مميز'}</p>
-                        {customerTier && (
-                          <span className="text-[9px] px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-600 dark:text-amber-300 font-bold border border-amber-500/30">
-                            {customerTier.tier_name}
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-2 text-[10px] text-slate-500 font-mono">
-                        <span dir="ltr">{customer.phone}</span>
-                        <span className="font-bold" style={{ color: isDarkTheme ? brandColors.secondary : brandColors.textOnLightHex }}>
-                          {(() => {
-                            const wCfg = WalletPassService.getWalletConfig(store);
-                            if (wCfg.loyalty_mode === 'stamps') {
-                              const target = wCfg.stamps_target || 6;
-                              const bal = customer.wallet_balance || 0;
-                              const cur = bal > 0 && bal % target === 0 ? target : bal % target;
-                              return `${wCfg.stamps_icon || '☕'} ${cur}/${target} أختام`;
-                            }
-                            return `⭐ ${customer.wallet_balance} نقطة`;
-                          })()}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setCustomer(null)}
-                    className="text-slate-400 hover:text-rose-500 p-1 text-xs"
-                    title="فك ربط العميل"
-                  >
-                    ✕
-                  </button>
-                </div>
-              ) : (
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={onOpenCustomerScanner}
-                    style={{
-                      backgroundColor: `${brandColors.secondary}15`,
-                      borderColor: `${brandColors.secondary}35`,
-                      color: isDarkTheme ? brandColors.secondary : brandColors.textOnLightHex
-                    }}
-                    className="flex-1 py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition active:scale-95"
-                  >
-                    <QrCode className="w-3.5 h-3.5" />
-                    <span>مسح باركود العميل 📷</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setIsCustomerLookupOpen(true)}
-                    className={`py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1 transition ${
-                      isDarkTheme
-                        ? 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-300'
-                        : 'bg-white hover:bg-slate-100 border-slate-200 text-slate-700'
-                    }`}
-                  >
-                    <User className="w-3.5 h-3.5 text-slate-400" />
-                    <span>رقم الجوال</span>
-                  </button>
-                </div>
-              )}
-
-              {customerDiscountPct > 0 && (
-                <div className="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold flex items-center justify-between bg-emerald-500/10 px-2 py-1 rounded-lg border border-emerald-500/25">
-                  <span>✨ خصم رتبة العضوية:</span>
-                  <span>%{customerDiscountPct}</span>
-                </div>
-              )}
-            </div>
-
-            {/* Cart Items List */}
-            <div className="space-y-2 max-h-[360px] overflow-y-auto pr-1">
-              {cartItems.length === 0 ? (
-                <div className="py-12 text-center text-slate-400 space-y-2">
-                  <ShoppingBag className="w-10 h-10 mx-auto text-slate-400 opacity-50" />
-                  <p className={`text-xs font-bold ${isDarkTheme ? 'text-slate-300' : 'text-slate-700'}`}>السلة فارغة</p>
-                  <p className="text-[10px] text-slate-400">اختر الأصناف من المنيو لإضافتها للتذكرة</p>
-                </div>
-              ) : (
-                cartItems.map((item) => (
-                  <div
-                    key={item.id}
-                    className={`p-2.5 rounded-2xl border space-y-1.5 transition ${
-                      isDarkTheme
-                        ? 'bg-slate-950/70 border-slate-800/80 hover:border-slate-700'
-                        : 'bg-slate-50 border-slate-200/80 hover:border-slate-300'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <p className={`text-xs font-bold truncate ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>{item.catalog_item.name}</p>
-                          {item.catalog_item.item_type === 'service' && (
-                            <span className="text-[9px] bg-purple-500/15 text-purple-600 dark:text-purple-300 border border-purple-500/30 px-1.5 py-0.2 rounded-md font-bold">
-                              خدمة
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-[10px] text-slate-500 font-mono">
-                          {item.unit_price.toFixed(2)} ﷼ للقطعة
-                        </p>
-                      </div>
-
-                      <span className={`text-xs font-black font-mono shrink-0 ${isDarkTheme ? 'text-amber-400' : 'text-slate-900'}`}>
-                        {item.total_price.toFixed(2)} ﷼
-                      </span>
-                    </div>
-
-                    {/* Specialist Selector for Service Items */}
-                    {item.catalog_item.item_type === 'service' && (
-                      <div className="pt-1 flex items-center gap-1.5 text-[11px] bg-purple-500/10 px-2 py-1 rounded-xl border border-purple-500/20">
-                        <Scissors className="w-3 h-3 text-purple-500 shrink-0" />
-                        <span className="text-purple-600 dark:text-purple-300 font-bold shrink-0 text-[10px]">المختص:</span>
-                        <select
-                          value={item.specialist_id || ''}
-                          onChange={(e) => handleSetItemSpecialist(item.id, e.target.value)}
-                          className={`rounded-lg px-2 py-0.5 text-[10px] font-bold outline-none flex-1 truncate cursor-pointer border ${
-                            isDarkTheme
-                              ? 'bg-slate-900 border-slate-700 text-white'
-                              : 'bg-white border-slate-200 text-slate-900'
-                          }`}
-                        >
-                          <option value="">أي مختص متاح</option>
-                          {specialists.map((spec) => (
-                            <option key={spec.id} value={spec.id}>
-                              {spec.name} {spec.specialty ? `(${spec.specialty})` : ''}
-                            </option>
-                          ))}
-                        </select>
-                        {item.catalog_item.duration_minutes && (
-                          <span className="text-[10px] text-slate-400 shrink-0 font-mono">
-                            ⏱️ {item.catalog_item.duration_minutes}د
-                          </span>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Quantity Controls & Notes Button */}
-                    <div className={`flex items-center justify-between pt-1 border-t text-xs ${isDarkTheme ? 'border-slate-800' : 'border-slate-200'}`}>
-                      <div className={`flex items-center gap-1.5 px-2 py-0.5 rounded-lg border ${
-                        isDarkTheme ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
-                      }`}>
-                        <button
-                          type="button"
-                          onClick={() => handleUpdateQty(item.id, -1)}
-                          className="w-5 h-5 rounded flex items-center justify-center text-slate-400 hover:text-slate-900 dark:hover:text-white font-black"
-                        >
-                          -
-                        </button>
-                        <span className={`w-6 text-center font-black font-mono ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>{item.quantity}</span>
-                        <button
-                          type="button"
-                          onClick={() => handleUpdateQty(item.id, 1)}
-                          className="w-5 h-5 rounded flex items-center justify-center text-amber-500 hover:text-amber-600 font-black"
-                        >
-                          +
-                        </button>
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => handleOpenItemNote(item)}
-                          className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${
-                            item.notes
-                              ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300 border-amber-500/40'
-                              : isDarkTheme
-                              ? 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
-                              : 'bg-white text-slate-600 border-slate-200 hover:text-slate-900'
-                          }`}
-                        >
-                          {item.notes ? `ملاحظة: ${item.notes}` : '+ ملاحظة'}
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveItem(item.id)}
-                          className="text-slate-400 hover:text-rose-500 p-0.5 transition"
-                          title="حذف الصنف"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-
-            {/* 🏷️ Discount Action or Active Discount Capsule */}
-            {appliedDiscount ? (
-              <div className="p-2.5 rounded-2xl bg-gradient-to-r from-amber-500/15 via-amber-500/5 to-transparent border border-amber-500/30 flex items-center justify-between text-xs animate-fade-in">
-                <div className="flex items-center gap-1.5 text-amber-700 dark:text-amber-300">
-                  <Tag className="w-3.5 h-3.5 shrink-0 text-amber-500" />
-                  <span className="font-bold">
-                    {appliedDiscount.type === 'complimentary'
-                      ? 'ضيافة 100% (مجاني)'
-                      : appliedDiscount.type === 'percentage'
-                      ? `خصم ${appliedDiscount.value}%`
-                      : appliedDiscount.coupon_code
-                      ? `كوبون [${appliedDiscount.coupon_code}]`
-                      : `خصم ${appliedDiscount.amount} ﷼`}
-                  </span>
-                  {appliedDiscount.reason && (
-                    <span className="text-[10px] text-slate-400 truncate max-w-[120px]">
-                      ({appliedDiscount.reason})
-                    </span>
-                  )}
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <span className="font-mono font-black text-rose-500">-{cartDiscountAmount.toFixed(2)} ﷼</span>
-                  <button
-                    type="button"
-                    onClick={() => setAppliedDiscount(null)}
-                    className="p-1 text-slate-400 hover:text-rose-500 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800 transition"
-                    title="إلغاء الخصم"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <button
-                type="button"
-                disabled={cartItems.length === 0}
-                onClick={() => setIsDiscountModalOpen(true)}
-                className={`w-full py-2 px-3 rounded-2xl border text-xs font-bold flex items-center justify-between transition disabled:opacity-40 ${
+          {/* Search + Custom Item + Mobile Quick Tools */}
+          <div className="flex items-center gap-1.5 flex-1 min-w-[200px]">
+            <div className="relative flex-1">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                placeholder="ابحث بالاسم أو السعر... (F2)"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && filteredItems.length === 1) {
+                    e.preventDefault();
+                    handleAddToCart(filteredItems[0]);
+                    setSearchQuery('');
+                  }
+                }}
+                className={`w-full rounded-xl pr-8 pl-7 py-2 text-xs outline-none transition border ${
                   isDarkTheme
-                    ? 'bg-slate-950 hover:bg-slate-900 text-slate-400 hover:text-amber-300 border-slate-800'
-                    : 'bg-slate-50 hover:bg-slate-100 text-slate-600 hover:text-slate-900 border-slate-200'
+                    ? 'bg-slate-950 border-slate-800 focus:border-amber-500/50 text-white placeholder-slate-500'
+                    : 'bg-slate-50 border-slate-200 focus:border-amber-500 text-slate-900 placeholder-slate-400'
                 }`}
-              >
-                <span className="flex items-center gap-1.5">
-                  <Percent className="w-3.5 h-3.5 text-amber-500" />
-                  <span>تطبيق خصم أو كوبون 🏷️</span>
-                </span>
-                <span className="text-[10px] text-slate-400">مباشر / نسبة / كود</span>
-              </button>
-            )}
-
-            {/* Financial Summary */}
-            <div className={`pt-2.5 border-t space-y-1.5 text-xs ${isDarkTheme ? 'border-slate-800 text-slate-400' : 'border-slate-200 text-slate-600'}`}>
-              {isVatEnabled && (
-                <>
-                  <div className="flex justify-between">
-                    <span>المجموع بدون الضريبة:</span>
-                    <span className="font-mono">{cartNetBeforeVat.toFixed(2)} ﷼</span>
-                  </div>
-
-                  <div className="flex justify-between">
-                    <span>ضريبة القيمة المضافة (15%):</span>
-                    <span className="font-mono">{cartVatAmount.toFixed(2)} ﷼</span>
-                  </div>
-                </>
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-white text-xs"
+                >
+                  ✕
+                </button>
               )}
-
-              {cartDiscountAmount > 0 && (
-                <div className="flex justify-between text-emerald-600 dark:text-emerald-400 font-bold">
-                  <span>
-                    {appliedDiscount
-                      ? appliedDiscount.type === 'complimentary'
-                        ? 'ضيافة كاملة (100%):'
-                        : appliedDiscount.coupon_code
-                        ? `كوبون [${appliedDiscount.coupon_code}]:`
-                        : `خصم (${appliedDiscount.reason || 'مباشر'}):`
-                      : 'خصم رتبة العميل:'}
-                  </span>
-                  <span className="font-mono">-{cartDiscountAmount.toFixed(2)} ﷼</span>
-                </div>
-              )}
-
-              <div className={`flex justify-between items-center text-base font-black pt-2 border-t ${
-                isDarkTheme ? 'border-slate-800 text-white' : 'border-slate-200 text-slate-900'
-              }`}>
-                <span>الإجمالي الصافي:</span>
-                <span className={`text-xl font-mono font-black ${isDarkTheme ? 'text-amber-400' : 'text-slate-900'}`}>
-                  {cartGrandTotal.toFixed(2)} ﷼
-                </span>
-              </div>
             </div>
 
-            {/* Big Action Checkout Button */}
-            {transferredMetadata?.isAppPrepaid ? (
-              <button
-                type="button"
-                disabled={cartItems.length === 0}
-                onClick={() => {
-                  setIsCheckoutModalOpen(true);
-                }}
-                className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-500 text-white keep-white font-black text-sm transition shadow-xl shadow-emerald-500/25 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2"
-              >
-                <Printer className="w-4 h-4 text-white" />
-                <span>إصدار فاتورة الطلب المسدد ({cartGrandTotal.toFixed(2)} ﷼) 🖨️</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={cartItems.length === 0}
-                onClick={() => {
-                  setCashTendered(cartGrandTotal);
-                  setSplitCashAmount(Math.round((cartGrandTotal / 2) * 100) / 100);
-                  setSplitCardAmount(Math.round((cartGrandTotal / 2) * 100) / 100);
-                  setIsCheckoutModalOpen(true);
-                }}
-                style={{
-                  background: brandColors.buttonGradient,
-                  color: brandColors.contrastOnSecondary,
-                  boxShadow: `0 10px 25px -4px ${brandColors.glow}`,
-                }}
-                className={`w-full py-3.5 rounded-2xl font-black text-sm transition shadow-xl active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2 ${
-                  brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'
-                }`}
-              >
-                <CreditCard className="w-4 h-4" />
-                <span>إتمام الدفع ({cartGrandTotal.toFixed(2)} ﷼) 💳</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setIsCustomItemModalOpen(true)}
+              className={`px-2.5 py-2 rounded-xl border text-xs font-black flex items-center gap-1 transition active:scale-95 shrink-0 ${
+                isDarkTheme
+                  ? 'bg-slate-950 hover:bg-slate-800 text-amber-400 border-slate-800'
+                  : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200'
+              }`}
+              title="إضافة صنف حر"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>حر</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsQuickToolsOpen(true)}
+              className={`lg:hidden px-2.5 py-2 rounded-xl border text-xs font-bold flex items-center gap-1 transition active:scale-95 shrink-0 relative ${
+                isDarkTheme
+                  ? 'bg-slate-950 hover:bg-slate-800 text-slate-200 border-slate-800'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
+              }`}
+              title="أدوات الكاشير (الدرج، المرتجع، الفواتير، النثريات)"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-amber-500" />
+              <span>أدوات</span>
+              {parkedOrders.length > 0 && (
+                <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+              )}
+            </button>
           </div>
         </div>
 
+        {/* Row 2 (Desktop only): Compact Single-Line Utility Pills */}
+        <div className={`hidden lg:flex items-center justify-between gap-2 pt-2 border-t text-xs font-bold ${
+          isDarkTheme ? 'border-slate-800/70' : 'border-slate-200/80'
+        }`}>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <button
+              type="button"
+              onClick={handleKickCashDrawer}
+              className={`px-2.5 py-1 rounded-xl border transition flex items-center gap-1.5 active:scale-95 ${
+                isDarkTheme ? 'bg-slate-950 hover:bg-slate-800 text-slate-200 border-slate-800' : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
+              }`}
+            >
+              <Unlock className="w-3.5 h-3.5 text-emerald-500" />
+              <span>فتح الدرج</span>
+            </button>
+
+            {onOpenRefund && (
+              <button
+                type="button"
+                onClick={onOpenRefund}
+                className={`px-2.5 py-1 rounded-xl border transition flex items-center gap-1.5 active:scale-95 ${
+                  isDarkTheme ? 'bg-slate-950 hover:bg-slate-800 text-rose-300 border-slate-800' : 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200'
+                }`}
+              >
+                <RotateCcw className="w-3.5 h-3.5 text-rose-500" />
+                <span>المرتجع</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setIsParkedOrdersModalOpen(true)}
+              className={`px-2.5 py-1 rounded-xl border transition flex items-center gap-1.5 active:scale-95 ${
+                parkedOrders.length > 0
+                  ? isDarkTheme ? 'bg-amber-950/40 text-amber-300 border-amber-800/60' : 'bg-amber-50 text-amber-800 border-amber-300'
+                  : isDarkTheme ? 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white' : 'bg-slate-100 text-slate-600 border-slate-200'
+              }`}
+            >
+              <Pause className="w-3.5 h-3.5 text-amber-500" />
+              <span>المعلقة</span>
+              {parkedOrders.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-amber-500 text-black font-black text-[10px]">{parkedOrders.length}</span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsRecentReceiptsModalOpen(true)}
+              className={`px-2.5 py-1 rounded-xl border transition flex items-center gap-1.5 active:scale-95 ${
+                isDarkTheme ? 'bg-slate-950 hover:bg-slate-800 text-slate-200 border-slate-800' : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
+              }`}
+            >
+              <Receipt className="w-3.5 h-3.5 text-blue-500" />
+              <span>فواتير الوردية</span>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] text-slate-500 font-mono">
+              الأصناف: <strong className={isDarkTheme ? 'text-slate-200' : 'text-slate-900'}>{filteredItems.length}</strong>
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setCashMovementInitialType('cash_out');
+                setIsCashMovementModalOpen(true);
+              }}
+              className={`px-2.5 py-1 rounded-xl border transition flex items-center gap-1.5 active:scale-95 ${
+                isDarkTheme ? 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700' : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
+              }`}
+            >
+              <Coins className="w-3.5 h-3.5 text-amber-500" />
+              <span>النثريات والعهد</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* 🛠️ Mobile/Tablet Quick Tools Sheet */}
+      {isQuickToolsOpen && (
+        <div
+          className="fixed inset-0 z-50 lg:hidden bg-black/75 backdrop-blur-sm flex items-end animate-fade-in"
+          onClick={() => setIsQuickToolsOpen(false)}
+        >
+          <div
+            className={`w-full rounded-t-3xl border-t p-4 pb-6 space-y-3 shadow-2xl ${
+              isDarkTheme ? 'bg-slate-900 border-slate-800 text-white' : 'bg-white border-slate-200 text-slate-900'
+            }`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-10 h-1 rounded-full bg-slate-600/50 mx-auto" />
+            <div className="flex items-center justify-between">
+              <h4 className="font-black text-sm">أدوات الكاشير السريعة</h4>
+              <button
+                type="button"
+                onClick={() => setIsQuickToolsOpen(false)}
+                className={`w-8 h-8 rounded-full flex items-center justify-center border ${
+                  isDarkTheme ? 'bg-slate-800 border-slate-700' : 'bg-slate-100 border-slate-200'
+                }`}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5 text-xs font-bold">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsQuickToolsOpen(false);
+                  handleKickCashDrawer();
+                }}
+                className={`p-3 rounded-2xl border flex items-center gap-2 ${
+                  isDarkTheme ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200'
+                }`}
+              >
+                <Unlock className="w-4 h-4 text-emerald-500 shrink-0" />
+                <span>فتح الدرج</span>
+              </button>
+
+              {onOpenRefund && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsQuickToolsOpen(false);
+                    onOpenRefund();
+                  }}
+                  className={`p-3 rounded-2xl border flex items-center gap-2 ${
+                    isDarkTheme ? 'bg-slate-950 border-slate-800 text-rose-300' : 'bg-rose-50 border-rose-200 text-rose-700'
+                  }`}
+                >
+                  <RotateCcw className="w-4 h-4 text-rose-500 shrink-0" />
+                  <span>المرتجع</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setIsQuickToolsOpen(false);
+                  setIsParkedOrdersModalOpen(true);
+                }}
+                className={`p-3 rounded-2xl border flex items-center justify-between ${
+                  isDarkTheme ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200'
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <Pause className="w-4 h-4 text-amber-500 shrink-0" />
+                  <span>المعلقة</span>
+                </span>
+                {parkedOrders.length > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-black text-[10px] font-black">{parkedOrders.length}</span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setIsQuickToolsOpen(false);
+                  setIsRecentReceiptsModalOpen(true);
+                }}
+                className={`p-3 rounded-2xl border flex items-center gap-2 ${
+                  isDarkTheme ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200'
+                }`}
+              >
+                <Receipt className="w-4 h-4 text-blue-500 shrink-0" />
+                <span>فواتير الوردية</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setIsQuickToolsOpen(false);
+                  setCashMovementInitialType('cash_out');
+                  setIsCashMovementModalOpen(true);
+                }}
+                className={`col-span-2 p-3 rounded-2xl border flex items-center justify-center gap-2 ${
+                  isDarkTheme ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200'
+                }`}
+              >
+                <Coins className="w-4 h-4 text-amber-500 shrink-0" />
+                <span>حسابات الفرع والنثريات والعهد</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 🌟 Adaptive 2-Column POS Cockpit (Catalog First on Mobile, Split-Screen Sticky Cart on Desktop/Tablet) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 sm:gap-4 items-start">
         {/* ======================================================== */}
-        {/* 2️⃣ CENTER COLUMN: PRODUCTS & SERVICES GRID (lg:col-span-6) */}
+        {/* 1️⃣ CATALOG & HORIZONTAL CATEGORIES (lg:col-span-8)        */}
         {/* ======================================================== */}
-        <div className="lg:col-span-6 space-y-3">
-          
-          {/* Quick Filter: Products / Services Strip */}
+        <div className="lg:col-span-8 space-y-2.5 min-w-0">
+          {/* Quick Filter + Appointments Strip */}
           <div className={`flex items-center justify-between gap-2 p-1.5 rounded-2xl border transition-all ${
-            isDarkTheme 
-              ? 'bg-slate-900/90 border-slate-800' 
-              : 'bg-white border-slate-200/90 shadow-xs'
+            isDarkTheme ? 'bg-slate-900/90 border-slate-800' : 'bg-white border-slate-200/90 shadow-xs'
           }`}>
             {activeModules.orders && activeModules.bookings ? (
-              <div className="flex items-center gap-1">
+              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
                 <button
                   type="button"
                   onClick={() => setItemTypeFilter('all')}
                   style={itemTypeFilter === 'all' ? { backgroundColor: brandColors.secondary } : undefined}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1 whitespace-nowrap shrink-0 ${
                     itemTypeFilter === 'all'
                       ? `${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'} shadow-md`
                       : (isDarkTheme ? 'text-slate-400 hover:text-white' : 'text-slate-600 hover:text-slate-900')
                   }`}
                 >
                   <Package className="w-3.5 h-3.5" />
-                  <span>الكل 📦</span>
+                  <span>الكل</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setItemTypeFilter('product')}
                   style={itemTypeFilter === 'product' ? { backgroundColor: brandColors.secondary } : undefined}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1 whitespace-nowrap shrink-0 ${
                     itemTypeFilter === 'product'
                       ? `${brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'} shadow-md`
                       : (isDarkTheme ? 'text-slate-400 hover:text-white' : 'text-slate-600 hover:text-slate-900')
                   }`}
                 >
                   <ShoppingBag className="w-3.5 h-3.5" />
-                  <span>منتجات 🛍️</span>
+                  <span>منتجات</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setItemTypeFilter('service')}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1 whitespace-nowrap shrink-0 ${
                     itemTypeFilter === 'service'
                       ? 'bg-purple-600 text-white shadow-md'
                       : (isDarkTheme ? 'text-purple-300 hover:text-white' : 'text-purple-600 hover:text-purple-800')
                   }`}
                 >
                   <Scissors className="w-3.5 h-3.5" />
-                  <span>خدمات ومختصين 💇‍♂️</span>
+                  <span>خدمات</span>
                 </button>
               </div>
             ) : activeModules.bookings ? (
               <div className={`flex items-center gap-2 px-3 py-1 text-xs font-bold ${isDarkTheme ? 'text-purple-300' : 'text-purple-700'}`}>
                 <Scissors className="w-4 h-4 text-purple-400" />
-                <span>قائمة خدمات ومختصي المركز 💇‍♂️</span>
+                <span>خدمات ومختصو المركز</span>
               </div>
             ) : (
-              <div 
-                style={{ color: brandColors.textOnLightHex }}
-                className="flex items-center gap-2 px-3 py-1 text-xs font-bold"
-              >
+              <div style={{ color: brandColors.textOnLightHex }} className="flex items-center gap-2 px-3 py-1 text-xs font-bold">
                 <Utensils className="w-4 h-4" />
-                <span>أصناف وقائمة الطعام 🍔</span>
+                <span>{businessTemplate.copy.catalogTitle}</span>
               </div>
             )}
 
-            {/* Quick appointment badge if any */}
             {activeModules.bookings && bookingsList.filter((b) => b.booking_date === new Date().toISOString().slice(0, 10)).length > 0 && (
               <button
                 type="button"
@@ -2091,7 +2324,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
                   borderColor: `${brandColors.secondary}40`,
                   color: brandColors.textOnLightHex
                 }}
-                className="text-[11px] font-bold px-2.5 py-1 rounded-xl flex items-center gap-1 transition border"
+                className="text-[11px] font-bold px-2.5 py-1 rounded-xl flex items-center gap-1 transition border whitespace-nowrap shrink-0"
               >
                 <Calendar className="w-3.5 h-3.5" />
                 <span>مواعيد اليوم ({bookingsList.filter((b) => b.booking_date === new Date().toISOString().slice(0, 10)).length})</span>
@@ -2099,26 +2332,75 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
             )}
           </div>
 
+          {/* Horizontal Category Pills Directly Above Grid */}
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+            <button
+              type="button"
+              onClick={() => setSelectedCategory('ALL')}
+              style={selectedCategory === 'ALL' ? {
+                backgroundColor: `${brandColors.secondary}22`,
+                borderColor: `${brandColors.secondary}66`,
+                color: brandColors.textOnLightHex
+              } : undefined}
+              className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 transition whitespace-nowrap shrink-0 border ${
+                selectedCategory === 'ALL'
+                  ? 'shadow-sm'
+                  : (isDarkTheme
+                      ? 'bg-slate-900/70 text-slate-400 border-slate-800 hover:text-white'
+                      : 'bg-white text-slate-600 border-slate-200 hover:text-slate-900')
+              }`}
+            >
+              <span>⭐ الكل</span>
+              <span className="text-[10px] font-mono opacity-60">({moduleAllowedItems.length})</span>
+            </button>
+
+            {categories.map((cat) => {
+              const count = moduleAllowedItems.filter((i) => i.category?.trim() === cat).length;
+              const isSelected = selectedCategory === cat;
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setSelectedCategory(cat)}
+                  style={isSelected ? {
+                    backgroundColor: `${brandColors.secondary}22`,
+                    borderColor: `${brandColors.secondary}66`,
+                    color: brandColors.textOnLightHex
+                  } : undefined}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition whitespace-nowrap shrink-0 border ${
+                    isSelected
+                      ? 'shadow-sm'
+                      : (isDarkTheme
+                          ? 'bg-slate-900/70 text-slate-400 border-slate-800 hover:text-white'
+                          : 'bg-white text-slate-600 border-slate-200 hover:text-slate-900')
+                  }`}
+                >
+                  <span>{cat}</span>
+                  <span className="text-[10px] font-mono opacity-60">({count})</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Product Grid */}
           {loadingCatalog ? (
-            <div className={`py-24 text-center space-y-3 ${isDarkTheme ? 'text-slate-400' : 'text-slate-500'}`}>
-              <div 
+            <div className={`py-20 text-center space-y-3 ${isDarkTheme ? 'text-slate-400' : 'text-slate-500'}`}>
+              <div
                 style={{ borderTopColor: 'transparent', borderColor: brandColors.secondary }}
                 className="w-8 h-8 border-3 rounded-full animate-spin mx-auto"
-              ></div>
+              />
               <p className="text-xs font-bold">جاري تحميل أصناف المنيو...</p>
             </div>
           ) : filteredItems.length === 0 ? (
-            <div className={`p-12 text-center rounded-3xl border space-y-2 ${
-              isDarkTheme 
-                ? 'bg-slate-900/60 border-slate-800' 
-                : 'bg-white border-slate-200/90 shadow-xs'
+            <div className={`p-10 text-center rounded-3xl border space-y-2 ${
+              isDarkTheme ? 'bg-slate-900/60 border-slate-800' : 'bg-white border-slate-200/90 shadow-xs'
             }`}>
               <Tag className={`w-8 h-8 mx-auto ${isDarkTheme ? 'text-slate-600' : 'text-slate-400'}`} />
               <p className={`text-xs font-bold ${isDarkTheme ? 'text-slate-300' : 'text-slate-800'}`}>لا توجد أصناف تطابق هذا البحث أو القسم</p>
               <p className={`text-[10px] ${isDarkTheme ? 'text-slate-500' : 'text-slate-400'}`}>اختر قسماً آخر أو أضف أصناف جديدة من لوحة الإدارة</p>
             </div>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-2.5 sm:gap-3">
               {filteredItems.map((item) => {
                 const inCartCount = cartItems
                   .filter((c) => c.catalog_item.id === item.id)
@@ -2128,17 +2410,20 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
                   <div
                     key={item.id}
                     onClick={() => handleAddToCart(item)}
-                    className={`p-3 rounded-2xl border transition-all duration-150 flex flex-col justify-between cursor-pointer active:scale-95 group relative overflow-hidden ${
-                      isDarkTheme
+                    className={`p-2.5 rounded-2xl border transition-all duration-150 flex flex-col justify-between cursor-pointer active:scale-[0.97] group relative overflow-hidden ${
+                      inCartCount > 0
+                        ? isDarkTheme
+                          ? 'bg-slate-900 border-amber-500/50 shadow-md ring-1 ring-amber-500/20'
+                          : 'bg-amber-50/40 border-amber-400 shadow-sm'
+                        : isDarkTheme
                         ? 'bg-slate-900/80 hover:bg-slate-800/90 border-slate-800 hover:border-slate-700 shadow-md'
                         : 'bg-white hover:bg-slate-50/90 border-slate-200/90 hover:border-slate-300 shadow-xs hover:shadow-sm'
                     }`}
                   >
-                    {/* In-Cart Quantity Indicator */}
                     {inCartCount > 0 && (
-                      <span 
+                      <span
                         style={{ backgroundColor: brandColors.secondary, color: brandColors.contrastOnSecondary }}
-                        className={`absolute top-2 left-2 z-10 text-[10px] font-black w-5 h-5 rounded-full flex items-center justify-center shadow-lg animate-fade-in ${
+                        className={`absolute top-2 left-2 z-10 text-[10px] font-black tabular-nums min-w-[20px] h-5 px-1 rounded-full flex items-center justify-center shadow-lg ${
                           brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white' : ''
                         }`}
                       >
@@ -2146,7 +2431,6 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
                       </span>
                     )}
 
-                    {/* Service Badge & Duration */}
                     {item.item_type === 'service' && (
                       <span className="absolute top-2 right-2 z-10 bg-purple-950/90 text-purple-200 border border-purple-500/40 text-[9px] font-black px-2 py-0.5 rounded-full flex items-center gap-1 shadow-sm backdrop-blur-sm">
                         <Scissors className="w-2.5 h-2.5 text-purple-400" />
@@ -2155,8 +2439,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
                       </span>
                     )}
 
-                    {/* Image Thumbnail */}
-                    <div className={`w-full h-24 rounded-xl border overflow-hidden mb-2 relative flex items-center justify-center ${
+                    <div className={`w-full h-20 sm:h-24 rounded-xl border overflow-hidden mb-2 relative flex items-center justify-center ${
                       isDarkTheme ? 'bg-slate-950 border-slate-800' : 'bg-slate-100 border-slate-200/80'
                     }`}>
                       {item.image_url ? (
@@ -2172,21 +2455,23 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
                       )}
                     </div>
 
-                    {/* Item Details */}
                     <div className="space-y-1">
-                      <p className={`text-xs font-black truncate transition ${
-                        isDarkTheme ? 'text-white group-hover:text-amber-300' : 'text-slate-900 group-hover:text-slate-700'
-                      }`}>
+                      <p
+                        title={item.name}
+                        className={`text-xs font-black leading-snug line-clamp-2 min-h-[2.1rem] transition ${
+                          isDarkTheme ? 'text-white group-hover:text-amber-300' : 'text-slate-900 group-hover:text-slate-700'
+                        }`}
+                      >
                         {item.name}
                       </p>
                       <div className="flex items-center justify-between">
-                        <span 
+                        <span
                           style={{ color: brandColors.textOnLightHex }}
-                          className="text-xs font-bold font-mono"
+                          className="text-xs font-black font-mono tabular-nums"
                         >
                           {Number(item.price).toFixed(2)} ﷼
                         </span>
-                        <div 
+                        <div
                           style={{
                             backgroundColor: `${brandColors.secondary}18`,
                             color: brandColors.textOnLightHex
@@ -2205,68 +2490,97 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
         </div>
 
         {/* ======================================================== */}
-        {/* 3️⃣ RIGHT COLUMN: CATEGORY SELECTOR (lg:col-span-2)       */}
+        {/* 2️⃣ DESKTOP & TABLET STICKY CART (lg:col-span-4)           */}
         {/* ======================================================== */}
-        <div className="lg:col-span-2 space-y-2">
-          <div className={`text-xs font-black px-1 pb-1 border-b ${
-            isDarkTheme ? 'text-slate-400 border-slate-800' : 'text-slate-600 border-slate-200'
+        <div className="hidden lg:flex lg:col-span-4 lg:sticky lg:top-3 lg:max-h-[calc(100vh-5.5rem)]">
+          <div className={`w-full border rounded-3xl p-4 flex flex-col shadow-xl backdrop-blur-xl overflow-hidden transition-colors ${
+            isDarkTheme ? 'bg-slate-900/95 border-slate-800' : isWarmTheme ? 'bg-[#FCFAF6] border-[#EFE6D8]' : 'bg-white border-slate-200'
           }`}>
-            الأقسام 📑
-          </div>
-
-          <div className="flex lg:flex-col gap-1.5 overflow-x-auto lg:overflow-x-visible pb-2 lg:pb-0">
-            {/* ALL / Featured */}
-            <button
-              type="button"
-              onClick={() => setSelectedCategory('ALL')}
-              style={selectedCategory === 'ALL' ? {
-                backgroundColor: `${brandColors.secondary}22`,
-                borderColor: `${brandColors.secondary}66`,
-                color: brandColors.textOnLightHex
-              } : undefined}
-              className={`w-full text-right px-3 py-2.5 rounded-xl text-xs font-black flex items-center justify-between transition whitespace-nowrap border ${
-                selectedCategory === 'ALL'
-                  ? 'shadow-md'
-                  : (isDarkTheme 
-                      ? 'bg-slate-900/60 text-slate-400 border-slate-800/80 hover:text-white hover:bg-slate-800/60' 
-                      : 'bg-white text-slate-600 border-slate-200 hover:text-slate-900 hover:bg-slate-50 shadow-xs')
-              }`}
-            >
-              <span>⭐ الكل</span>
-              <span className="text-[10px] font-mono opacity-60">({moduleAllowedItems.length})</span>
-            </button>
-
-            {/* Dynamic Categories */}
-            {categories.map((cat) => {
-              const count = moduleAllowedItems.filter((i) => i.category?.trim() === cat).length;
-              const isSelected = selectedCategory === cat;
-
-              return (
-                <button
-                  key={cat}
-                  type="button"
-                  onClick={() => setSelectedCategory(cat)}
-                  style={isSelected ? {
-                    backgroundColor: `${brandColors.secondary}22`,
-                    borderColor: `${brandColors.secondary}66`,
-                    color: brandColors.textOnLightHex
-                  } : undefined}
-                  className={`w-full text-right px-3 py-2.5 rounded-xl text-xs font-bold flex items-center justify-between transition whitespace-nowrap border ${
-                    isSelected
-                      ? 'shadow-md'
-                      : (isDarkTheme 
-                          ? 'bg-slate-900/60 text-slate-400 border-slate-800/80 hover:text-white hover:bg-slate-800/60' 
-                          : 'bg-white text-slate-600 border-slate-200 hover:text-slate-900 hover:bg-slate-50 shadow-xs')
-                  }`}
-                >
-                  <span className="truncate">{cat}</span>
-                  <span className="text-[10px] font-mono opacity-60 shrink-0">({count})</span>
-                </button>
-              );
-            })}
+            {renderCartPanelContent(false)}
           </div>
         </div>
       </div>
+
+      {/* 📱 Mobile & Tablet Floating Sticky Checkout Bar */}
+      {(cartItems.length > 0 || Boolean(customer) || Boolean(transferredMetadata)) && (
+        <div className="lg:hidden fixed bottom-[76px] left-2.5 right-2.5 z-30 max-w-md mx-auto animate-fade-in">
+          <div
+            className={`rounded-2xl p-2 border shadow-2xl backdrop-blur-xl flex items-center justify-between gap-2 ${
+              isDarkTheme ? 'bg-slate-900/95 border-amber-500/40 text-white' : 'bg-white/95 border-amber-400 text-slate-900'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => setIsMobileCartOpen(true)}
+              className="flex items-center gap-2.5 min-w-0 flex-1 text-right pr-1"
+            >
+              <span
+                style={{ backgroundColor: brandColors.secondary, color: brandColors.contrastOnSecondary }}
+                className="w-8 h-8 rounded-xl font-black text-xs tabular-nums flex items-center justify-center shrink-0 shadow"
+              >
+                {cartItems.reduce((s, it) => s + it.quantity, 0)}
+              </span>
+              <div className="min-w-0">
+                <p className="text-[11px] font-bold text-slate-400 flex items-center gap-1">
+                  <span>عرض السلة</span>
+                  <ChevronUp className="w-3 h-3" />
+                </p>
+                <p className="text-sm font-black font-mono tabular-nums truncate">
+                  {cartGrandTotal.toFixed(2)} ﷼
+                </p>
+              </div>
+            </button>
+
+            {cartItems.length > 0 && !transferredMetadata?.isAppPrepaid ? (
+              <button
+                type="button"
+                disabled={isSubmittingCheckout}
+                onClick={handleExpressCardPay}
+                style={{
+                  background: brandColors.buttonGradient,
+                  color: brandColors.contrastOnSecondary,
+                }}
+                className={`px-3.5 py-2.5 rounded-xl font-black text-xs flex items-center gap-1.5 shrink-0 shadow-lg active:scale-95 disabled:opacity-50 ${
+                  brandColors.contrastOnSecondary === '#FFFFFF' ? 'keep-white text-white' : 'text-slate-950'
+                }`}
+              >
+                <Zap className="w-3.5 h-3.5" />
+                <span>{isSubmittingCheckout ? '...' : 'مدى فوري'}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setIsMobileCartOpen(true)}
+                style={{
+                  background: brandColors.buttonGradient,
+                  color: brandColors.contrastOnSecondary,
+                }}
+                className="px-4 py-2.5 rounded-xl font-black text-xs shrink-0 shadow-lg"
+              >
+                إتمام
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 📱 Mobile & Tablet Cart Bottom Sheet */}
+      {isMobileCartOpen && (
+        <div
+          className="fixed inset-0 z-50 lg:hidden bg-black/75 backdrop-blur-sm flex items-end animate-fade-in"
+          onClick={() => setIsMobileCartOpen(false)}
+        >
+          <div
+            className={`w-full max-h-[88vh] rounded-t-3xl border-t p-4 pb-5 flex flex-col shadow-2xl overflow-hidden ${
+              isDarkTheme ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
+            }`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-10 h-1 rounded-full bg-slate-600/50 mx-auto mb-2 shrink-0" />
+            {renderCartPanelContent(true)}
+          </div>
+        </div>
+      )}
 
       {/* ======================================================== */}
       {/* 💳 CHECKOUT MODAL (Tender Selection & Cash Calculator)   */}
@@ -2498,11 +2812,12 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
                         isDarkTheme ? 'text-slate-300' : 'text-slate-700'
                       }`}>المبلغ المستلم من العميل:</label>
                       <input
-                        type="number"
-                        step="any"
-                        placeholder="0.00"
+                        type="text"
+                        inputMode="decimal"
+                        dir="ltr"
+                        placeholder={cartGrandTotal.toFixed(2)}
                         value={cashTendered}
-                        onChange={(e) => setCashTendered(e.target.value === '' ? '' : Number(e.target.value))}
+                        onChange={(e) => setCashTendered(sanitizeDecimalInput(e.target.value))}
                         className={`w-full rounded-xl px-4 py-2.5 text-lg font-black font-mono outline-none text-center border ${
                           isDarkTheme
                             ? 'bg-slate-900 border-slate-700 text-white focus:border-amber-400'
@@ -2515,7 +2830,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
                     <div className="flex gap-2">
                       <button
                         type="button"
-                        onClick={() => setCashTendered(cartGrandTotal)}
+                        onClick={() => setCashTendered(String(cartGrandTotal))}
                         className={`flex-1 py-2 rounded-xl text-xs font-bold font-mono transition border ${
                           isDarkTheme
                             ? 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
@@ -2528,7 +2843,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
                         <button
                           key={val}
                           type="button"
-                          onClick={() => setCashTendered(val)}
+                          onClick={() => setCashTendered(String(val))}
                           className={`flex-1 py-2 rounded-xl text-xs font-bold font-mono transition border ${
                             isDarkTheme
                               ? 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
@@ -2561,24 +2876,48 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
                       <div>
                         <label className={`block mb-1 font-bold ${isDarkTheme ? 'text-slate-400' : 'text-slate-700'}`}>المبلغ كاش (💵):</label>
                         <input
-                          type="number"
-                          step="any"
+                          type="text"
+                          inputMode="decimal"
+                          dir="ltr"
+                          placeholder="0.00"
                           value={splitCashAmount}
-                          onChange={(e) => setSplitCashAmount(e.target.value === '' ? '' : Number(e.target.value))}
-                          className={`w-full rounded-xl p-2 font-mono font-bold text-center border ${
-                            isDarkTheme ? 'bg-slate-900 border-slate-700 text-white' : 'bg-white border-slate-300 text-slate-900 shadow-xs'
+                          onChange={(e) => {
+                            const val = sanitizeDecimalInput(e.target.value);
+                            setSplitCashAmount(val);
+                            if (val === '') {
+                              setSplitCardAmount('');
+                            } else {
+                              const num = Number(val) || 0;
+                              const rem = Math.max(0, Math.round((cartGrandTotal - num) * 100) / 100);
+                              setSplitCardAmount(String(rem));
+                            }
+                          }}
+                          className={`w-full rounded-xl p-2 font-mono font-bold text-center border outline-none focus:border-amber-400 ${
+                            isDarkTheme ? 'bg-slate-900 border-slate-700 text-white placeholder-slate-500' : 'bg-white border-slate-300 text-slate-900 placeholder-slate-400 shadow-xs'
                           }`}
                         />
                       </div>
                       <div>
                         <label className={`block mb-1 font-bold ${isDarkTheme ? 'text-slate-400' : 'text-slate-700'}`}>المبلغ شبكة (💳):</label>
                         <input
-                          type="number"
-                          step="any"
+                          type="text"
+                          inputMode="decimal"
+                          dir="ltr"
+                          placeholder="0.00"
                           value={splitCardAmount}
-                          onChange={(e) => setSplitCardAmount(e.target.value === '' ? '' : Number(e.target.value))}
-                          className={`w-full rounded-xl p-2 font-mono font-bold text-center border ${
-                            isDarkTheme ? 'bg-slate-900 border-slate-700 text-white' : 'bg-white border-slate-300 text-slate-900 shadow-xs'
+                          onChange={(e) => {
+                            const val = sanitizeDecimalInput(e.target.value);
+                            setSplitCardAmount(val);
+                            if (val === '') {
+                              setSplitCashAmount('');
+                            } else {
+                              const num = Number(val) || 0;
+                              const rem = Math.max(0, Math.round((cartGrandTotal - num) * 100) / 100);
+                              setSplitCashAmount(String(rem));
+                            }
+                          }}
+                          className={`w-full rounded-xl p-2 font-mono font-bold text-center border outline-none focus:border-amber-400 ${
+                            isDarkTheme ? 'bg-slate-900 border-slate-700 text-white placeholder-slate-500' : 'bg-white border-slate-300 text-slate-900 placeholder-slate-400 shadow-xs'
                           }`}
                         />
                       </div>
@@ -2611,7 +2950,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
               <button
                 type="button"
                 disabled={isSubmittingCheckout}
-                onClick={handleCompleteSale}
+                onClick={() => handleCompleteSale()}
                 className="flex-1 py-3 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-black font-black text-sm transition shadow-lg shadow-emerald-500/20 active:scale-95 disabled:opacity-50 flex items-center justify-center gap-2"
               >
                 <CheckCircle2 className="w-4 h-4" />
@@ -2633,13 +2972,13 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
       {/* ======================================================== */}
       {isReceiptModalOpen && completedOrder && (
         <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4 animate-fade-in" dir="rtl">
-          <div className="bg-slate-900 border-2 border-slate-800 rounded-3xl p-6 w-full max-w-md shadow-2xl relative space-y-4">
+          <div className="bg-slate-900 border-2 border-slate-800 rounded-3xl p-6 w-full max-w-md shadow-2xl relative space-y-4 max-h-[94vh] overflow-y-auto">
             
             {/* Modal Title */}
             <div className="flex items-center justify-between pb-3 border-b border-slate-800">
               <div className="flex items-center gap-2">
                 <CheckCircle2 className="w-5 h-5 text-emerald-400" />
-                <h3 className="text-base font-black text-white">تمت العملية بنجاح! 🎉</h3>
+                <h3 className="text-base font-black text-white">تمت العملية بنجاح</h3>
               </div>
               <button
                 type="button"
@@ -2660,8 +2999,30 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
               
               {/* Store & Branch Info */}
               <div className="text-center space-y-0.5 pb-2 border-b border-dashed border-slate-400">
+                {store.logo_url && (
+                  <img
+                    src={store.logo_url}
+                    alt={store.name}
+                    className="w-14 h-14 object-contain mx-auto rounded-xl mb-1"
+                  />
+                )}
                 <h4 className="text-sm font-black text-black">{store.name}</h4>
                 <p className="text-[10px] text-slate-700">{completedOrder.branch_name || 'الفرع الرئيسي'}</p>
+                {receiptBranchContact.branchAddress && (
+                  <p className="text-[10px] text-slate-600 leading-snug">
+                    {receiptBranchContact.branchAddress}
+                  </p>
+                )}
+                {receiptBranchContact.branchPhone && (
+                  <p className="text-[10px] font-mono text-slate-700">
+                    جوال الفرع: <span dir="ltr">{receiptBranchContact.branchPhone}</span>
+                  </p>
+                )}
+                {storeCrNumber && (
+                  <p className="text-[10px] font-mono text-slate-700">
+                    السجل التجاري: {storeCrNumber}
+                  </p>
+                )}
                 {isVatEnabled && store.tax_number && (
                   <p className="text-[10px] font-mono text-slate-700">
                     الرقم الضريبي: {store.tax_number}
@@ -2675,7 +3036,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
               {/* Order Metadata */}
               <div className="flex justify-between text-[10px] text-slate-700 font-mono">
                 <span>رقم الفاتورة: {completedOrder.order_number}</span>
-                <span>{new Date().toLocaleTimeString('ar-SA')}</span>
+                <span dir="ltr">{formatReceiptDateTime(completedOrder.created_at).fullStr}</span>
               </div>
 
               {/* Order Origin Channel */}
@@ -2769,15 +3130,31 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
               {isVatEnabled && !store.tax_number && (
                 <p className="text-[10px] text-red-600 font-bold text-center">تنبيه: الرقم الضريبي غير مسجل، يرجى إدخاله من إعدادات المنشأة.</p>
               )}
+              {!isVatEnabled && loyaltyReceiptQrUrl && (
+                <div className="pt-2 text-center flex flex-col items-center">
+                  <div className="p-1.5 bg-white border border-slate-300 rounded-lg">
+                    <QRCodeSVG value={loyaltyReceiptQrUrl} size={90} level="M" />
+                  </div>
+                  <p className="text-[9px] text-slate-600 font-bold mt-1">
+                    امسح الكود لبطاقة الولاء ونقاطك
+                  </p>
+                </div>
+              )}
             </div>
 
-            {/* 📲 Optional WhatsApp Digital Receipt (للتاجر والعميل) */}
+            {/* 📲 Optional WhatsApp PNG Receipt (للتاجر والعميل) */}
+            {receiptPngNotice && (
+              <div className="p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-bold text-right leading-relaxed">
+                {receiptPngNotice}
+              </div>
+            )}
+
             {store.enable_pos_whatsapp_receipt !== false && (
-              <div className="pt-1">
+              <div className="pt-1 space-y-2">
                 {isWhatsAppInputOpen ? (
                   <div className="p-3 bg-emerald-950/40 border border-emerald-500/40 rounded-2xl space-y-2 animate-fade-in text-right">
                     <label className="text-[11px] font-bold text-emerald-300 block">
-                      أدخل رقم جوال العميل لإرسال الفاتورة عبر الواتساب:
+                      أدخل رقم جوال العميل لإرسال صورة الفاتورة (PNG) عبر الواتساب:
                     </label>
                     <div className="flex gap-2">
                       <input
@@ -2791,10 +3168,11 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
                       />
                       <button
                         type="button"
-                        onClick={handleSendWhatsAppReceipt}
-                        className="px-3.5 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-black font-bold text-xs rounded-xl transition shadow"
+                        disabled={isExportingReceiptPng}
+                        onClick={() => handleSendPngWhatsApp(customWhatsAppPhone)}
+                        className="px-3.5 py-1.5 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-black font-bold text-xs rounded-xl transition shadow"
                       >
-                        إرسال 🚀
+                        {isExportingReceiptPng ? 'جاري التجهيز...' : 'إرسال PNG 🚀'}
                       </button>
                       <button
                         type="button"
@@ -2804,23 +3182,49 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
                         ✕
                       </button>
                     </div>
+                    {canNativeShareFiles() && (
+                      <button
+                        type="button"
+                        disabled={isExportingReceiptPng}
+                        onClick={() => handleSendPngWhatsApp(undefined, true)}
+                        className="w-full py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-[11px] font-bold flex items-center justify-center gap-1.5 transition"
+                      >
+                        <Share2 className="w-3.5 h-3.5 text-emerald-400" />
+                        <span>مشاركة ملف PNG مباشرة عبر التطبيقات</span>
+                      </button>
+                    )}
                   </div>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (completedOrder.customer_phone) {
-                        const url = LoyaltyService.generateCustomerOrderWhatsAppUrl(store, completedOrder);
-                        window.open(url, '_blank');
-                      } else {
-                        setIsWhatsAppInputOpen(true);
-                      }
-                    }}
-                    className="w-full py-2.5 rounded-2xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 font-bold text-xs flex items-center justify-center gap-2 transition"
-                  >
-                    <Send className="w-4 h-4 text-emerald-400" />
-                    <span>إرسال الفاتورة عبر الواتساب 📲</span>
-                  </button>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={isExportingReceiptPng}
+                      onClick={() => {
+                        if (!isWalkInPlaceholderPhone(completedOrder.customer_phone)) {
+                          handleSendPngWhatsApp(completedOrder.customer_phone);
+                        } else {
+                          setIsWhatsAppInputOpen(true);
+                        }
+                      }}
+                      className="flex-1 py-2.5 rounded-2xl bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-50 border border-emerald-500/30 text-emerald-300 font-bold text-xs flex items-center justify-center gap-2 transition"
+                    >
+                      <Send className="w-4 h-4 text-emerald-400" />
+                      <span>
+                        {isExportingReceiptPng ? 'جاري تجهيز PNG...' : 'إرسال الفاتورة PNG عبر الواتساب 📲'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isExportingReceiptPng}
+                      onClick={handleDownloadReceiptPng}
+                      className="px-3.5 py-2.5 rounded-2xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 text-slate-200 font-bold text-xs flex items-center justify-center gap-1.5 transition"
+                      title="تحميل صورة الفاتورة PNG"
+                    >
+                      <Download className="w-4 h-4 text-amber-400" />
+                      <span>PNG</span>
+                    </button>
+                  </div>
                 )}
               </div>
             )}
@@ -3254,6 +3658,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
           store={store}
           activeStaff={activeStaff}
           activeBranch={activeBranch}
+          storeBranches={storeBranches}
           orders={liveOrders}
           onReprintReceipt={(ord) => {
             setCompletedOrder(ord);
@@ -3270,6 +3675,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
           onClose={() => setIsCustomItemModalOpen(false)}
           onAddCustomItem={handleAddCustomItem}
           vatEnabled={isVatEnabled}
+          businessType={activeModules.businessType}
         />
       )}
 
@@ -3298,6 +3704,7 @@ export const CashierRegisterTab: React.FC<CashierRegisterTabProps> = ({
           activeStaff={activeStaff}
           activeBranch={activeBranch}
           activeShift={activeShift}
+          onShiftResolved={onShiftResolved}
           initialType={cashMovementInitialType}
           onMovementRecorded={() => {
             if (onRefreshOrders) onRefreshOrders();

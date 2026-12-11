@@ -3,6 +3,7 @@ import { StoreVatModeSection } from './merchant/StoreVatModeSection';
 import { Store, StoreOnboardingPayload, MerchantLead, LeadStatus, StoreInvoice, UnifiedLifecycleStage, UnifiedStageInfo, resolveUnifiedStage, getStoreUnifiedStage, getStoreActiveModules } from '../types';
 import { LoyaltyService, normalizePhone, getSupabaseClient, invalidateAdminStoresCache } from '../lib/supabase';
 import { getActiveTenantConfig, subscribeTenantBranding } from '../config/tenant';
+import { BUSINESS_TEMPLATES, BUSINESS_TEMPLATE_LIST, BusinessTemplateId, getBusinessTemplate } from '../config/businessTemplates';
 import { LoyaltyEvents, LoyaltyEventPayload } from '../lib/events';
 import { debounce } from '../lib/debounce';
 import { useAuth } from '../context/AuthContext';
@@ -325,6 +326,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
     if (tMode === 'pos_only') return 'pos_only';
     return 'full';
   });
+  const [createBusinessType, setCreateBusinessType] = useState<BusinessTemplateId>('custom');
   const [editOwnerEnableOrders, setEditOwnerEnableOrders] = useState(true);
   const [editOwnerEnableBookings, setEditOwnerEnableBookings] = useState(true);
   const [editOwnerEnableLoyalty, setEditOwnerEnableLoyalty] = useState(true);
@@ -350,74 +352,34 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
     preset: 'restaurant_cafe' | 'salon_spa' | 'car_wash' | 'retail_loyalty' | 'pos_only' | 'enterprise'
   ) => {
     const tAllowed = getActiveTenantConfig().allowedModules;
-    setEditBusinessType(preset === 'enterprise' || preset === 'pos_only' ? 'custom' : preset);
-    if (preset === 'restaurant_cafe') {
-      setEditOwnerEnableOrders(Boolean(tAllowed.orders));
-      setEditOwnerEnableBookings(false);
-      setEditOwnerEnableLoyalty(Boolean(tAllowed.loyalty));
-      setEditOwnerEnablePos(Boolean(tAllowed.pos));
-      setEditOwnerEnableKds(Boolean(tAllowed.kds));
-      setEditOwnerEnableDrivers(Boolean(tAllowed.drivers));
-      setEditOwnerEnableInventory(Boolean(tAllowed.inventory));
-      setEditEnableOrders(Boolean(tAllowed.orders));
-      setEditEnableBookings(false);
-      setEditEnableLoyalty(Boolean(tAllowed.loyalty));
-    } else if (preset === 'salon_spa') {
-      setEditOwnerEnableOrders(false);
-      setEditOwnerEnableBookings(Boolean(tAllowed.bookings));
-      setEditOwnerEnableLoyalty(Boolean(tAllowed.loyalty));
-      setEditOwnerEnablePos(Boolean(tAllowed.pos));
-      setEditOwnerEnableKds(false);
-      setEditOwnerEnableDrivers(false);
-      setEditOwnerEnableInventory(false);
-      setEditEnableOrders(false);
-      setEditEnableBookings(Boolean(tAllowed.bookings));
-      setEditEnableLoyalty(Boolean(tAllowed.loyalty));
-    } else if (preset === 'car_wash') {
-      setEditOwnerEnableOrders(false);
-      setEditOwnerEnableBookings(Boolean(tAllowed.bookings));
-      setEditOwnerEnableLoyalty(Boolean(tAllowed.loyalty));
-      setEditOwnerEnablePos(Boolean(tAllowed.pos));
-      setEditOwnerEnableKds(false);
-      setEditOwnerEnableDrivers(Boolean(tAllowed.drivers));
-      setEditOwnerEnableInventory(false);
-      setEditEnableOrders(false);
-      setEditEnableBookings(Boolean(tAllowed.bookings));
-      setEditEnableLoyalty(Boolean(tAllowed.loyalty));
-    } else if (preset === 'retail_loyalty') {
-      setEditOwnerEnableOrders(false);
-      setEditOwnerEnableBookings(false);
-      setEditOwnerEnableLoyalty(Boolean(tAllowed.loyalty));
-      setEditOwnerEnablePos(false);
-      setEditOwnerEnableKds(false);
-      setEditOwnerEnableDrivers(false);
-      setEditOwnerEnableInventory(false);
-      setEditEnableOrders(false);
-      setEditEnableBookings(false);
-      setEditEnableLoyalty(Boolean(tAllowed.loyalty));
-    } else if (preset === 'pos_only') {
+    if (preset === 'pos_only' || preset === 'enterprise') {
+      setEditBusinessType('custom');
+      const withLoyalty = preset === 'enterprise';
       setEditOwnerEnableOrders(Boolean(tAllowed.orders));
       setEditOwnerEnableBookings(Boolean(tAllowed.bookings));
-      setEditOwnerEnableLoyalty(false);
+      setEditOwnerEnableLoyalty(withLoyalty && Boolean(tAllowed.loyalty));
       setEditOwnerEnablePos(Boolean(tAllowed.pos));
       setEditOwnerEnableKds(Boolean(tAllowed.kds));
       setEditOwnerEnableDrivers(Boolean(tAllowed.drivers));
       setEditOwnerEnableInventory(Boolean(tAllowed.inventory));
       setEditEnableOrders(Boolean(tAllowed.orders));
       setEditEnableBookings(Boolean(tAllowed.bookings));
-      setEditEnableLoyalty(false);
-    } else if (preset === 'enterprise') {
-      setEditOwnerEnableOrders(Boolean(tAllowed.orders));
-      setEditOwnerEnableBookings(Boolean(tAllowed.bookings));
-      setEditOwnerEnableLoyalty(Boolean(tAllowed.loyalty));
-      setEditOwnerEnablePos(Boolean(tAllowed.pos));
-      setEditOwnerEnableKds(Boolean(tAllowed.kds));
-      setEditOwnerEnableDrivers(Boolean(tAllowed.drivers));
-      setEditOwnerEnableInventory(Boolean(tAllowed.inventory));
-      setEditEnableOrders(Boolean(tAllowed.orders));
-      setEditEnableBookings(Boolean(tAllowed.bookings));
-      setEditEnableLoyalty(Boolean(tAllowed.loyalty));
+      setEditEnableLoyalty(withLoyalty && Boolean(tAllowed.loyalty));
+      return;
     }
+
+    const tpl = BUSINESS_TEMPLATES[preset];
+    setEditBusinessType(tpl.id);
+    setEditOwnerEnableOrders(tpl.defaultModules.orders && Boolean(tAllowed.orders));
+    setEditOwnerEnableBookings(tpl.defaultModules.bookings && Boolean(tAllowed.bookings));
+    setEditOwnerEnableLoyalty(tpl.defaultModules.loyalty && Boolean(tAllowed.loyalty));
+    setEditOwnerEnablePos(tpl.defaultModules.pos && Boolean(tAllowed.pos));
+    setEditOwnerEnableKds(tpl.defaultModules.kds && Boolean(tAllowed.kds));
+    setEditOwnerEnableDrivers(tpl.defaultModules.drivers && Boolean(tAllowed.drivers));
+    setEditOwnerEnableInventory(tpl.defaultModules.inventory && Boolean(tAllowed.inventory));
+    setEditEnableOrders(tpl.defaultModules.orders && Boolean(tAllowed.orders));
+    setEditEnableBookings(tpl.defaultModules.bookings && Boolean(tAllowed.bookings));
+    setEditEnableLoyalty(tpl.defaultModules.loyalty && Boolean(tAllowed.loyalty));
   };
 
   // Success Onboarding Modal Card State
@@ -1294,23 +1256,29 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
 
         const isLoyaltyOnly = effectiveCreateMode === 'loyalty_only';
         const isPosOnly = effectiveCreateMode === 'pos_only';
+        const tpl = getBusinessTemplate(isLoyaltyOnly ? 'retail_loyalty' : createBusinessType);
 
         await LoyaltyService.updateStoreSettings(result.store.id, {
-          business_type: isLoyaltyOnly ? 'retail_loyalty' : 'custom',
-          owner_enable_loyalty: !isPosOnly && Boolean(tAllowed.loyalty),
-          enable_loyalty: !isPosOnly && Boolean(tAllowed.loyalty),
-          owner_enable_pos: !isLoyaltyOnly && Boolean(tAllowed.pos),
-          enable_pos: !isLoyaltyOnly && Boolean(tAllowed.pos),
-          owner_enable_orders: !isLoyaltyOnly && Boolean(tAllowed.orders),
-          enable_orders: !isLoyaltyOnly && Boolean(tAllowed.orders),
-          owner_enable_bookings: !isLoyaltyOnly && Boolean(tAllowed.bookings),
-          enable_bookings: !isLoyaltyOnly && Boolean(tAllowed.bookings),
-          owner_enable_kds: !isLoyaltyOnly && Boolean(tAllowed.kds),
-          enable_kds: !isLoyaltyOnly && Boolean(tAllowed.kds),
-          owner_enable_drivers: !isLoyaltyOnly && Boolean(tAllowed.drivers),
-          enable_drivers: !isLoyaltyOnly && Boolean(tAllowed.drivers),
-          owner_enable_inventory: !isLoyaltyOnly && Boolean(tAllowed.inventory),
-          enable_inventory: !isLoyaltyOnly && Boolean(tAllowed.inventory),
+          business_type: tpl.id,
+          owner_enable_loyalty: !isPosOnly && tpl.defaultModules.loyalty && Boolean(tAllowed.loyalty),
+          enable_loyalty: !isPosOnly && tpl.defaultModules.loyalty && Boolean(tAllowed.loyalty),
+          owner_enable_pos: !isLoyaltyOnly && tpl.defaultModules.pos && Boolean(tAllowed.pos),
+          enable_pos: !isLoyaltyOnly && tpl.defaultModules.pos && Boolean(tAllowed.pos),
+          owner_enable_orders: !isLoyaltyOnly && tpl.defaultModules.orders && Boolean(tAllowed.orders),
+          enable_orders: !isLoyaltyOnly && tpl.defaultModules.orders && Boolean(tAllowed.orders),
+          owner_enable_bookings: !isLoyaltyOnly && tpl.defaultModules.bookings && Boolean(tAllowed.bookings),
+          enable_bookings: !isLoyaltyOnly && tpl.defaultModules.bookings && Boolean(tAllowed.bookings),
+          owner_enable_kds: !isLoyaltyOnly && tpl.defaultModules.kds && Boolean(tAllowed.kds),
+          enable_kds: !isLoyaltyOnly && tpl.defaultModules.kds && Boolean(tAllowed.kds),
+          owner_enable_drivers: !isLoyaltyOnly && tpl.defaultModules.drivers && Boolean(tAllowed.drivers),
+          enable_drivers: !isLoyaltyOnly && tpl.defaultModules.drivers && Boolean(tAllowed.drivers),
+          owner_enable_inventory: !isLoyaltyOnly && tpl.defaultModules.inventory && Boolean(tAllowed.inventory),
+          enable_inventory: !isLoyaltyOnly && tpl.defaultModules.inventory && Boolean(tAllowed.inventory),
+          fulfillment_settings: {
+            allow_dine_in: tpl.defaultFulfillment.allow_dine_in,
+            allow_takeaway: tpl.defaultFulfillment.allow_takeaway,
+            allow_delivery: tpl.defaultFulfillment.allow_delivery,
+          } as any,
         });
       } catch (modErr) {
         console.warn('[SuperAdmin] Apply initial store operating mode warning:', modErr);
@@ -3337,6 +3305,35 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ onSele
                         <span className="text-[10px] text-slate-400 block mt-0.5">ولاء + مبيعات وكاشير</span>
                       </button>
                     </div>
+
+                    {tMode !== 'loyalty_only' && createStoreMode !== 'loyalty_only' && (
+                      <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                        <span className="text-[11px] font-bold text-slate-300 block">
+                          🎯 نموذج التخصص الجاهز (لتخصيص الشاشات والموديولات تلقائياً):
+                        </span>
+                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                          {BUSINESS_TEMPLATE_LIST.map((tpl) => {
+                            const isSelected = createBusinessType === tpl.id;
+                            return (
+                              <button
+                                key={tpl.id}
+                                type="button"
+                                onClick={() => setCreateBusinessType(tpl.id)}
+                                className={`p-2 rounded-xl border text-right transition ${
+                                  isSelected
+                                    ? 'bg-amber-500/20 border-amber-400 text-white font-bold'
+                                    : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                                }`}
+                              >
+                                <span className="text-[11px] block">
+                                  {tpl.icon} {tpl.label}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })()}

@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Store, StoreStaff, StoreBranch, POSShift } from '../types';
 import { LoyaltyService, cleanBranchUUID } from '../lib/supabase';
+import { getActiveTenantConfig } from '../config/tenant';
+import { formatReceiptDateTime } from '../lib/receiptImageGenerator';
 import { playBeepSound } from '../lib/sound';
 import confetti from 'canvas-confetti';
 import {
@@ -89,7 +91,8 @@ export const CashierShiftCloseModal: React.FC<CashierShiftCloseModalProps> = ({
         const summary = await LoyaltyService.getShiftOrdersSummary(
           store.id,
           active.opened_at,
-          cleanBranchUUID(activeBranch?.id || activeStaff.branch_id)
+          cleanBranchUUID(activeBranch?.id || activeStaff.branch_id),
+          active.id
         );
         if (!isMounted) return;
 
@@ -340,6 +343,11 @@ export const CashierShiftCloseModal: React.FC<CashierShiftCloseModalProps> = ({
                         onChange={(e) => setOpeningCash(Number(e.target.value) || 0)}
                         className="w-full bg-slate-900 border border-slate-700 focus:border-amber-400 rounded-xl px-3 py-2 text-white font-mono font-bold text-center outline-none"
                       />
+                      {shift && Math.abs(Number(openingCash || 0) - Number(shift.opening_cash || 0)) >= 0.01 && (
+                        <p className="text-[10px] text-amber-400 font-semibold text-center mt-1">
+                          سيتم اعتماد وتوثيق العهدة المعدلة ({Number(openingCash || 0).toFixed(2)} ﷼) في سجل الوردية
+                        </p>
+                      )}
                     </div>
 
                     {/* Expected Cash in Drawer */}
@@ -497,6 +505,13 @@ export const CashierShiftCloseModal: React.FC<CashierShiftCloseModalProps> = ({
             >
               {/* Header */}
               <div className="text-center space-y-0.5 pb-2 border-b border-dashed border-slate-400">
+                {store.logo_url && (
+                  <img
+                    src={store.logo_url}
+                    alt={store.name}
+                    className="w-12 h-12 object-contain mx-auto rounded-xl mb-1"
+                  />
+                )}
                 <h4 className="text-base font-black text-black">{store.name}</h4>
                 <p className="text-[11px] text-slate-700 font-bold">{closedShift.branch_name || 'الفرع الرئيسي'}</p>
                 <div className="py-1 my-1 bg-slate-100 rounded border border-slate-300">
@@ -517,11 +532,11 @@ export const CashierShiftCloseModal: React.FC<CashierShiftCloseModalProps> = ({
                 </div>
                 <div className="flex justify-between">
                   <span>فتح الوردية:</span>
-                  <span>{new Date(closedShift.opened_at).toLocaleTimeString('ar-SA')} ({new Date(closedShift.opened_at).toLocaleDateString('ar-SA')})</span>
+                  <span dir="ltr">{formatReceiptDateTime(closedShift.opened_at).fullStr}</span>
                 </div>
                 <div className="flex justify-between">
                   <span>إغلاق الوردية:</span>
-                  <span>{closedShift.closed_at ? new Date(closedShift.closed_at).toLocaleTimeString('ar-SA') : ''}</span>
+                  <span dir="ltr">{closedShift.closed_at ? formatReceiptDateTime(closedShift.closed_at).fullStr : ''}</span>
                 </div>
                 <div className="flex justify-between">
                   <span>عدد الفواتير الصادرة:</span>
@@ -646,7 +661,7 @@ export const CashierShiftCloseModal: React.FC<CashierShiftCloseModalProps> = ({
               </div>
 
               <div className="text-center text-[9px] text-slate-500 pt-2 font-mono">
-                نظام إدارة نقاط البيع السحابي - Radar Cloud POS
+                نظام إدارة نقاط البيع السحابي - {getActiveTenantConfig().brandName} Cloud POS
               </div>
             </div>
 

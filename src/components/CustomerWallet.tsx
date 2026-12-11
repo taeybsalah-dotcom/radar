@@ -23,6 +23,7 @@ import {
 } from '../types';
 import { LoyaltyService, normalizePhone, getSupabaseClient } from '../lib/supabase';
 import { getActiveTenantConfig } from '../config/tenant';
+import { getBusinessTemplate } from '../config/businessTemplates';
 import { LoyaltyEvents } from '../lib/events';
 import { playBeepSound } from '../lib/sound';
 import { calculateDeliveryFee, extractCoordsFromMapUrl, estimateDeliveryTime } from '../lib/deliveryPricing';
@@ -123,6 +124,10 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
   }, [initialStore]);
 
   const activeModules = useMemo(() => getStoreActiveModules(store), [store]);
+  const businessTemplate = useMemo(
+    () => getBusinessTemplate(activeModules.businessType),
+    [activeModules.businessType]
+  );
 
   // 🎨 Luxury Brand Color Engine & Fallback Harmonizer
   const brandColors = useMemo(() => {
@@ -359,22 +364,6 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
     return 'tickets';
   });
 
-  // 🎛️ Dynamic Redirection if an active module is disabled by Merchant or Owner
-  useEffect(() => {
-    if ((activeTab === 'pass' || activeTab === 'perks' || activeTab === 'tiers') && !activeModules.loyalty) {
-      if (activeModules.orders) setActiveTab('menu');
-      else if (activeModules.bookings) setActiveTab('services');
-      else setActiveTab('tickets');
-    } else if (activeTab === 'menu' && !activeModules.orders) {
-      if (activeModules.loyalty) setActiveTab('pass');
-      else if (activeModules.bookings) setActiveTab('services');
-      else setActiveTab('tickets');
-    } else if (activeTab === 'services' && !activeModules.bookings) {
-      if (activeModules.loyalty) setActiveTab('pass');
-      else if (activeModules.orders) setActiveTab('menu');
-      else setActiveTab('tickets');
-    }
-  }, [activeModules.loyalty, activeModules.orders, activeModules.bookings, activeTab]);
   const [specialDateMonth, setSpecialDateMonth] = useState('1');
   const [specialDateDay, setSpecialDateDay] = useState('1');
   const [specialDateType, setSpecialDateType] = useState('يوم ميلادي');
@@ -435,6 +424,27 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
   };
 
   const [catalogItems, setCatalogItems] = useState<CatalogItem[]>([]);
+  const hasWebMenuItems = catalogItems.some(
+    (item) => item.item_type !== 'service' && item.is_available !== false && item.show_in_web !== false
+  );
+  const showWebMenu = activeModules.orders && hasWebMenuItems;
+
+  // 🎛️ Dynamic Redirection if an active module is disabled by Merchant or Owner (or store has no web menu items)
+  useEffect(() => {
+    if ((activeTab === 'pass' || activeTab === 'perks' || activeTab === 'tiers') && !activeModules.loyalty) {
+      if (showWebMenu) setActiveTab('menu');
+      else if (activeModules.bookings) setActiveTab('services');
+      else setActiveTab('tickets');
+    } else if (activeTab === 'menu' && !showWebMenu) {
+      if (activeModules.loyalty) setActiveTab('pass');
+      else if (activeModules.bookings) setActiveTab('services');
+      else setActiveTab('tickets');
+    } else if (activeTab === 'services' && !activeModules.bookings) {
+      if (activeModules.loyalty) setActiveTab('pass');
+      else if (showWebMenu) setActiveTab('menu');
+      else setActiveTab('tickets');
+    }
+  }, [activeModules.loyalty, showWebMenu, activeModules.bookings, activeTab]);
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
   const [catalogSearch, setCatalogSearch] = useState<string>('');
   const [cartItems, setCartItems] = useState<CartItem[]>([]);
@@ -443,6 +453,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
 
   const [branches, setBranches] = useState<StoreBranch[]>([]);
   const [selectedBranch, setSelectedBranch] = useState<StoreBranch | null>(null);
+  const displayBranch = selectedBranch || branches.find((b) => b.is_main) || branches[0] || null;
   const branchStatus = checkBranchOpenStatus(selectedBranch);
 
   // 📱 Apple & Google Wallet Pass and Proximity Distance Radar State
@@ -2385,7 +2396,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
     setBookingSuccessData(null);
     setCelebrationModal(null);
 
-    if (activeModules.orders) setActiveTab('menu');
+    if (showWebMenu) setActiveTab('menu');
     else if (activeModules.bookings) setActiveTab('services');
     else if (activeModules.loyalty) setActiveTab('pass');
     else setActiveTab('tickets');
@@ -3519,6 +3530,61 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
         </div>
       </div>
 
+      {(displayBranch?.address || displayBranch?.phone) && (
+        <div
+          className={`px-3.5 py-2.5 rounded-2xl border flex flex-wrap items-center justify-between gap-2 text-xs ${
+            isDarkTheme
+              ? 'bg-white/[0.03] border-white/10 text-slate-200'
+              : 'bg-white border-slate-200 text-slate-700 shadow-sm'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <MapPin className="w-4 h-4 shrink-0" style={{ color: isDarkTheme ? brandSecondary : brandColors.textOnLightHex }} />
+            <div className="min-w-0">
+              {displayBranch?.name && (
+                <span className={`font-black ml-1.5 ${isDarkTheme ? 'text-white' : 'text-slate-900'}`}>
+                  {displayBranch.name}:
+                </span>
+              )}
+              {displayBranch?.address && (
+                <span className={`text-[11px] leading-relaxed ${isDarkTheme ? 'text-slate-300' : 'text-slate-600'}`}>
+                  {displayBranch.address}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {displayBranch?.phone && (
+            <div className="flex items-center gap-1.5 shrink-0">
+              <a
+                href={`tel:${displayBranch.phone}`}
+                className={`px-2.5 py-1 rounded-xl border text-[11px] font-bold flex items-center gap-1 transition ${
+                  isDarkTheme
+                    ? 'bg-white/5 border-white/10 text-slate-200 hover:bg-white/10'
+                    : 'bg-slate-50 border-slate-200 text-slate-800 hover:bg-slate-100'
+                }`}
+              >
+                <Phone className="w-3 h-3 text-amber-500" />
+                <span dir="ltr">{displayBranch.phone}</span>
+              </a>
+              <a
+                href={`https://wa.me/${normalizePhone(displayBranch.phone)}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={`px-2.5 py-1 rounded-xl border text-[11px] font-bold flex items-center gap-1 transition ${
+                  isDarkTheme
+                    ? 'bg-emerald-950/40 border-emerald-500/30 text-emerald-300 hover:bg-emerald-900/50'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
+                }`}
+              >
+                <MessageSquare className="w-3 h-3 text-emerald-500" />
+                <span>واتساب</span>
+              </a>
+            </div>
+          )}
+        </div>
+      )}
+
       {isEditingName && (
         <div
           className="p-4 rounded-2xl bg-slate-900 border space-y-3 animate-fade-in shadow-xl"
@@ -3647,7 +3713,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                   <button
                     type="button"
                     onClick={() => {
-                      if (activeModules.orders) setActiveTab('menu');
+                      if (showWebMenu) setActiveTab('menu');
                       else if (activeModules.bookings) setActiveTab('services');
                       else setActiveTab('perks');
                     }}
@@ -3660,7 +3726,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                     }}
                   >
                     <span>
-                      {activeModules.orders
+                      {showWebMenu
                         ? 'اطلب الآن'
                         : activeModules.bookings
                         ? 'احجز موعدك الآن'
@@ -4413,7 +4479,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
         </div>
       )}
 
-      {activeTab === 'menu' && activeModules.orders && (
+      {activeTab === 'menu' && showWebMenu && (
         <div className="space-y-3.5 animate-fade-in">
           {/* 🌟 05 & 07 - Category Pills & Search Row */}
           <div className="space-y-3.5">
@@ -7394,7 +7460,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
           }`}>
             {/* Slot 1: المنيو أو حجز موعد للصالونات أو المستويات للتجزئة */}
             <div className="flex justify-center items-center">
-              {activeModules.orders ? (
+              {showWebMenu ? (
                 <button
                   type="button"
                   onClick={() => setActiveTab('menu')}
@@ -8606,29 +8672,31 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
               <div className={`space-y-2.5 pt-2 border-t ${isDarkTheme ? 'border-slate-800' : 'border-slate-200'}`}>
                 <h4 className={`text-xs font-black ${isDarkTheme ? 'text-slate-300' : 'text-slate-700'}`}>طريقة الاستلام أو الحجز:</h4>
                 <div className="grid grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setFulfillmentType('dine_in')}
-                    className={`p-3 rounded-2xl border text-xs font-black flex flex-col items-center justify-center gap-1.5 transition-all shadow-sm active:scale-95 ${
-                      fulfillmentType === 'dine_in'
-                        ? 'border-2 shadow-md'
-                        : isDarkTheme
-                        ? 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-white'
-                        : 'bg-white border-slate-200 text-slate-700 hover:text-slate-900 shadow-2xs'
-                    }`}
-                    style={
-                      fulfillmentType === 'dine_in'
-                        ? {
-                            borderColor: safeAccentFill,
-                            backgroundColor: isDarkTheme ? `${safeAccentFill}22` : `${safeAccentFill}14`,
-                            color: isDarkTheme ? brandSecondary : safeAccentText,
-                          }
-                        : undefined
-                    }
-                  >
-                    <Utensils className="w-5 h-5 shrink-0" style={fulfillmentType === 'dine_in' ? { color: safeAccentText } : undefined} />
-                    <span>تناول محلي</span>
-                  </button>
+                  {businessTemplate.fulfillmentChannels.dine_in.supported && (
+                    <button
+                      type="button"
+                      onClick={() => setFulfillmentType('dine_in')}
+                      className={`p-3 rounded-2xl border text-xs font-black flex flex-col items-center justify-center gap-1.5 transition-all shadow-sm active:scale-95 ${
+                        fulfillmentType === 'dine_in'
+                          ? 'border-2 shadow-md'
+                          : isDarkTheme
+                          ? 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-white'
+                          : 'bg-white border-slate-200 text-slate-700 hover:text-slate-900 shadow-2xs'
+                      }`}
+                      style={
+                        fulfillmentType === 'dine_in'
+                          ? {
+                              borderColor: safeAccentFill,
+                              backgroundColor: isDarkTheme ? `${safeAccentFill}22` : `${safeAccentFill}14`,
+                              color: isDarkTheme ? brandSecondary : safeAccentText,
+                            }
+                          : undefined
+                      }
+                    >
+                      <Utensils className="w-5 h-5 shrink-0" style={fulfillmentType === 'dine_in' ? { color: safeAccentText } : undefined} />
+                      <span>{businessTemplate.fulfillmentChannels.dine_in.title}</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -8651,7 +8719,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                     }
                   >
                     <Car className="w-5 h-5 shrink-0" style={fulfillmentType === 'takeaway' ? { color: safeAccentText } : undefined} />
-                    <span>استلام سفري</span>
+                    <span>{businessTemplate.fulfillmentChannels.takeaway.title}</span>
                   </button>
 
                   <button
@@ -8675,7 +8743,7 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                     }
                   >
                     <MapPin className="w-5 h-5 shrink-0" style={fulfillmentType === 'delivery' ? { color: safeAccentText } : undefined} />
-                    <span>توصيل للعنوان</span>
+                    <span>{businessTemplate.fulfillmentChannels.delivery.title}</span>
                   </button>
 
                   <button
@@ -8799,9 +8867,9 @@ export const CustomerWallet: React.FC<CustomerWalletProps> = ({ store: initialSt
                             <Car className="w-3.5 h-3.5" />
                             <span>تحويل إلى استلام سفري 🚗</span>
                           </button>
-                          {store.manager_contact && (
+                          {displayBranch?.phone && (
                             <a
-                              href={`https://wa.me/${normalizePhone(store.manager_contact)}?text=${encodeURIComponent(`مرحباً ${store.name}، أود الاستفسار عن إمكانية توصيل طلب لفرع ${selectedBranch?.name || 'الرئيسي'}`)}`}
+                              href={`https://wa.me/${normalizePhone(displayBranch.phone)}?text=${encodeURIComponent(`مرحباً ${store.name}، أود الاستفسار عن إمكانية توصيل طلب لفرع ${displayBranch?.name || 'الرئيسي'}`)}`}
                               target="_blank"
                               rel="noopener noreferrer"
                               className={`py-1.5 px-2.5 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 transition ${

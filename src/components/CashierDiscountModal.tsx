@@ -22,6 +22,17 @@ interface CashierDiscountModalProps {
   onRemoveDiscount: () => void;
 }
 
+function sanitizeDecimalInput(raw: string): string {
+  const ascii = String(raw || '')
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[،,]/g, '.')
+    .replace(/[^0-9.]/g, '');
+  const dotIdx = ascii.indexOf('.');
+  if (dotIdx === -1) return ascii;
+  return ascii.slice(0, dotIdx + 1) + ascii.slice(dotIdx + 1).replace(/\./g, '');
+}
+
 const PERCENT_PRESETS = [5, 10, 15, 20, 25, 50];
 const FIXED_PRESETS = [5, 10, 15, 20, 50, 100];
 
@@ -44,8 +55,8 @@ export const CashierDiscountModal: React.FC<CashierDiscountModalProps> = ({
   const [discountType, setDiscountType] = useState<'percentage' | 'fixed' | 'complimentary' | 'coupon'>(
     currentDiscount?.type || 'percentage'
   );
-  const [inputValue, setInputValue] = useState<number | ''>(
-    currentDiscount ? currentDiscount.value : 10
+  const [inputValue, setInputValue] = useState<string>(
+    currentDiscount ? String(currentDiscount.value) : ''
   );
   const [couponCodeInput, setCouponCodeInput] = useState<string>(
     currentDiscount?.coupon_code || ''
@@ -77,8 +88,7 @@ export const CashierDiscountModal: React.FC<CashierDiscountModalProps> = ({
     }
 
     if (discountType === 'coupon') {
-      // Standard coupon logic (e.g. 15% or 20 SAR default if valid format)
-      const amt = Number(inputValue) || 15;
+      const amt = Math.max(0, Number(inputValue) || 0);
       return Math.min(subtotal, Math.round(amt * 100) / 100);
     }
 
@@ -149,7 +159,7 @@ export const CashierDiscountModal: React.FC<CashierDiscountModalProps> = ({
               type="button"
               onClick={() => {
                 setDiscountType('percentage');
-                setInputValue(10);
+                setInputValue('');
                 setErrorMsg(null);
               }}
               className={`py-2 rounded-xl transition ${
@@ -165,7 +175,7 @@ export const CashierDiscountModal: React.FC<CashierDiscountModalProps> = ({
               type="button"
               onClick={() => {
                 setDiscountType('fixed');
-                setInputValue(10);
+                setInputValue('');
                 setErrorMsg(null);
               }}
               className={`py-2 rounded-xl transition ${
@@ -181,7 +191,7 @@ export const CashierDiscountModal: React.FC<CashierDiscountModalProps> = ({
               type="button"
               onClick={() => {
                 setDiscountType('complimentary');
-                setInputValue(100);
+                setInputValue('100');
                 setErrorMsg(null);
               }}
               className={`py-2 rounded-xl transition ${
@@ -197,6 +207,7 @@ export const CashierDiscountModal: React.FC<CashierDiscountModalProps> = ({
               type="button"
               onClick={() => {
                 setDiscountType('coupon');
+                setInputValue('');
                 setErrorMsg(null);
               }}
               className={`py-2 rounded-xl transition ${
@@ -215,26 +226,26 @@ export const CashierDiscountModal: React.FC<CashierDiscountModalProps> = ({
               <label className="text-xs font-bold text-slate-300 block">نسبة الخصم المئوية (%):</label>
               <div className="relative">
                 <input
-                  type="number"
-                  min="1"
-                  max="100"
+                  type="text"
+                  inputMode="decimal"
+                  dir="ltr"
                   required
                   autoFocus
                   placeholder="10"
                   value={inputValue}
-                  onChange={(e) => setInputValue(e.target.value === '' ? '' : Number(e.target.value))}
-                  className="w-full bg-slate-950 border-2 border-amber-500/60 focus:border-amber-400 rounded-2xl px-4 py-3 text-2xl font-black font-mono text-center text-amber-400 outline-none shadow-inner"
+                  onChange={(e) => setInputValue(sanitizeDecimalInput(e.target.value))}
+                  className="w-full bg-slate-950 border-2 border-amber-500/60 focus:border-amber-400 rounded-2xl px-10 py-3 text-2xl font-black font-mono text-center text-amber-400 placeholder-slate-600 outline-none shadow-inner"
                 />
-                <span className="absolute left-4 top-1/2 -translate-y-1/2 text-sm font-black text-slate-400">%</span>
+                <span className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-sm font-black text-slate-400">%</span>
               </div>
               <div className="flex gap-1.5 overflow-x-auto no-scrollbar pt-1">
                 {PERCENT_PRESETS.map((p) => (
                   <button
                     key={p}
                     type="button"
-                    onClick={() => setInputValue(p)}
+                    onClick={() => setInputValue(String(p))}
                     className={`flex-1 py-1.5 rounded-xl border text-xs font-bold transition ${
-                      inputValue === p ? 'bg-amber-500 text-black border-amber-400' : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white'
+                      inputValue !== '' && Number(inputValue) === p ? 'bg-amber-500 text-black border-amber-400' : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white'
                     }`}
                   >
                     {p}%
@@ -249,27 +260,26 @@ export const CashierDiscountModal: React.FC<CashierDiscountModalProps> = ({
               <label className="text-xs font-bold text-slate-300 block">مبلغ الخصم المقطوع (﷼):</label>
               <div className="relative">
                 <input
-                  type="number"
-                  step="any"
-                  min="0.5"
-                  max={subtotal}
+                  type="text"
+                  inputMode="decimal"
+                  dir="ltr"
                   required
                   autoFocus
                   placeholder="10.00"
                   value={inputValue}
-                  onChange={(e) => setInputValue(e.target.value === '' ? '' : Number(e.target.value))}
-                  className="w-full bg-slate-950 border-2 border-amber-500/60 focus:border-amber-400 rounded-2xl px-4 py-3 text-2xl font-black font-mono text-center text-amber-400 outline-none shadow-inner"
+                  onChange={(e) => setInputValue(sanitizeDecimalInput(e.target.value))}
+                  className="w-full bg-slate-950 border-2 border-amber-500/60 focus:border-amber-400 rounded-2xl px-10 py-3 text-2xl font-black font-mono text-center text-amber-400 placeholder-slate-600 outline-none shadow-inner"
                 />
-                <span className="absolute left-4 top-1/2 -translate-y-1/2 text-sm font-black text-slate-400">﷼</span>
+                <span className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-sm font-black text-slate-400">﷼</span>
               </div>
               <div className="flex gap-1.5 overflow-x-auto no-scrollbar pt-1">
                 {FIXED_PRESETS.map((amt) => (
                   <button
                     key={amt}
                     type="button"
-                    onClick={() => setInputValue(amt)}
+                    onClick={() => setInputValue(String(amt))}
                     className={`flex-1 py-1.5 rounded-xl border text-xs font-bold transition ${
-                      inputValue === amt ? 'bg-amber-500 text-black border-amber-400' : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white'
+                      inputValue !== '' && Number(inputValue) === amt ? 'bg-amber-500 text-black border-amber-400' : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white'
                     }`}
                   >
                     {amt} ﷼
@@ -295,22 +305,22 @@ export const CashierDiscountModal: React.FC<CashierDiscountModalProps> = ({
                   type="text"
                   required
                   autoFocus
-                  placeholder="مثال: RADAR20 أو VIP"
+                  placeholder="مثال: VIP20 أو SAVE15"
                   value={couponCodeInput}
                   onChange={(e) => setCouponCodeInput(e.target.value.toUpperCase())}
-                  className="w-full bg-slate-950 border-2 border-blue-500/60 focus:border-blue-400 rounded-2xl px-4 py-3 text-lg font-black font-mono text-center text-blue-400 uppercase outline-none shadow-inner"
+                  className="w-full bg-slate-950 border-2 border-blue-500/60 focus:border-blue-400 rounded-2xl px-4 py-3 text-lg font-black font-mono text-center text-blue-400 uppercase placeholder-slate-600 outline-none shadow-inner"
                 />
               </div>
               <div className="flex items-center justify-between text-xs text-slate-400">
                 <span>قيمة خصم الكوبون التقديري (﷼):</span>
                 <input
-                  type="number"
-                  step="any"
-                  min="1"
+                  type="text"
+                  inputMode="decimal"
+                  dir="ltr"
                   placeholder="15"
                   value={inputValue}
-                  onChange={(e) => setInputValue(Number(e.target.value) || 0)}
-                  className="w-20 bg-slate-950 border border-slate-700 rounded-xl px-2 py-1 text-center font-mono font-bold text-white text-xs outline-none"
+                  onChange={(e) => setInputValue(sanitizeDecimalInput(e.target.value))}
+                  className="w-24 bg-slate-950 border border-slate-700 focus:border-blue-400 rounded-xl px-2.5 py-1.5 text-center font-mono font-bold text-white placeholder-slate-600 text-xs outline-none"
                 />
               </div>
             </div>

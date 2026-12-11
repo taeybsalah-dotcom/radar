@@ -35,7 +35,7 @@ export const StoreVatModeSection: React.FC<StoreVatModeSectionProps> = ({ store,
       const updated = await LoyaltyService.updateStoreSettings(store.id, {
         vat_enabled: vatEnabled,
         tax_number: vatEnabled ? cleanTax : (cleanTax || null),
-        ...(crNumber.trim() ? { fulfillment_settings: { cr_number: crNumber.trim() } as any } : {}),
+        fulfillment_settings: { cr_number: crNumber.trim() || '' } as any,
       } as any);
       onSaved(updated);
       setSuccess('تم حفظ الوضع الضريبي للمنشأة بنجاح ✅');
@@ -65,6 +65,7 @@ export const StoreVatModeSection: React.FC<StoreVatModeSectionProps> = ({ store,
           {store.vat_enabled === true
             ? `مسجل بضريبة القيمة المضافة 15% (فاتورة ضريبية)${store.tax_number ? ' — الرقم الضريبي: ' + store.tax_number : ''}`
             : 'غير مسجل بضريبة القيمة المضافة (فاتورة مبيعات بدون ضريبة)'}
+          {crNumber ? ` — السجل التجاري: ${crNumber}` : ''}
         </p>
         <p className="text-[11px] text-slate-500">يتم تحديد الوضع الضريبي من قبل إدارة الوكالة. للتعديل تواصل معهم.</p>
       </div>
